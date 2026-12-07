@@ -5,7 +5,7 @@
 # Compares a trace from MAME (tools/mametrace.lua) with one from `mdlrun -t`, `-tio`, `-ttgp` or `-tsnd`,
 # instruction by instruction, and shows where they first part:
 #
-#   tracecmp.py mame.tr ours.tr [-a] [-l]
+#   tracecmp.py mame.tr ours.tr [-a] [-l] [-o]
 #
 # Each "T" line is the V60's PC, PSW, R0 to R31 and clocks so far before an instruction; each "Z" line
 # the I/O board's Z80's PC, AF, BC, DE, HL, IX, IY, SP and clocks so far; each "G" line the TGP's PC, ST,
@@ -13,11 +13,13 @@
 # PC, SR, D0 to D7, A0 to A7 and clocks so far. The PC, the V60's PSW, the 68000's SR and the clocks
 # must agree from the first line (the clocks where both traces have them). A register is only compared
 # once both traces have held the same value in it (so what each processor held at reset, which the
-# program then sets, doesn't count). -a aligns the traces first, by skipping lines of ours until one
-# matches MAME's first line in full: for traces started at a frame other than 0, where the two count
-# frames from different points. -l compares the work without the timing: the clocks aren't compared, and
+# program then sets, doesn't count). -a aligns the traces first, by skipping the lines of one until one
+# matches the other's first line in full: for traces started at a frame other than 0, which MAME starts
+# a few instructions from where mdlrun does. -l compares the work without the timing: the clocks aren't compared, and
 # a line the same as the one before (an instruction run again, as one that read an empty FIFO is) is
-# passed over in each trace; for when what feeds the processor came at other times in the two.
+# passed over in each trace; for when what feeds the processor came at other times in the two. -o leaves
+# the V60's OV flag out of the PSW: MAME's MUL sets it for every negative product, the port as NEC's
+# manual has it (docs/OPEN-QUESTIONS.md), and a program that never tests it runs the same.
 
 import sys
 
@@ -51,6 +53,14 @@ def our_lines(path):
 				yield line.split()[1:]
 
 
+def without_ov(lines, ours):
+	# The V60's PSW without OV (bit 2).
+	for line in lines:
+		m = list(line if ours else line[0])
+		m[1] = "%08X" % (int(m[1], 16) & ~4)
+		yield m if ours else (m, line[1])
+
+
 def loose(lines, ours):
 	# Without the clocks, and each run of the same line as one.
 	last = None
@@ -66,10 +76,9 @@ def main():
 	args = [a for a in sys.argv[1:] if not a.startswith("-")]
 	align = "-a" in sys.argv[1:]
 	timeless = "-l" in sys.argv[1:]
+	no_ov = "-o" in sys.argv[1:]
 	if len(args) != 2:
-		sys.exit("usage: tracecmp.py mame.tr ours.tr [-a] [-l]")
-	mame = mame_lines(args[0])
-	ours = our_lines(args[1])
+		sys.exit("usage: tracecmp.py mame.tr ours.tr [-a] [-l] [-o]")
 	history = []
 	with open(args[0], errors="replace") as f:
 		first = [f.readline() for _ in range(4)]
@@ -80,17 +89,34 @@ def main():
 		NAMES, strict = TGP
 	elif any(line.startswith("S ") for line in first):
 		NAMES, strict = M68K
+	def lines(ours):
+		got = our_lines(args[1]) if ours else mame_lines(args[0])
+		if no_ov and NAMES is V60[0]:
+			got = without_ov(got, ours)
+		if timeless:
+			got = loose(got, ours)
+		return got
+
 	if timeless:
-		mame = loose(mame, False)
-		ours = loose(ours, True)
 		strict = tuple(i for i in strict if i != len(NAMES) - 1)
+	mame = lines(False)
+	ours = lines(True)
+	if align:
+		# Ours skipped to MAME's first line or, failing that, MAME's to ours.
+		m0 = next(lines(False), (None, ""))[0]
+		o0 = next(lines(True), None)
+		skip = next((i for i, o in enumerate(lines(True)) if o == m0), None)
+		if skip is not None:
+			for _ in range(skip):
+				next(ours)
+		else:
+			skip = next((i for i, (m, _) in enumerate(lines(False)) if m == o0), None)
+			for _ in range(skip or 0):
+				next(mame)
 	agreed = [False] * len(NAMES)
 	n = 0
 	for m, text in mame:
 		o = next(ours, None)
-		if align and n == 0:
-			while o is not None and o != m:
-				o = next(ours, None)
 		if o is None:
 			print("ours ends after %d instructions; they agree to there" % n)
 			return 0

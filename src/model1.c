@@ -91,6 +91,7 @@ static struct {
 	uint64_t lineAt, edgeAt, timerAt[2];
 	int line;
 	uint64_t frame;
+	bool blankEnds;  // a vertical blank has begun, and its end draws the field
 	bool stopped;  // at an instruction the V60 doesn't have
 } m1;
 
@@ -161,13 +162,23 @@ static int running;        // the processor running its part of the slice
 static int32_t runCycles;  // what it was given, less what a sync took back (MAME's m_cycles_running)
 static uint64_t headAt;    // the board's first event (MAME's first timer): a sync before it cuts the slice
 
+// The TGP's time after n cycles, in units, rounded down (n cycles are 6n units less 3n/10^7).
+static inline uint64_t tgpUnits(uint64_t n) {
+	return 6 * n - (3 * n + M1_FINE_PER_UNIT - 1) / M1_FINE_PER_UNIT;
+}
+
+// How far time (in units) is past the TGP's time after n cycles, in 1/M1_FINE_PER_UNIT of a unit.
+static inline int64_t tgpFineTo(uint64_t time, uint64_t n) {
+	return ((int64_t) time - (int64_t) (6 * n)) * M1_FINE_PER_UNIT + (int64_t) (3 * n);
+}
+
 // The time now: the running processor's (with what its instruction has used so far), or the board's.
 static uint64_t nowAt(void) {
 	switch (running) {
 	case RUN_V60:
 		return (m1.v60Total + (uint64_t) (int64_t) (runCycles - v60.icount)) * M1_V60_UNITS;
 	case RUN_TGP:
-		return (m1.tgpTotal + (uint64_t) (int64_t) (runCycles - tgp.icount)) * M1_TGP_UNITS;
+		return tgpUnits(m1.tgpTotal + (uint64_t) (int64_t) (runCycles - tgp.icount));
 	}
 	return m1.time;
 }
@@ -899,15 +910,17 @@ void model1Power(void) {
 		coproDataWords = data->size / 4;
 	}
 	m1.v60Halt.at = m1.tgpHalt.at = m1.irqSyncAt = NEVER_AT;
-	// MAME's screen starts at the top of its vertical blank: the first field is drawn 40 lines in, and
-	// the first vertical blank interrupt comes a whole field in.
+	// MAME's screen starts at the top of its vertical blank, but its first blank begins a whole field in
+	// (with the first vertical blank interrupt), and only a blank's beginning sets the time its end draws
+	// the field: the first field is drawn a field and 40 lines in.
 	m1.line = M1_VBLANK_LINE;
+	m1.blankEnds = false;
 	m1.lineAt = M1_LINE_UNITS;
 	m1.edgeAt = M1_EDGE_UNITS;
 	m1.timerAt[0] = m1.timerAt[1] = NEVER_AT;
 	running = RUN_NONE;
 	runCycles = 0;
-	// The I/O board, with the cabinet's controls at rest. The second kind (MDL_IO2) isn't emulated yet.
+	// The I/O board, of either kind, with the cabinet's controls at rest.
 	struct Model1IoInputs* in = &model1ioInputs;
 	memcpy(in->digital, mdlGame.set->digital, sizeof(in->digital));
 	memcpy(in->analog, mdlGame.set->analog, sizeof(in->analog));
@@ -916,7 +929,17 @@ void model1Power(void) {
 	const struct MdlRegionData* bios = &mdlGame.region[MDL_REGION_IOBOARD_IOCPU];
 	const struct MdlRegionData* eeprom = &mdlGame.region[MDL_REGION_IOBOARD_EEPROM];
 	model1ioInstructions = 0;
-	model1ioPower(mdlGame.set->features & MDL_IO2 ? NULL : bios->data, bios->size, eeprom->data, eeprom->size, m1.dpram);
+	model1ioPower(mdlGame.set->features & MDL_IO2, bios->data, bios->size, eeprom->data, eeprom->size, m1.dpram);
+	// The one set with a tracker board for its headset (by its name), which isn't emulated: MAME 0.289
+	// puts a pose in the shared RAM at reset, the camera looking ahead (12868 a quarter turn), as the
+	// tracker would; 0.285 doesn't.
+	if (mdlGame.set->name == 0x5c6c3da3 && !model1Mame285) {
+		static const int16_t pose[6] = {0, 0, 0, 12868, 25736, 12868};
+		for (int i = 0; i < 6; i++) {
+			m1.dpram[0x80 + i * 2] = (uint8_t) pose[i];
+			m1.dpram[0x81 + i * 2] = (uint8_t) ((uint16_t) pose[i] >> 8);
+		}
+	}
 	// The link, in MAME's order: the chips made, the sound board reset (with its end of the link), then
 	// the main board's end, then the main board's own reset holds its CTS low.
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReadyLine, uartReadyLine};
@@ -958,13 +981,14 @@ static void runV60(uint64_t* target) {
 	}
 }
 
-// The TGP's part, the same way.
+// The TGP's part, the same way, with its cycle as MAME's scheduler has it. A target it ends short of goes
+// back to its time rounded down, which brings the same cycles for the V60, whose time is whole units.
 static void runTgp(uint64_t* target) {
-	uint64_t const local = m1.tgpTotal * M1_TGP_UNITS;
-	if (*target < local + M1_TGP_UNITS) {
+	int64_t const left = tgpFineTo(*target, m1.tgpTotal);
+	if (left < M1_TGP_FINE) {
 		return;
 	}
-	int32_t const cycles = (int32_t) ((*target - local) / M1_TGP_UNITS);
+	int32_t const cycles = (int32_t) (left / M1_TGP_FINE);
 	int32_t ran = cycles;
 	if (!m1.tgpHalted && tgpPresent) {
 		running = RUN_TGP;
@@ -978,8 +1002,8 @@ static void runTgp(uint64_t* target) {
 		model1Counts.tgpHalted += (uint64_t) ran;
 	}
 	m1.tgpTotal += (uint64_t) ran;
-	uint64_t const now = m1.tgpTotal * M1_TGP_UNITS;
-	if (now < *target) {
+	if (tgpFineTo(*target, m1.tgpTotal) > 0) {
+		uint64_t const now = tgpUnits(m1.tgpTotal);
 		*target = now > m1.time ? now : m1.time;
 	}
 }
@@ -1050,14 +1074,19 @@ static void runEvents(void) {
 		m1.lineAt += M1_LINE_UNITS;
 		if (++m1.line == M1_LINES) {
 			m1.line = 0;
+		}
+		if (m1.line == 0 && m1.blankEnds) {
 			// MAME draws the field when the vertical blank ends, before the field's number goes up.
+			m1.blankEnds = false;
 			renderField();
 			m1.frame++;
 			model1Counts.pc = PC;
 			frameDone = true;
 		}
 		if (m1.line == M1_VBLANK_LINE) {
-			if (!(m1.irqMask & 2)) {
+			m1.blankEnds = true;
+			// MAME 0.285 raises it whatever the mask holds, as it does its sound interrupt.
+			if (!(m1.irqMask & 2) || model1Mame285) {
 				irqRaise(1);
 			}
 			// MAME's end_frame: the display lists swap every other field when bit 2 says so.
@@ -1115,8 +1144,15 @@ static void runEvents(void) {
 static void runSliceCpus(void) {
 	uint64_t target = nextEventAt();
 	headAt = target;
-	runV60(&target);
-	runTgp(&target);
+	// MAME runs the processors in its order, the V60 then the TGP, but a halted one after those that
+	// aren't (its list of them puts a suspended one at the end).
+	if (m1.v60Halted && !m1.tgpHalted) {
+		runTgp(&target);
+		runV60(&target);
+	} else {
+		runV60(&target);
+		runTgp(&target);
+	}
 	m1.cpuAt = target;
 	m1.eventsWaiting = true;
 }

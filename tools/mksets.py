@@ -280,7 +280,9 @@ class Driver:
 				low = 0 if low is None else low
 				high = full if high is None else high
 				v = low if kind in PEDALS else default >> shift
-				if reverse:
+				# MAME reverses an axis about its default: one that rests at an end of its range (a
+				# pedal) rests at the other end, and one that rests between them (a stick) stays put.
+				if reverse and (kind in PEDALS or v in (low, high)):
 					v = low + high - v
 				value |= (v << shift) & mask
 			else:

@@ -9,8 +9,8 @@
 #
 # With ARQ_TRACE_CPU=io set, the I/O board's Z80 is traced in place of the V60, with ARQ_TRACE_CPU=tgp
 # the TGP and with ARQ_TRACE_CPU=snd the sound board's 68000 (tools/mametrace.lua).
-# MAME counts frames one behind mdlrun: a trace started at frame `start` lines up with `mdlrun -ts start`
-# and `tracecmp.py -a`. MAME keeps what it writes (settings, NVRAM) in a folder made beside out.tr and
+# MAME counts frames as mdlrun does: a trace started at frame `start` lines up with `mdlrun -ts start`,
+# a few instructions apart, which `tracecmp.py -a` skips. MAME keeps what it writes (settings, NVRAM) in a folder made beside out.tr and
 # emptied first.
 
 set -e

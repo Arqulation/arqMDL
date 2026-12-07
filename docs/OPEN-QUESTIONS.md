@@ -43,18 +43,23 @@ does.
 
 - **What the traces compare with.** The MAME here is 0.285; the board follows 0.289. `mdlrun
   -mame285` does what 0.285 does where they differ, for traces only: the interrupt mask reads 0
-  (0.289 reads it back), the two timers never run (0.289 has them), and the serial link raises no
-  interrupt. 0.285 raises the sound interrupt at line 192 of every field instead, unmasked: level 3,
-  or level 0 for one set by its own name (not its clone's). That is worked out from 0.285's trace,
-  where the V60 takes it there, and from older MAME's source as remembered; 0.285's own source hasn't
-  been read. 0.289's i8251 raises level 3 at every bit time while the link can take or give a byte
-  and level 3 is unmasked, as the board does by default; what the real board does is open.
-- **The field's phase.** MAME's screen starts at the top of its vertical blank (line 384): the first
-  field is drawn 40 lines in (at the end of the blank) and the first vertical blank interrupt comes a
-  whole field in. The board does the same, which the V60's trace confirms. Where a real board's
-  field is at power-on is unknown. MAME's frame notifier, which `tools/mametrace.lua` counts, runs
-  one field behind `mdlrun`'s count, and the frame-done hook its snapshot scripts use two behind: a
-  MAME trace started at frame N lines up with `mdlrun -ts N` and `tracecmp.py -a`.
+  (0.289 reads it back) and masks nothing, the two timers never run (0.289 has them), and the serial
+  link raises no interrupt. 0.285 raises the sound interrupt at line 192 of every field instead:
+  level 3, or level 0 for one set by its own name (not its clone's). That is worked out from 0.285's
+  trace, where the V60 takes it there, and from older MAME's source as remembered; 0.285's own source
+  hasn't been read. That the mask masks nothing shows where a set enables interrupts again with its
+  mask just rewritten and both the vertical blank and the sound interrupt pending: 0.285 takes level
+  1, then level 3, as 0.289's lowest-first choice would if both were raised. 0.289's i8251 raises
+  level 3 at every bit time while the link can take or give a byte and level 3 is unmasked, as the
+  board does by default; what the real board does is open.
+- **The field's phase.** MAME's screen starts at the top of its vertical blank (line 384), but its
+  first blank begins only a whole field in, with the first vertical blank interrupt, and only a
+  blank's beginning sets the time its end draws the field: the first field is drawn a field and 40
+  lines in. The board does the same, so its fields are numbered as MAME's are, which matters where a
+  set has the display lists swap every other field (bit 2 of 0x680000): the V60's trace confirms
+  both. Where a real board's field is at power-on is unknown. A MAME trace started at frame N
+  (`tools/mametrace.sh`) lines up with `mdlrun -ts N`, a few instructions apart, which `tracecmp.py
+  -a` skips; MAME's snapshot N is `mdlrun`'s field N + 1.
 - **The Z80 at power-on.** MAME starts it with AF 0x0040, IX and IY 0xffff and SP 0; Zilog's part
   starts with AF and SP 0xffff and the rest undefined, as ares has it, which the board follows (and
   `-mame285` doesn't). The I/O board's program sets them before it needs them.
@@ -62,17 +67,42 @@ does.
   of the serial link's 500 kHz clock (16 V60 clocks) and at each event, in that order. A processor
   that ends short of the slice's end (its clock doesn't divide the time left) brings the end back for
   those after it, and a sync (a FIFO read empty or written full, an interrupt or halt line changed)
-  ends the running processor's slice after its instruction. The board does the same, keeping time in
-  80 MHz units that all three clocks divide. MAME's Z80 stops partway through an instruction at a
-  slice's end; the board gets the same order a cheaper way: the Z80 runs whole instructions, and
-  before each access to its I/O controller, the board runs the slices up to that access's time. A
-  real board has no slices; what the processors see of each other within a slice is MAME's model.
+  ends the running processor's slice after its instruction. A halted processor runs (letting its
+  time pass) after those that aren't: MAME's list of processors puts a suspended one at the end. The
+  board does the same, keeping time in 80 MHz units, with the TGP's cycle as MAME's scheduler has it
+  (`src/model1.h`): 5 parts in 10^8 short of 6 units, so its cycle count gains a cycle about every
+  1.5 seconds, as MAME's does, and the traces show. MAME's Z80 stops partway through an instruction
+  at a slice's end; the board gets the same order a cheaper way: the Z80 runs whole instructions, and
+  before each access to its I/O controller, the board runs the slices up to that access's time. That
+  cheaper way misses one thing: MAME's Z80 (and perhaps its 68000) comes before a halted processor in
+  the list, and when it stops at the end of one of its machine cycles short of the slice's end, it
+  brings the end back for the halted one, which then lets less time pass. In one set's 490th field,
+  the V60 halted for the TGP resumes a clock later than in MAME for that reason, and the traces part
+  there. A real board has no slices; what the processors see of each other within a slice is MAME's
+  model.
 - **The FIFOs between the V60 and the TGP** are MAME's: a read of one empty stalls the reader (the
   instruction is run again) and, if it is still empty when the board syncs, halts it until the other
   side pushes; a halted processor's clock runs on. How long the real chips wait is open.
 - **The I/O board's analog inputs at rest** are worked out from MAME's input ports by
-  `tools/mksets.py` (a pedal at the bottom of its range, a reversed one turned over), not yet
-  checked against what MAME reads.
+  `tools/mksets.py`: an axis MAME reverses rests at the other end of its range if it rests at an end
+  (a pedal), and where it is if it rests between them (a stick). The second board's Z80 reads the
+  same values as MAME's in its traces of two sets.
+
+## The second I/O board
+
+The second kind follows MAME 0.289's model1io2.cpp and the TMPZ84C015's parts it uses.
+
+- **The CTC's timers** count from the I/O write that starts them, timed at the start of the Z80's
+  I/O cycle (four clocks before the core has counted at the write), which is where MAME's trace puts
+  its first interrupt. MAME's Z80 takes an interrupt before an instruction that starts once the timer is
+  due, with IFF1 set and not right after EI; the board does the same.
+- **RETI** (ED 4D) ends the CTC's interrupt in service: the board sees it by reading the two bytes
+  at PC before running the instruction, where MAME's daisy chain watches the opcode fetches.
+- **The SIO and the PIO** hold what is written to them, and the PIO's ports read their inputs; the
+  sets never set either up to interrupt, so neither does here. The TMPZ84C015's watchdog and the
+  board's MB3773 (which resets the board when the program stops kicking it) aren't emulated.
+- **The FPGA** for a light gun reads 0x80 until it has been loaded (0x1400 writes), then what MAME's
+  light-gun reads give with no gun, as MAME has it; none of these sets has a gun.
 
 ## The sound board
 
@@ -120,7 +150,11 @@ modelled in C, not run, so its open questions are MAME's.
   are both even or both odd, the other phase from 0.285's; color modes in bits 10 and 11 of a texture
   word (unlit, blinking); specular light; objects over the HUD that show only through its dark
   pixels (any channel at 8 or below); direct polygons not clipped to the view; wires drawn as lines.
-  arqMDL follows 0.289 in all of them.
+  arqMDL follows 0.289 in all of them. Two more show against 0.285's pictures of one second-board
+  set while the V60 traces agree, both in the tile layers: 0.289 draws the back two layers opaque,
+  so where 0.285 shows black the board shows their color 0 (grey there), and in one field 0.285
+  shows none of the credit text that 0.289's drawing does. 0.285's source hasn't been read to
+  confirm what changed.
 - **What MAME leaves to chance:** a display list without an end, an upload or object outside the
   color RAM, polygon RAM or ROM, and more polygons than its arrays hold run past MAME's arrays or
   never stop. Here the walk stops after 65,536 commands, reads outside give 0, writes outside are

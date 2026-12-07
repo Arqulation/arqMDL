@@ -17,7 +17,7 @@ The hardware below is as MAME 0.289's drivers have it.
   16 MHz pixel clock, about 57.52 frames a second.
 - **Sound board:** a 68000 at 10 MHz, two MultiPCMs (315-5560) and a YM3438, fed by the main board
   over a serial link at the MIDI rate. One set adds the DSB (a Z80 and MPEG audio).
-- **Also:** an I/O board with its own Z80 (two kinds; the first is emulated), a link board for linked
+- **Also:** an I/O board with its own Z80 (two kinds, both emulated), a link board for linked
   cabinets, and one set with an i386SX tracker board.
 
 Next, in this order:
@@ -33,7 +33,9 @@ Next, in this order:
 5. Done: the sound board: Arqulators' 68000, the MultiPCMs, the YM3438 (Arqulators' OPN) and both
    ends of the serial link, with the field timed as MAME's screen times it. The V60, the I/O board
    and the sound board trace as MAME 0.285's do for a set's first 10 fields.
-6. The second kind of I/O board (five sets), then controls, options and save states for real play.
+6. Done: the second kind of I/O board (five sets), traced against MAME 0.285 with the V60 and the
+   TGP into the 490th field of one of them.
+7. Controls, options and save states for real play.
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
 

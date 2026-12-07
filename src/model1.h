@@ -16,13 +16,17 @@
 
 // The board's timing: the V60 at 16 MHz, the TGP at 40 MHz (a cycle every three clocks), and a 656x424
 // field at a 16 MHz pixel clock, so one line is 656 of the V60's clock ticks. The board keeps time in
-// units of 80 MHz, which all its processors' clocks divide: a V60 tick is 5, a TGP cycle 6, and (on the
-// I/O board) a Z80 clock 20.
+// units of 80 MHz: a V60 tick is 5, (on the I/O board) a Z80 clock 20. A TGP cycle would be 6, but
+// MAME's scheduler rounds the TGP's 13.33 MHz up to 13,333,334 cycles a second, and its cycle down to a
+// whole number of attoseconds, 74,999,996,250 (75 ns less 3.75 fs): 5.9999997 units,
+// M1_TGP_FINE / M1_FINE_PER_UNIT, which the board keeps, so its cycle count gains on 6 units a cycle
+// as MAME's does (5 cycles in 10^8: about six by the 490th field).
 enum {
 	M1_V60_CLOCK = 16000000,
 	M1_UNIT_HZ = 80000000,
 	M1_V60_UNITS = 5,
-	M1_TGP_UNITS = 6,
+	M1_FINE_PER_UNIT = 10000000,  // 1.25 fs
+	M1_TGP_FINE = 59999997,
 	M1_EDGE_UNITS = 80,  // the serial link's 500 kHz clock changes every 80
 	M1_LINE_TICKS = 656,
 	M1_LINE_UNITS = M1_LINE_TICKS * M1_V60_UNITS,

@@ -2,8 +2,10 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// Model 1's I/O board. A source file of its own, because the Z80's register names (z80.inc's macros)
-// are the V60's too.
+// Model 1's I/O boards, both kinds. A source file of its own, because the Z80's register names (z80.inc's
+// macros) are the V60's too. The second kind follows MAME 0.289's model1io2.cpp, tmpz84c015.cpp,
+// z80ctc.cpp, z80pio.cpp and z80daisy.cpp (BSD-3-Clause; Dirk Best, hap, Wilbert Pol, Curt Coder, Aaron
+// Giles); see LICENSES/BSD-3-Clause-MAME.txt.
 
 #include "model1io.h"
 #include "model1.h"
@@ -20,9 +22,18 @@ enum { EE_IN_RESET, EE_WAIT_FOR_START_BIT, EE_WAIT_FOR_COMMAND, EE_READING_DATA,
 enum { EE_INVALID, EE_READ, EE_WRITE, EE_ERASE, EE_LOCK, EE_UNLOCK, EE_WRITEALL, EE_ERASEALL };
 // It has 64 cells of 16 bits; a command is a start bit, two bits of opcode and six of address.
 enum { EE_CELLS = 64, EE_ADDRESS_BITS = 6, EE_DATA_BITS = 16 };
-// How long a write or an erase keeps it busy, in the Z80's clocks (MAME's times: 1.75 ms to write a cell,
+// How long a write or an erase keeps it busy, in microseconds (MAME's times: 1.75 ms to write a cell,
 // 1 ms to erase one, 8 ms for all of them).
-enum { EE_WRITE_TIME = 7000, EE_ERASE_TIME = 4000, EE_ALL_TIME = 32000 };
+enum { EE_WRITE_TIME = 1750, EE_ERASE_TIME = 1000, EE_ALL_TIME = 8000 };
+
+// The second kind's Z80 runs at 19.6608 MHz / 2: a clock is 3125/384 of the main board's units.
+enum { IO2_CLOCK = 9830400, IO2_UNITS_NUM = 3125, IO2_UNITS_DEN = 384 };
+
+// Its CTC's interrupt states (MAME's daisy chain's): an interrupt asked for, one being served.
+enum { DAISY_INT = 1, DAISY_IEO = 2 };
+// Its PIO's modes and what its next control word is.
+enum { PIO_OUTPUT, PIO_INPUT, PIO_BIDIRECTIONAL, PIO_BIT_CONTROL };
+enum { PIO_ANY, PIO_IOR, PIO_MASK };
 
 // The board's state: no pointers, so that a save state is a copy of it.
 static struct {
@@ -48,6 +59,31 @@ static struct {
 
 	uint64_t clock;  // the Z80's clocks since power-on
 	bool running;
+	bool second;  // the second kind of board
+
+	// The second kind's TMPZ84C015 beside its Z80: the CTC's four channels (a channel's timer counts in
+	// the Z80's clocks: its next zero, never while stopped), its PIO's two ports and its SIO's two
+	// channels' write registers.
+	struct {
+		uint8_t vector;
+		struct CtcChannel {
+			uint8_t mode;
+			bool constantNext, waiting;
+			uint16_t tconst;
+			uint8_t down;
+			uint8_t intState;
+			uint64_t zeroAt, period;
+		} ch[4];
+	} ctc;
+	struct {
+		uint8_t mode, next, ior, icw, mask, vector, output;
+	} pio[2];
+	struct {
+		uint8_t pointer, wr[8];
+	} sio[2];
+	uint8_t wdtmr, priority;
+	uint8_t lcdData;
+	uint32_t fpgaCounter;
 } io;
 
 #define z80 (io.cpu)
@@ -61,6 +97,12 @@ static FILE* traceFile;
 
 static bool eeReady(void) {
 	return io.clock >= io.eeprom.busyUntil;
+}
+
+// A time in microseconds, in the Z80's clocks (rounded up).
+static uint64_t eeClocks(uint32_t us) {
+	uint64_t const hz = io.second ? IO2_CLOCK : 4000000;
+	return ((uint64_t) us * hz + 999999) / 1000000;
 }
 
 static void eeState(int state) {
@@ -97,7 +139,7 @@ static void eeCommand(void) {
 			break;
 		}
 		io.eeprom.cell[io.eeprom.address] = 0xffff;
-		io.eeprom.busyUntil = io.clock + EE_ERASE_TIME;
+		io.eeprom.busyUntil = io.clock + eeClocks(EE_ERASE_TIME);
 		eeState(EE_WAIT_FOR_COMPLETION);
 		break;
 	case EE_LOCK:
@@ -111,7 +153,7 @@ static void eeCommand(void) {
 			break;
 		}
 		memset(io.eeprom.cell, 0xff, sizeof(io.eeprom.cell));
-		io.eeprom.busyUntil = io.clock + EE_ALL_TIME;
+		io.eeprom.busyUntil = io.clock + eeClocks(EE_ALL_TIME);
 		eeState(EE_WAIT_FOR_COMPLETION);
 		break;
 	}
@@ -125,13 +167,13 @@ static void eeWriteCommand(void) {
 	uint16_t const data = (uint16_t) io.eeprom.shift;
 	if (io.eeprom.command == EE_WRITE) {
 		io.eeprom.cell[io.eeprom.address] = data;
-		io.eeprom.busyUntil = io.clock + EE_WRITE_TIME;
+		io.eeprom.busyUntil = io.clock + eeClocks(EE_WRITE_TIME);
 	} else {
 		// WRAL only clears bits, as MAME has it.
 		for (int i = 0; i < EE_CELLS; i++) {
 			io.eeprom.cell[i] &= data;
 		}
-		io.eeprom.busyUntil = io.clock + EE_ALL_TIME;
+		io.eeprom.busyUntil = io.clock + eeClocks(EE_ALL_TIME);
 	}
 	eeState(EE_WAIT_FOR_COMPLETION);
 }
@@ -206,9 +248,8 @@ static int eeDataOut(void) {
 	return 1;
 }
 
-static void eeLines(uint8_t data) {
-	// In MAME's order: CLK, DI, then CS.
-	int const clk = data >> 7 & 1, di = data >> 5 & 1, cs = data >> 6 & 1;
+// In MAME's order: CLK, DI, then CS.
+static void eeLines(int clk, int di, int cs) {
 	if (clk != io.eeprom.clk) {
 		io.eeprom.clk = (uint8_t) clk;
 		eeEvent(clk ? EE_CLK_RISE : EE_CLK_FALL);
@@ -223,10 +264,15 @@ static void eeLines(uint8_t data) {
 	}
 }
 
-// ---- The 315-5338A (MAME's sega_315_5338a_device, with model1io_device's port callbacks)
+// ---- The 315-5338A (MAME's sega_315_5338a_device, with model1io_device's or model1io2_device's port
+// callbacks)
 
 static uint8_t portIn(int port) {
 	struct Model1IoInputs const* in = &model1ioInputs;
+	if (io.second) {
+		// The cabinet's three digital ports; port E reads the drive board, which isn't there.
+		return port < 3 ? in->digital[port] : 0xff;
+	}
 	switch (port) {
 	case 1:
 	case 2:
@@ -240,8 +286,24 @@ static uint8_t portIn(int port) {
 }
 
 static void portOut(int port, uint8_t data) {
+	if (io.second) {
+		switch (port) {
+		case 4:
+			io.lcdData = data;  // to the drive board and the diagnostic LCD, neither there
+			break;
+		case 5:
+			// The EEPROM's lines; the rest drive the LCD.
+			eeLines(data >> 5 & 1, data >> 6 & 1, data >> 4 & 1);
+			break;
+		case 6:
+			// Bit 7 is the MB3773's watchdog clock (not emulated), bit 5 a LED.
+			io.secondary = data >> 6 & 1;
+			break;
+		}
+		return;
+	}
 	if (port == 0) {
-		eeLines(data);
+		eeLines(data >> 7 & 1, data >> 5 & 1, data >> 6 & 1);
 		io.secondary = data & 1;
 	}
 }
@@ -300,17 +362,35 @@ static void chipWrite(int offset, uint8_t data) {
 	}
 }
 
+// The main board's units at one of the Z80's clocks.
+static uint64_t unitsAt(uint64_t clock) {
+	return io.second ? clock * IO2_UNITS_NUM / IO2_UNITS_DEN : clock * M1IO_UNITS_PER_CLOCK;
+}
+
 // The main board runs on until the V60 has run the slice that holds this access, which is made at the
 // start of its bus cycle (Z80_STEP has counted the cycle's three clocks already): MAME's Z80 makes it in
 // the first slice that runs that clock, the first that ends past it.
 static void sync(void) {
-	model1SyncTo((io.clock - 2) * M1IO_UNITS_PER_CLOCK - 1);
+	model1SyncTo(unitsAt(io.clock - 2) - 1);
 }
 
-// ---- The Z80's bus: the BIOS at 0x0000, RAM at 0x4000, the I/O controller at 0x8000, the converter at
-// 0xc000. Nothing else answers (0), and it has no I/O ports.
+// ---- The MSM6253: an address latches one of the four inputs (of the first set of controls or the
+// second), whose bits are then read out top first.
 
-static uint8_t busRead(uint16_t a) {
+static uint8_t adcRead(void) {
+	uint8_t const bit = io.adcShift >> 7;
+	io.adcShift = (uint8_t) (io.adcShift << 1);
+	return bit;
+}
+
+static void adcWrite(uint16_t a) {
+	io.adcShift = model1ioInputs.analog[(a & 3) + (io.secondary ? 4 : 0)];
+}
+
+// ---- The first kind's bus: the BIOS at 0x0000, RAM at 0x4000, the I/O controller at 0x8000, the
+// converter at 0xc000. Nothing else answers (0), and it has no I/O ports.
+
+static uint8_t bus1Read(uint16_t a) {
 	if (a < 0x4000) {
 		return a < romSize ? rom[a] : 0;
 	}
@@ -322,24 +402,280 @@ static uint8_t busRead(uint16_t a) {
 		return chipRead(a & 0xf);
 	}
 	if (a >= 0xc000 && a < 0xc004) {
-		// The MSM6253's top bit, shifted out.
-		uint8_t const bit = io.adcShift >> 7;
-		io.adcShift = (uint8_t) (io.adcShift << 1);
-		return bit;
+		return adcRead();
 	}
 	return 0;
 }
 
-static void busWrite(uint16_t a, uint8_t data) {
+static void bus1Write(uint16_t a, uint8_t data) {
 	if (a >= 0x4000 && a < 0x6000) {
 		io.ram[a - 0x4000] = data;
 	} else if (a >= 0x8000 && a < 0x8010) {
 		sync();
 		chipWrite(a & 0xf, data);
 	} else if (a >= 0xc000 && a < 0xc004) {
-		// The address picks an input, which the converter latches to shift out. Its four come from the
-		// first set of controls or the second.
-		io.adcShift = model1ioInputs.analog[(a & 3) + (io.secondary ? 4 : 0)];
+		adcWrite(a);
+	}
+}
+
+// ---- The second kind's bus: the BIOS's first 32 KB at 0x0000, the I/O controller at 0x8000, the board's
+// buttons, jumpers and EEPROM at 0x8040, a DIP switch bank at 0x8080, an FPGA (for a light gun) at
+// 0x8100, the converter at 0x8200, backup RAM at 0xe000 and RAM at 0xf000.
+
+static uint8_t bus2Read(uint16_t a) {
+	if (a < 0x8000) {
+		return a < romSize ? rom[a] : 0;
+	}
+	if (a >= 0xe000) {
+		return io.ram[a - 0xe000];
+	}
+	if (a < 0x8010) {
+		sync();
+		return chipRead(a & 0xf);
+	}
+	if (a == 0x8040) {
+		// The four buttons (active low), the two jumpers off, EEPROM DO in bit 6, bit 7 high.
+		return (uint8_t) (0x80 | eeDataOut() << 6 | 0x30 | (model1ioInputs.buttons & 0x0f));
+	}
+	if (a == 0x8080) {
+		return model1ioInputs.dsw[0];
+	}
+	if (a >= 0x8100 && a < 0x8110) {
+		// Until the FPGA has been loaded it reads 0x80; then the light guns, which no set here has.
+		return io.fpgaCounter < 0x1400 ? 0x80 : (a & 0xf) < 8 ? 0x00 : (a & 0xf) == 8 ? 0xfc : 0xff;
+	}
+	if (a >= 0x8200 && a < 0x8208) {
+		return adcRead();
+	}
+	return 0;
+}
+
+static void bus2Write(uint16_t a, uint8_t data) {
+	if (a >= 0xe000) {
+		io.ram[a - 0xe000] = data;
+		return;
+	}
+	if (a >= 0x8000 && a < 0x8010) {
+		sync();
+		chipWrite(a & 0xf, data);
+	} else if (a >= 0x8100 && a < 0x8110) {
+		io.fpgaCounter++;
+	} else if (a >= 0x8200 && a < 0x8208) {
+		adcWrite(a);
+	}
+}
+
+static uint8_t busRead(uint16_t a) {
+	return io.second ? bus2Read(a) : bus1Read(a);
+}
+
+static void busWrite(uint16_t a, uint8_t data) {
+	if (io.second) {
+		bus2Write(a, data);
+	} else {
+		bus1Write(a, data);
+	}
+}
+
+// ---- The TMPZ84C015's CTC (MAME's z80ctc_device): four channels, each counting down the Z80's clock
+// (by 16 or 256) from its time constant, and at zero asking for an interrupt if told to. Only the timer
+// mode with its own start counts here: nothing drives a channel's trigger on this board.
+
+enum {
+	CTC_INTERRUPT = 0x80, CTC_COUNTER = 0x40, CTC_PRESCALER_256 = 0x20, CTC_EDGE_RISING = 0x10,
+	CTC_TRIGGER_CLOCK = 0x08, CTC_CONSTANT = 0x04, CTC_RESET = 0x02, CTC_CONTROL = 0x01,
+};
+#define CTC_NEVER UINT64_MAX
+
+// The channels' zeros up to clock: the interrupts they ask for.
+static void ctcRun(uint64_t clock) {
+	for (int i = 0; i < 4; i++) {
+		struct CtcChannel* c = &io.ctc.ch[i];
+		while (c->zeroAt <= clock) {
+			if (c->mode & CTC_INTERRUPT) {
+				c->intState |= DAISY_INT;
+			}
+			c->down = (uint8_t) c->tconst;
+			c->zeroAt += c->period;
+		}
+	}
+}
+
+static uint8_t ctcRead(int i) {
+	// The count left, as MAME works it out from its timer.
+	uint64_t const now = io.clock;
+	if (io.ctc.ch[i].zeroAt == CTC_NEVER || io.ctc.ch[i].waiting) {
+		return io.ctc.ch[i].down;
+	}
+	uint64_t const step = (io.ctc.ch[i].mode & CTC_PRESCALER_256) ? 256 : 16;
+	return (uint8_t) ((io.ctc.ch[i].zeroAt - now) / step + 1);
+}
+
+// The time of an I/O write: the start of its I/O cycle (Z80_STEP has counted the cycle's four clocks
+// already), where MAME's trace puts a timer started by it.
+enum { IO_WRITE_LEAD = 4 };
+
+static void ctcWrite(int i, uint8_t data) {
+	uint64_t const now = io.clock - IO_WRITE_LEAD;
+	ctcRun(now);
+	if (io.ctc.ch[i].constantNext) {
+		io.ctc.ch[i].tconst = data ? data : 0x100;
+		io.ctc.ch[i].constantNext = false;
+		io.ctc.ch[i].mode &= (uint8_t) ~CTC_RESET;
+		io.ctc.ch[i].down = (uint8_t) io.ctc.ch[i].tconst;
+		if (!(io.ctc.ch[i].mode & (CTC_COUNTER | CTC_TRIGGER_CLOCK))) {
+			io.ctc.ch[i].period = (uint64_t) io.ctc.ch[i].tconst * ((io.ctc.ch[i].mode & CTC_PRESCALER_256) ? 256 : 16);
+			io.ctc.ch[i].zeroAt = now + io.ctc.ch[i].period;
+		} else {
+			// A counter, or a timer waiting for its trigger: neither has a clock or a trigger here.
+			io.ctc.ch[i].waiting = !(io.ctc.ch[i].mode & CTC_COUNTER);
+			io.ctc.ch[i].zeroAt = CTC_NEVER;
+		}
+		return;
+	}
+	if (!(data & CTC_CONTROL)) {
+		if (i == 0) {
+			io.ctc.vector = data & 0xf8;
+		}
+		return;
+	}
+	if (data & CTC_RESET) {
+		io.ctc.ch[i].down = ctcRead(i);
+		io.ctc.ch[i].zeroAt = CTC_NEVER;
+	} else if (!(io.ctc.ch[i].mode & CTC_COUNTER) && (data & CTC_COUNTER)) {
+		io.ctc.ch[i].zeroAt = CTC_NEVER;
+	}
+	io.ctc.ch[i].mode = data;
+	io.ctc.ch[i].constantNext = data & CTC_CONSTANT;
+	if (!(data & CTC_INTERRUPT)) {
+		io.ctc.ch[i].intState &= (uint8_t) ~DAISY_INT;
+	}
+}
+
+// The daisy chain, the CTC first (the SIO and the PIO, after it, never interrupt here): whether a channel
+// asks before one that is being served.
+static bool ctcIrq(void) {
+	for (int i = 0; i < 4; i++) {
+		if (io.ctc.ch[i].intState & DAISY_IEO) {
+			return false;
+		}
+		if (io.ctc.ch[i].intState & DAISY_INT) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The Z80 takes it: the first channel asking is being served, and its vector goes on the bus.
+static uint8_t ctcAck(void) {
+	for (int i = 0; i < 4; i++) {
+		if (io.ctc.ch[i].intState & DAISY_INT) {
+			io.ctc.ch[i].intState = DAISY_IEO;
+			return (uint8_t) (io.ctc.vector + i * 2);
+		}
+	}
+	return io.ctc.vector;
+}
+
+// A RETI: the first channel being served is done.
+static void ctcReti(void) {
+	for (int i = 0; i < 4; i++) {
+		if (io.ctc.ch[i].intState & DAISY_IEO) {
+			io.ctc.ch[i].intState &= (uint8_t) ~DAISY_IEO;
+			return;
+		}
+	}
+}
+
+// ---- Its PIO (MAME's z80pio_device): two ports reading the board's other two DIP switch banks. Its
+// interrupts aren't there (the programs leave them off).
+
+static uint8_t pioRead(int port) {
+	uint8_t const input = model1ioInputs.dsw[1 + port];
+	switch (io.pio[port].mode) {
+	case PIO_OUTPUT:
+		return io.pio[port].output;
+	case PIO_BIT_CONTROL:
+		return (uint8_t) ((input & io.pio[port].ior) | (io.pio[port].output & ~io.pio[port].ior));
+	}
+	return input;
+}
+
+static void pioControl(int port, uint8_t data) {
+	switch (io.pio[port].next) {
+	case PIO_IOR:
+		io.pio[port].ior = data;
+		io.pio[port].next = PIO_ANY;
+		return;
+	case PIO_MASK:
+		io.pio[port].mask = data;
+		io.pio[port].next = PIO_ANY;
+		return;
+	}
+	if (!(data & 1)) {
+		io.pio[port].vector = data;
+	} else if ((data & 0x0f) == 0x0f) {
+		uint8_t const mode = data >> 6;
+		if (mode != PIO_BIDIRECTIONAL || port == 0) {
+			io.pio[port].mode = mode;
+		}
+		if (mode == PIO_BIT_CONTROL) {
+			io.pio[port].next = PIO_IOR;
+		}
+	} else if ((data & 0x0f) == 0x07) {
+		io.pio[port].icw = data;
+		if (data & 0x10) {
+			io.pio[port].next = PIO_MASK;
+		}
+	} else if ((data & 0x0f) == 0x03) {
+		io.pio[port].icw = (uint8_t) ((data & 0x80) | (io.pio[port].icw & 0x7f));
+	}
+}
+
+// ---- The Z80's I/O ports: the TMPZ84C015's own (the first kind has none). The SIO's write registers
+// are kept and nothing else of it: nothing is attached to it, and the programs only set it up.
+
+static uint8_t portRead(uint16_t a) {
+	if (!io.second) {
+		return 0;
+	}
+	switch (a & 0xff) {
+	case 0x10: case 0x11: case 0x12: case 0x13:
+		return ctcRead(a & 3);
+	case 0x1c: case 0x1e:
+		return pioRead(a >> 1 & 1);
+	case 0xf0:
+		return io.wdtmr;
+	}
+	return 0;
+}
+
+static void portWrite(uint16_t a, uint8_t data) {
+	if (!io.second) {
+		return;
+	}
+	switch (a & 0xff) {
+	case 0x10: case 0x11: case 0x12: case 0x13:
+		ctcWrite(a & 3, data);
+		break;
+	case 0x19: case 0x1b: {
+		int const c = a >> 1 & 1;
+		io.sio[c].wr[io.sio[c].pointer] = data;
+		io.sio[c].pointer = io.sio[c].pointer ? 0 : data & 7;
+		break;
+	}
+	case 0x1c: case 0x1e:
+		io.pio[a >> 1 & 1].output = data;
+		break;
+	case 0x1d: case 0x1f:
+		pioControl(a >> 1 & 1, data);
+		break;
+	case 0xf0:
+		io.wdtmr = data;  // its watchdog's output goes nowhere on this board
+		break;
+	case 0xf4:
+		io.priority = data & 7;  // the order of the CTC, SIO and PIO in the daisy chain
+		break;
 	}
 }
 
@@ -347,14 +683,15 @@ static void busWrite(uint16_t a, uint8_t data) {
 #define Z80_READ(address) busRead(address)
 #define Z80_FETCH(address) busRead(address)
 #define Z80_WRITE(address, data) busWrite((address), (data))
-#define Z80_IN(address) ((void) (address), (uint8_t) 0)
-#define Z80_OUT(address, data) ((void) (address), (void) (data))
+#define Z80_IN(address) portRead(address)
+#define Z80_OUT(address, data) portWrite((address), (data))
 #include "z80.inc"
 
 // ---- Running
 
-bool model1ioPower(const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom, uint32_t eepromSize, uint8_t* sharedRam) {
+bool model1ioPower(bool second, const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom, uint32_t eepromSize, uint8_t* sharedRam) {
 	memset(&io, 0, sizeof(io));
+	io.second = second;
 	rom = bios;
 	romSize = bios ? biosSize : 0;
 	shared = sharedRam;
@@ -368,6 +705,18 @@ bool model1ioPower(const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom
 	}
 	io.eeprom.locked = 1;
 	io.eeprom.state = EE_IN_RESET;
+	// The TMPZ84C015's parts as MAME resets them: each CTC channel stopped with a time constant of 256,
+	// each PIO port an input with its mask set, the watchdog's mode register 0xfb.
+	for (int i = 0; i < 4; i++) {
+		io.ctc.ch[i].mode = CTC_RESET;
+		io.ctc.ch[i].tconst = 0x100;
+		io.ctc.ch[i].zeroAt = CTC_NEVER;
+	}
+	for (int i = 0; i < 2; i++) {
+		io.pio[i].mode = PIO_INPUT;
+		io.pio[i].mask = 0xff;
+	}
+	io.wdtmr = 0xfb;
 	z80Power(MOSFET_NMOS);
 	if (model1Mame285) {
 		// MAME starts its Z80 with these; Zilog's starts with AF and SP all ones (as ares has it).
@@ -376,7 +725,7 @@ bool model1ioPower(const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom
 		z80.sp = 0;
 		z80UnpackFlags();
 	}
-	io.running = romSize >= 0x4000;
+	io.running = romSize >= (second ? 0x8000u : 0x4000u);
 	return io.running;
 }
 
@@ -391,19 +740,33 @@ bool model1ioRunning(void) {
 }
 
 uint64_t model1ioTime(void) {
-	return io.clock * M1IO_UNITS_PER_CLOCK;
+	return unitsAt(io.clock);
 }
 
 void model1ioStep(void) {
+	if (io.second) {
+		// An interrupt the CTC asks for by now is taken before the next instruction (in mode 2, its
+		// vector from the daisy chain), as MAME's Z80 sees its line at an instruction's start.
+		ctcRun(io.clock);
+		if (ctcIrq() && z80.iff1 && !z80.ei) {
+			z80Irq(ctcAck());
+			return;
+		}
+	}
 	if (traceFile) {
 		traceLine();
 	}
+	// RETI tells the daisy chain that the interrupt being served is done.
+	bool const reti = io.second && z80.pc < romSize - 1 && rom[z80.pc] == 0xed && rom[z80.pc + 1] == 0x4d;
 	z80Instruction();
+	if (reti) {
+		ctcReti();
+	}
 	model1ioInstructions++;
 }
 
 uint8_t model1ioLamps(void) {
-	return io.portValue[5];
+	return io.portValue[io.second ? 3 : 5];
 }
 
 uint8_t model1ioDrive(void) {
