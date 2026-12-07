@@ -1,0 +1,81 @@
+# Roadmap
+
+The order: Model 1, then Model 2 (the original board and 2A, then 2B, then 2C), then Model 3. Model 1
+is the smallest whole machine, and everything on it but the V60 and its video is also on the
+original Model 2. One libretro core and one app run all three families.
+
+The hardware below is as MAME 0.289's drivers have it.
+
+## Model 1 (10 sets, 5 parents)
+
+- **Main processor:** NEC V60 (uPD70615) at 16 MHz. Ported (`src/cpu/v60`), tested on its own.
+- **Geometry:** one Fujitsu MB86233 "TGP" at 40 MHz, running an 8 KB program ROM that comes with
+  each set (three versions; MAME marks two of them as bad dumps). It takes the V60's commands through
+  FIFOs and a shared RAM. The video board's two other MB86233s aren't run as processors in MAME,
+  which does their work in C.
+- **Video:** flat-shaded polygons over the System 24 tile layers; 496x384 of a 656x424 field at a
+  16 MHz pixel clock, about 57.52 frames a second.
+- **Sound board:** a 68000 at 10 MHz, two MultiPCMs (315-5560) and a YM3438, fed by the main board
+  over a serial link at the MIDI rate. One set adds the DSB (a Z80 and MPEG audio).
+- **Also:** an I/O board with its own Z80, a link board for linked cabinets, and one set with an
+  i386SX tracker board.
+
+Next, in this order:
+
+1. The V60 checked against MAME's own V60 in lockstep on random code (a test program only, never in
+   the core), each difference settled from the manual.
+2. The board's memory map, interrupts and serial link, with the I/O board's inputs written straight
+   into its shared RAM, and the V60 running a set's start-up code (traced against MAME 0.285 to find
+   where they part).
+3. The MB86233, ported from MAME's interpreter, with its tests.
+4. The tile layers, then the polygons.
+5. The sound board: Arqulators' 68000, the MultiPCM and the YM3438.
+6. Controls, options and save states for real play; the I/O board's Z80 if a set needs it.
+
+## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
+
+- **Main processor:** Intel i960KB at 25 MHz, with a floating-point unit.
+- **Geometry**, by board (the i960 uploads its program at start):
+  - the original Model 2: MB86234 TGP at 50 MHz, with Model 1's sound and I/O boards;
+  - 2A-CRX: the MB86234; sound from a 68000 at 11.3 MHz and an SCSP; a 315-5649 I/O chip;
+  - 2B-CRX: an Analog Devices ADSP-21062 SHARC at 32 MHz (MAME runs it only through its recompiler);
+  - 2C-CRX: an MB86235 "TGPx4" at 20 MHz (also a recompiler in MAME).
+- **Video:** textured polygons over the System 24 tile layers, Model 1's timing.
+- **Also:** the 315-5881 decryption or 315-5838 decompression chip on some sets; link, drive and
+  force-feedback boards.
+
+The i960 is an interpreter. The SHARC and MB86235 are ported from MAME's interpreters, then given
+recompilers with Arqulators' emit/, since the ARM machines need them.
+
+## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
+
+- **Main processor:** PowerPC 603e at 66 MHz (Step 1.0) or 100 MHz (Step 1.5), and a 603e-class chip
+  at 166 MHz (Steps 2.0 and 2.1), with an MPC105 or MPC106 bridge and a 53C810 used for DMA.
+- **Graphics:** the Real3D Pro-1000 and a 2D tile generator.
+- **Sound:** a 68000 at 11.3 MHz and two SCSPs; some sets add a DSB.
+- **Also:** the 315-5881 on most Step 2.x sets, a JTAG check on the Real3D, a link board.
+
+MAME's PowerPC has no interpreter (only its recompiler), so arqMDL's is written from IBM's and
+Motorola's manuals, then given a recompiler (AArch64 and x86-64). Supermodel, the fullest record of
+the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or translated.
+
+## On ARM handhelds
+
+Estimates from the clock rates, not measured yet:
+
+- Model 1 should run on a Pi 5 and on RK3566 handhelds with interpreters; the TGP may want a
+  recompiler on the RK3566.
+- Model 2's original board and 2A as interpreters look right for the Pi 5 and tight on the RK3566;
+  2B and 2C need their recompilers on both. Textured polygons are drawn on the GPU.
+- Model 3 needs the PowerPC recompiler everywhere. Steps 1.0 and 1.5 look possible on the Pi 5;
+  Step 2.x is unknown until measured.
+
+## Shared with the other Arqulation emulators
+
+- **68000:** Arqulators' `cpu/m68k`, for every board's sound processor.
+- **SCSP:** arqSAT's, moved into Arqulators as a chip with its bus as macros so that Model 3 can have
+  two (arqSAT keeps its own until the shared one is at least as fast there). Its MIDI input, how the
+  Model 2 and 3 boards talk to their sound board, needs work.
+- **YM3438 and Z80:** arqGEN's, moved into Arqulators when the sound and I/O boards need them.
+- **The 315-5881 and MAME-style set loading:** arqDC needs both too; one copy in Arqulators, agreed
+  with it.

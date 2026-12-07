@@ -1,0 +1,51 @@
+# Copyright (c) 2026 Magnominus
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+cmake_minimum_required(VERSION 3.16)
+project(arqMDL C)
+if(NOT CMAKE_BUILD_TYPE)
+	set(CMAKE_BUILD_TYPE Release)
+endif()
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(ARQULATORS_TOOLS ON)
+add_subdirectory(arqulators)
+
+# The machine: a set's loading (src/sets.c, with the table tools/mksets.py makes in src/sets.inc) and
+# the boards. miniz reads the zips (Arqulators builds it with libchdr).
+add_library(arq_mdl STATIC src/mdl.c src/sets.c)
+target_include_directories(arq_mdl PUBLIC src
+	PRIVATE arqulators/common arqulators/deps/libchdr/deps/miniz-3.1.1)
+target_link_libraries(arq_mdl PUBLIC miniz m)
+target_compile_options(arq_mdl PRIVATE -O2 -Wall -Wextra)
+
+# The NEC V60, Model 1's main processor: a port of MAME's (src/cpu/v60), built with the board's bus.
+# v60test runs it on its own, on programs written from NEC's manual.
+add_executable(v60test tests/v60test.c)
+target_include_directories(v60test PRIVATE src/cpu/v60)
+target_link_libraries(v60test PRIVATE m)
+target_compile_options(v60test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+enable_testing()
+add_test(NAME v60test COMMAND v60test)
+
+# mdlrun runs a set without a frontend.
+add_executable(mdlrun tools/mdlrun.c)
+target_link_libraries(mdlrun PRIVATE arq_mdl)
+
+# The libretro core, with Arqulators' libretro pieces.
+add_library(arq_mdl_libretro SHARED libretro/libretro.c)
+target_link_libraries(arq_mdl_libretro PRIVATE arq_mdl arqulators-libretro)
+set_target_properties(arq_mdl_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+target_link_options(arq_mdl_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
+
+# arq_mdl, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake.
+option(ARQ_MDL_APP "Build arq_mdl, the standalone SDL2 app" OFF)
+if(ARQ_MDL_APP)
+	arqulators_app(arq_mdl-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		LIBS arq_mdl arqulators-libretro)
+endif()
