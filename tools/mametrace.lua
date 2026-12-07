@@ -14,7 +14,9 @@
 -- place of the V60, in the format `mdlrun -tio` writes: "Z", then PC, AF, BC, DE, HL, IX, IY, SP and the
 -- Z80's clocks since power-on. ARQ_TRACE_CPU=tgp traces the TGP, as `mdlrun -ttgp` does: "G", then PC,
 -- ST, A, B, D, P, B0, B1, X0, X1, I0, I1, C0, C1, R and its cycles since power-on (MAME names its PC
--- and ST curpc and curflags). (One CPU a run: tracelog writes to the trace of the debugger's visible CPU.)
+-- and ST curpc and curflags). ARQ_TRACE_CPU=snd traces the sound board's 68000, as `mdlrun -tsnd` does:
+-- "S", then PC, SR, D0 to D7, A0 to A7 and its clocks since power-on. (One CPU a run: tracelog writes to
+-- the trace of the debugger's visible CPU.)
 
 local file = os.getenv("ARQ_TRACE")
 local start = tonumber(os.getenv("ARQ_TRACE_START") or "0")
@@ -36,6 +38,22 @@ if os.getenv("ARQ_TRACE_CPU") == "io" then
 	debugger.visible_cpu = manager.machine.devices[":" .. cpu]
 	command = 'trace ' .. file .. ',' .. cpu .. ',noloop,{tracelog "Z %04X %04X %04X %04X %04X %04X %04X %04X %d\\n",'
 		.. 'pc,af,bc,de,hl,ix,iy,sp,totalcycles}'
+elseif os.getenv("ARQ_TRACE_CPU") == "snd" then
+	cpu = "m1audio:sndcpu"
+	debugger.visible_cpu = manager.machine.devices[":" .. cpu]
+	local f = "S %06X %04X"
+	local a = "curpc,sr"
+	for r = 0, 7 do
+		f = f .. " %08X"
+		a = a .. ",d" .. r
+	end
+	for r = 0, 6 do
+		f = f .. " %08X"
+		a = a .. ",a" .. r
+	end
+	f = f .. " %08X"
+	a = a .. ",sp"  -- MAME's name for A7 ("a7" would be read as a number)
+	command = 'trace ' .. file .. ',' .. cpu .. ',noloop,{tracelog "' .. f .. ' %d\\n",' .. a .. ',totalcycles}'
 elseif os.getenv("ARQ_TRACE_CPU") == "tgp" then
 	cpu = "tgp_copro"
 	debugger.visible_cpu = manager.machine.devices[":" .. cpu]
@@ -44,14 +62,15 @@ elseif os.getenv("ARQ_TRACE_CPU") == "tgp" then
 end
 
 local frame = 0
-local subscription
 local function begin()
 	debugger:command(command)
 end
 if start == 0 then
 	begin()
 end
-subscription = emu.add_machine_frame_notifier(function()
+-- A global: MAME drops a notifier when its subscription is garbage collected, which for a local
+-- comes some 50 frames after the script ends.
+arqTraceSubscription = emu.add_machine_frame_notifier(function()
 	frame = frame + 1
 	if frame == start then
 		begin()

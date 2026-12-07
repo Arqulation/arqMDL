@@ -4,20 +4,22 @@
 
 // mdlrun runs a set without a frontend:
 //
-//   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-shot png] [-mame285] [-q] set.zip
+//   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
+//          [-wav file] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
 // prints a hash of the last frame's picture and of all the sound, and what the board did that isn't
 // emulated yet. -t writes a trace of the main processor from the start of frame -ts (0 by default),
 // one line per instruction, in the format tools/mametrace.lua has MAME write (tools/tracecmp.py
-// compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP. -shot saves the last
-// frame's picture as a PNG. -mame285 has the board do what MAME 0.285 does where it differs from 0.289,
+// compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP, -tsnd for the sound board's 68000.
+// -shot saves the last frame's picture as a PNG, -wav all the sound as a WAV file. -mame285 has the board do what MAME 0.285 does where it differs from 0.289,
 // for comparing with traces from 0.285.
 
 #include "mdl.h"
 #include "model1.h"
 #include "model1io.h"
+#include "model1snd.h"
 #include "model1video.h"
 
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES  // mdlrun has its own crc32
@@ -67,14 +69,34 @@ static bool writeShot(const char* path) {
 	return ok;
 }
 
+// A WAV file's header for 16-bit stereo at the core's rate, with bytes of samples after it.
+static void writeWavHeader(FILE* f, uint32_t bytes) {
+	uint8_t h[44];
+	uint32_t const rate = MDL_AUDIO_RATE;
+	memcpy(h, "RIFF", 4);
+	uint32_t v = 36 + bytes;
+	memcpy(h + 4, (uint8_t[]) {(uint8_t) v, (uint8_t) (v >> 8), (uint8_t) (v >> 16), (uint8_t) (v >> 24)}, 4);
+	memcpy(h + 8, "WAVEfmt ", 8);
+	memcpy(h + 16, (uint8_t[]) {16, 0, 0, 0, 1, 0, 2, 0}, 8);
+	memcpy(h + 24, (uint8_t[]) {(uint8_t) rate, (uint8_t) (rate >> 8), (uint8_t) (rate >> 16), 0}, 4);
+	v = rate * 4;
+	memcpy(h + 28, (uint8_t[]) {(uint8_t) v, (uint8_t) (v >> 8), (uint8_t) (v >> 16), (uint8_t) (v >> 24)}, 4);
+	memcpy(h + 32, (uint8_t[]) {4, 0, 16, 0}, 4);
+	memcpy(h + 36, "data", 4);
+	memcpy(h + 40, (uint8_t[]) {(uint8_t) bytes, (uint8_t) (bytes >> 8), (uint8_t) (bytes >> 16), (uint8_t) (bytes >> 24)}, 4);
+	fwrite(h, 1, sizeof(h), f);
+}
+
 int main(int argc, char** argv) {
-	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-shot png] "
-		"[-mame285] [-q] set.zip\n";
+	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
+		"[-shot png] [-mame285] [-q] [-wav file] set.zip\n";
 	long frames = 0, traceStart = 0;
 	const char* path = NULL;
 	const char* tracePath = NULL;
 	const char* ioTracePath = NULL;
 	const char* tgpTracePath = NULL;
+	const char* sndTracePath = NULL;
+	const char* wavPath = NULL;
 	const char* shotPath = NULL;
 	bool quiet = false;
 	for (int i = 1; i < argc; i++) {
@@ -86,6 +108,10 @@ int main(int argc, char** argv) {
 			ioTracePath = argv[++i];
 		} else if (!strcmp(argv[i], "-ttgp") && i + 1 < argc) {
 			tgpTracePath = argv[++i];
+		} else if (!strcmp(argv[i], "-tsnd") && i + 1 < argc) {
+			sndTracePath = argv[++i];
+		} else if (!strcmp(argv[i], "-wav") && i + 1 < argc) {
+			wavPath = argv[++i];
 		} else if (!strcmp(argv[i], "-shot") && i + 1 < argc) {
 			shotPath = argv[++i];
 		} else if (!strcmp(argv[i], "-ts") && i + 1 < argc) {
@@ -108,6 +134,8 @@ int main(int argc, char** argv) {
 	FILE* trace = NULL;
 	FILE* ioTrace = NULL;
 	FILE* tgpTrace = NULL;
+	FILE* sndTrace = NULL;
+	FILE* wav = NULL;
 	if (tracePath && !(trace = fopen(tracePath, "w"))) {
 		fprintf(stderr, "mdlrun: %s couldn't be written\n", tracePath);
 		return 1;
@@ -119,6 +147,18 @@ int main(int argc, char** argv) {
 	if (tgpTracePath && !(tgpTrace = fopen(tgpTracePath, "w"))) {
 		fprintf(stderr, "mdlrun: %s couldn't be written\n", tgpTracePath);
 		return 1;
+	}
+	if (sndTracePath && !(sndTrace = fopen(sndTracePath, "w"))) {
+		fprintf(stderr, "mdlrun: %s couldn't be written\n", sndTracePath);
+		return 1;
+	}
+	if (wavPath && !(wav = fopen(wavPath, "wb"))) {
+		fprintf(stderr, "mdlrun: %s couldn't be written\n", wavPath);
+		return 1;
+	}
+	uint32_t wavBytes = 0;
+	if (wav) {
+		writeWavHeader(wav, 0);
 	}
 	char problem[512];
 	if (!mdlLoad(path, problem, sizeof(problem))) {
@@ -144,9 +184,14 @@ int main(int argc, char** argv) {
 			model1Trace(trace);
 			model1ioTrace(ioTrace);
 			model1TraceTgp(tgpTrace);
+			model1sndTrace(sndTrace);
 		}
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
+		if (wav) {
+			// Little-endian samples, as the machines this runs on store them.
+			wavBytes += (uint32_t) fwrite(mdlAudio, 2 * sizeof(int16_t), mdlAudioCount, wav) * 2 * sizeof(int16_t);
+		}
 	}
 	if (frames > 0) {
 		printf("%ld frames: picture %08x, sound %08x\n", frames, crc32(0, mdlVideo, sizeof(mdlVideo)), sound);
@@ -157,6 +202,7 @@ int main(int argc, char** argv) {
 		printf("TGP: %llu cycles run, %llu halted; V60 halted %llu ticks\n", (unsigned long long) c->tgpCycles,
 			(unsigned long long) c->tgpHalted, (unsigned long long) c->v60Halted);
 		printf("I/O board: %llu Z80 instructions\n", (unsigned long long) model1ioInstructions);
+		printf("sound board: %llu 68000 instructions\n", (unsigned long long) model1sndInstructions);
 		const struct Model1VideoCounts* v = &model1VideoCounts;
 		printf("video: at most %u quads and %u points a field, %llu dropped; %llu bad addresses, %llu lists cut; "
 			"polygon RAM used to word %#x\n", v->quadsMost, v->pointsMost, (unsigned long long) v->dropped,
@@ -172,6 +218,15 @@ int main(int argc, char** argv) {
 	model1Trace(NULL);
 	model1ioTrace(NULL);
 	model1TraceTgp(NULL);
+	model1sndTrace(NULL);
+	if (sndTrace) {
+		fclose(sndTrace);
+	}
+	if (wav) {
+		fseek(wav, 0, SEEK_SET);
+		writeWavHeader(wav, wavBytes);
+		fclose(wav);
+	}
 	if (tgpTrace) {
 		fclose(tgpTrace);
 	}

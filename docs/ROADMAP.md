@@ -28,10 +28,11 @@ Next, in this order:
    (its Z80, from Arqulators), traced against MAME 0.285 until a set waits for the geometry
    processor.
 3. Done: the MB86233, ported from MAME's interpreter, with its tests, and the board scheduled as
-   MAME schedules it. The trace goes on to where MAME's sound board answers over the serial link
-   (step 5); the TGP's own trace agrees with MAME's past that.
+   MAME schedules it.
 4. Done: the tile layers and the polygons, drawn as MAME 0.289 draws them.
-5. The sound board: Arqulators' 68000, the MultiPCM and the YM3438.
+5. Done: the sound board: Arqulators' 68000, the MultiPCMs, the YM3438 (Arqulators' OPN) and both
+   ends of the serial link, with the field timed as MAME's screen times it. The V60, the I/O board
+   and the sound board trace as MAME 0.285's do for a set's first 10 fields.
 6. The second kind of I/O board (five sets), then controls, options and save states for real play.
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
@@ -78,6 +79,7 @@ Estimates from the clock rates, not measured yet:
 - **SCSP:** arqSAT's, moved into Arqulators as a chip with its bus as macros so that Model 3 can have
   two (arqSAT keeps its own until the shared one is at least as fast there). Its MIDI input, how the
   Model 2 and 3 boards talk to their sound board, needs work.
-- **YM3438 and Z80:** arqGEN's, moved into Arqulators when the sound and I/O boards need them.
+- **YM3438 and Z80:** arqGEN's, in Arqulators (`snd/opn`, `cpu/z80`); the OPN takes the YM3438's
+  differences as a macro.
 - **The 315-5881 and MAME-style set loading:** arqDC needs both too; one copy in Arqulators, agreed
   with it.

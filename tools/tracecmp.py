@@ -2,14 +2,15 @@
 # Copyright (c) 2026 Magnominus
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Compares a trace from MAME (tools/mametrace.lua) with one from `mdlrun -t`, `-tio` or `-ttgp`,
+# Compares a trace from MAME (tools/mametrace.lua) with one from `mdlrun -t`, `-tio`, `-ttgp` or `-tsnd`,
 # instruction by instruction, and shows where they first part:
 #
 #   tracecmp.py mame.tr ours.tr [-a] [-l]
 #
 # Each "T" line is the V60's PC, PSW, R0 to R31 and clocks so far before an instruction; each "Z" line
 # the I/O board's Z80's PC, AF, BC, DE, HL, IX, IY, SP and clocks so far; each "G" line the TGP's PC, ST,
-# A, B, D, P, B0, B1, X0, X1, I0, I1, C0, C1, R and cycles so far. The PC, the V60's PSW and the clocks
+# A, B, D, P, B0, B1, X0, X1, I0, I1, C0, C1, R and cycles so far; each "S" line the sound board's 68000's
+# PC, SR, D0 to D7, A0 to A7 and clocks so far. The PC, the V60's PSW, the 68000's SR and the clocks
 # must agree from the first line (the clocks where both traces have them). A register is only compared
 # once both traces have held the same value in it (so what each processor held at reset, which the
 # program then sets, doesn't count). -a aligns the traces first, by skipping lines of ours until one
@@ -23,7 +24,8 @@ import sys
 V60 = (["PC", "PSW"] + ["R%d" % r for r in range(29)] + ["AP", "FP", "SP", "clock"], (0, 1, 34))
 Z80 = (["PC", "AF", "BC", "DE", "HL", "IX", "IY", "SP", "clock"], (0, 8))
 TGP = (["PC", "ST", "A", "B", "D", "P", "B0", "B1", "X0", "X1", "I0", "I1", "C0", "C1", "R", "clock"], (0, 15))
-KINDS = ("T ", "Z ", "G ")
+M68K = (["PC", "SR"] + ["D%d" % r for r in range(8)] + ["A%d" % r for r in range(8)] + ["clock"], (0, 1, 18))
+KINDS = ("T ", "Z ", "G ", "S ")
 
 
 def mame_lines(path):
@@ -76,6 +78,8 @@ def main():
 		NAMES, strict = Z80
 	elif any(line.startswith("G ") for line in first):
 		NAMES, strict = TGP
+	elif any(line.startswith("S ") for line in first):
+		NAMES, strict = M68K
 	if timeless:
 		mame = loose(mame, False)
 		ours = loose(ours, True)

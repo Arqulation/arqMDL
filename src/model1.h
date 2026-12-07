@@ -2,8 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// Sega's Model 1 board: the V60 and what it sees (memory map, interrupts, the serial link to the sound
-// board, the I/O board's shared RAM), and the coprocessor, the TGP (an MB86233), with its FIFOs, its RAM
+// Sega's Model 1 board: the V60 and what it sees (memory map, interrupts, its end of the serial link to
+// the sound board, the I/O board's shared RAM), and the coprocessor, the TGP (an MB86233), with its FIFOs, its RAM
 // and its tables. The memory map, interrupts and the coprocessor's glue follow MAME 0.289's model1.cpp
 // and model1_m.cpp (BSD-3-Clause, Olivier Galibert); see LICENSES/BSD-3-Clause-MAME.txt.
 
@@ -36,9 +36,17 @@ void model1Power(void);
 // Runs one field (424 lines).
 void model1RunFrame(void);
 
-// For the I/O board: runs the board's slices until it has run the one that holds time (in 80 MHz
+// For the I/O board: runs the board's slices until the V60 has run the one that holds time (in 80 MHz
 // units), before the Z80 makes an access the V60 can see at that time.
 void model1SyncTo(uint64_t time);
+
+// For the sound board: does the board's events up to time (and none after), before the 68000's
+// instruction or access at that time. The serial link's clock and the main board's end of the link are
+// the board's.
+void model1SyncEvents(uint64_t time);
+
+// The sound board's TxD, the main board's RxD.
+void model1Rxd(int state);
 
 // A trace of the V60, or of the TGP, one line per instruction in the format tools/mametrace.lua writes
 // from MAME, to compare the two; NULL for none.
@@ -59,7 +67,7 @@ struct Model1Counts {
 	uint64_t tgpCycles;       // the TGP's cycles run
 	uint64_t tgpHalted;       // and let pass while it was halted (waiting on a FIFO)
 	uint64_t v60Halted;       // the V60's ticks let pass while it was halted
-	uint64_t soundBytes;      // bytes sent to the sound board
+	uint64_t soundBytes;      // bytes the V60 wrote to the link
 	uint64_t fatal;           // stops at an instruction the V60 doesn't have
 	char fatalText[160];
 };

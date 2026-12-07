@@ -43,10 +43,18 @@ does.
 
 - **What the traces compare with.** The MAME here is 0.285; the board follows 0.289. `mdlrun
   -mame285` does what 0.285 does where they differ, for traces only: the interrupt mask reads 0
-  (0.289 reads it back), the two timers never run (0.289 has them), and the serial link to the sound
-  board raises level 3 only when the V60 writes its registers. 0.289's i8251 raises it at every bit
-  time while the link is idle, as the board does by default; 0.285's traces show it doesn't, and
-  whether the real board does is open.
+  (0.289 reads it back), the two timers never run (0.289 has them), and the serial link raises no
+  interrupt. 0.285 raises the sound interrupt at line 192 of every field instead, unmasked: level 3,
+  or level 0 for one set by its own name (not its clone's). That is worked out from 0.285's trace,
+  where the V60 takes it there, and from older MAME's source as remembered; 0.285's own source hasn't
+  been read. 0.289's i8251 raises level 3 at every bit time while the link can take or give a byte
+  and level 3 is unmasked, as the board does by default; what the real board does is open.
+- **The field's phase.** MAME's screen starts at the top of its vertical blank (line 384): the first
+  field is drawn 40 lines in (at the end of the blank) and the first vertical blank interrupt comes a
+  whole field in. The board does the same, which the V60's trace confirms. Where a real board's
+  field is at power-on is unknown. MAME's frame notifier, which `tools/mametrace.lua` counts, runs
+  one field behind `mdlrun`'s count, and the frame-done hook its snapshot scripts use two behind: a
+  MAME trace started at frame N lines up with `mdlrun -ts N` and `tracecmp.py -a`.
 - **The Z80 at power-on.** MAME starts it with AF 0x0040, IX and IY 0xffff and SP 0; Zilog's part
   starts with AF and SP 0xffff and the rest undefined, as ares has it, which the board follows (and
   `-mame285` doesn't). The I/O board's program sets them before it needs them.
@@ -65,6 +73,32 @@ does.
 - **The I/O board's analog inputs at rest** are worked out from MAME's input ports by
   `tools/mksets.py` (a pedal at the bottom of its range, a reversed one turned over), not yet
   checked against what MAME reads.
+
+## The sound board
+
+- **The serial link** is two i8251s ported from MAME 0.289's, with its diserial bit timing: the main
+  board's 500 kHz clock drives both chips' TxC and RxC, and each bit crosses at a clock edge. When
+  the V60 sends its first bytes, the sound board's chip isn't set up yet, and they are lost, in MAME
+  too.
+- **Running two leading processors.** The I/O board's Z80 and the sound board's 68000 each run
+  whole instructions and have the board catch up before an access the other side can see. When one
+  of them runs an instruction past the other's time, the board's events in between come one
+  instruction late for the other: rare, and the traces don't show it.
+- **The 68000's timing at the board's level:** 34 clocks from reset to its first instruction and 44
+  to take an interrupt, as the trace of MAME's has them. The core adds MAME's 4 clocks of interrupt
+  acknowledge.
+- **The YM3438's busy flag** reads set for 192 of its clocks after a data write, as MAME's ymfm has
+  it; 0.285's trace shows a sound program waiting on it. Reads at the chip's other three addresses
+  give 0, as ymfm has them; the chip's own behaviour there isn't settled.
+- **The MultiPCM** follows MAME's model, worked out in floating point from figures measured off the
+  chip. Its pan table is made with `pow` in double precision; whether MAME's resolves to the float
+  version, which could change an entry's last bit, hasn't been checked. A write after selecting one
+  of the voice numbers that map to no voice (7, 15, 23, 31) reaches past MAME's array of voices;
+  here it is dropped.
+- **The mix and the rate.** MAME's mix (the YM3438 at 0.30, each MultiPCM at 0.5 and clamped
+  first) is resampled to the frontend's rate by averaging each output sample's time, so loudness
+  matches MAME's and the samples don't.
+- **The DSB**, the digital sound board one set adds (a Z80 and an MPEG decoder), isn't emulated.
 
 ## The TGP
 

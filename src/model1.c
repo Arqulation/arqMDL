@@ -6,7 +6,9 @@
  * its emu/schedule.cpp (BSD-3-Clause, copyright Aaron Giles); see LICENSES/BSD-3-Clause-MAME.txt. */
 
 #include "model1.h"
+#include "i8251.h"
 #include "model1io.h"
+#include "model1snd.h"
 #include "model1video.h"
 
 #include "cpu/mb86233/mb86233.h"
@@ -74,21 +76,19 @@ static struct {
 	uint16_t timerMode, timerPeriod[2], timerVal[2];
 
 	// The serial link to the sound board: a uPD71051 (MAME's i8251).
-	struct {
-		uint8_t mode, command, status, next, txData, factor;
-		uint8_t shiftBits;  // bits of a byte still being sent
-		uint8_t shiftData;
-	} uart;
+	struct I8251 uart;
 
-	// Time, in the board's 80 MHz units (M1_UNIT_HZ): where the board is (the end of the slices run so
-	// far), the V60's ticks and the TGP's cycles since power-on (run, or let pass while halted), and when
-	// the board's events fall (the next line, the link's next bit time, the timers).
-	uint64_t time;
+	// Time, in the board's 80 MHz units (M1_UNIT_HZ): where the board is (its events are done up to
+	// it), where the V60 and the TGP have run to (time, or the end of a slice whose events wait), their
+	// ticks and cycles since power-on (run, or let pass while halted), and when the board's events fall
+	// (the next line, the link's clock's next edge, the timers).
+	uint64_t time, cpuAt;
+	bool eventsWaiting;  // the V60 and the TGP have run to cpuAt, whose events wait
 	uint64_t v60Total, tgpTotal;
 	bool v60Halted, tgpHalted;
 	struct HaltLine v60Halt, tgpHalt;
 	uint64_t irqSyncAt;  // the V60's interrupt line changed (it is changed at once; the board syncs)
-	uint64_t lineAt, uartAt, timerAt[2];
+	uint64_t lineAt, edgeAt, timerAt[2];
 	int line;
 	uint64_t frame;
 	bool stopped;  // at an instruction the V60 doesn't have
@@ -323,101 +323,41 @@ static void irqControl(uint8_t data) {
 	}
 }
 
-// ---- The serial link (MAME's i8251, at the byte level; the sound board isn't there yet)
+// ---- The serial link (MAME's i8251 and sound_ready_w)
 
-enum { UART_TX_READY = 0x01, UART_RX_READY = 0x02, UART_TX_EMPTY = 0x04 };
-enum { UART_NEXT_MODE, UART_NEXT_SYNC1, UART_NEXT_SYNC2, UART_NEXT_COMMAND };
-
-static void uartReset(void) {
-	m1.uart.next = UART_NEXT_MODE;
-	m1.uart.status = UART_TX_EMPTY | UART_TX_READY;
-	m1.uart.command = 0;
-	m1.uart.factor = 1;
-	m1.uart.shiftBits = 0;
-}
-
-static bool uartTxReady(void) {
-	return (m1.uart.command & 1) && (m1.uart.status & UART_TX_READY);
-}
-
-static bool uartRxReady(void) {
-	return (m1.uart.command & 4) && (m1.uart.status & UART_RX_READY);
-}
-
-// MAME's sound_ready_w: level 3 while the link can take or give a byte.
+// MAME's sound_ready_w, on each of the chip's RxRDY and TxRDY calls: level 3 while the link can take
+// or give a byte. MAME 0.285's link raises nothing (-mame285): its sound interrupt comes at line 192.
 static void soundReady(void) {
-	if ((uartTxReady() || uartRxReady()) && !(m1.irqMask & 8)) {
+	if (model1Mame285) {
+		return;
+	}
+	if ((i8251TxReady(&m1.uart) || i8251RxReady(&m1.uart)) && !(m1.irqMask & 8)) {
 		irqRaise(3);
 	}
 }
 
-static void uartStartTx(void) {
-	// A start bit, the data bits, the parity bit and the stop bits (1.5 counted as 2).
-	uint8_t const mode = m1.uart.mode;
-	m1.uart.shiftBits = (uint8_t) (1 + 5 + ((mode >> 2) & 3) + ((mode >> 4) & 1) + ((mode >> 6) >= 2 ? 2 : 1));
-	m1.uart.shiftData = m1.uart.txData;
-	m1.uart.status &= (uint8_t) ~UART_TX_EMPTY;
-	m1.uart.status |= UART_TX_READY;
+static void uartReadyLine(int state) {
+	(void) state;
+	soundReady();
 }
 
-// A bit time: the transmitter takes the next byte or goes empty, and sends a bit.
-static void uartBit(void) {
-	if (!m1.uart.shiftBits) {
-		if (!(m1.uart.status & UART_TX_READY) && (m1.uart.command & 1)) {
-			uartStartTx();
-		} else {
-			m1.uart.status |= UART_TX_EMPTY;
-		}
-		// MAME 0.285 raises level 3 only when the link's registers are written (as its traces show).
-		if (!model1Mame285) {
-			soundReady();
-		}
-	}
-	if (m1.uart.shiftBits && !--m1.uart.shiftBits) {
-		model1Counts.soundBytes++;
-	}
+static void uartTxd(int state) {
+	model1sndRxd(state);
+}
+
+void model1Rxd(int state) {
+	i8251WriteRxd(&m1.uart, state);
 }
 
 static uint8_t uartRead(int offset) {
-	if (offset) {
-		return (uint8_t) (0x80 | m1.uart.status);  // DSR (bit 7) isn't driven: MAME's default
-	}
-	m1.uart.status &= (uint8_t) ~UART_RX_READY;
-	return 0;
+	return i8251Read(&m1.uart, offset);
 }
 
 static void uartWrite(int offset, uint8_t data) {
 	if (!offset) {
-		m1.uart.txData = data;
-		m1.uart.status &= (uint8_t) ~UART_TX_READY;
-		if ((m1.uart.command & 1) && (m1.uart.status & (UART_TX_EMPTY | UART_TX_READY)) == UART_TX_EMPTY) {
-			uartStartTx();
-		}
-		soundReady();
-		return;
+		model1Counts.soundBytes++;
 	}
-	switch (m1.uart.next) {
-	case UART_NEXT_MODE:
-		m1.uart.mode = data;
-		m1.uart.factor = (data & 3) == 2 ? 16 : (data & 3) == 3 ? 64 : 1;
-		m1.uart.next = (data & 3) ? UART_NEXT_COMMAND : UART_NEXT_SYNC1;
-		break;
-	case UART_NEXT_SYNC1:
-		m1.uart.next = (m1.uart.mode & 0x80) ? UART_NEXT_COMMAND : UART_NEXT_SYNC2;
-		break;
-	case UART_NEXT_SYNC2:
-		m1.uart.next = UART_NEXT_COMMAND;
-		break;
-	default:
-		m1.uart.command = data;
-		if (data & 0x40) {
-			uartReset();
-		} else if (data & 0x10) {
-			m1.uart.status &= (uint8_t) ~0x38;
-		}
-		soundReady();
-		break;
-	}
+	i8251Write(&m1.uart, offset, data);
 }
 
 // ---- The timers (MAME's timer_r and timer_period_w): a period counts 0x800 ticks
@@ -443,7 +383,8 @@ static void timerSetPeriod(int i, uint16_t period) {
 
 // ---- The board's registers
 
-static uint16_t ioRead16(uint32_t a) {
+// mask: the byte lanes read (the uart, on D0-D7, is read only by a read of its lane).
+static uint16_t ioRead16(uint32_t a, uint16_t mask) {
 	switch (a >> 16) {
 	case 0x68:
 		if (a < 0x680004) {
@@ -457,7 +398,7 @@ static uint16_t ioRead16(uint32_t a) {
 		}
 		return 0;
 	case 0xc4:
-		return a < 0xc40004 ? uartRead((a >> 1) & 1) : 0;
+		return a < 0xc40004 && (mask & 0xff) ? uartRead((a >> 1) & 1) : 0;
 	case 0xd0:
 	case 0xd1:
 		return m1.coproRamAdr;
@@ -551,7 +492,7 @@ static void ioWrite16(uint32_t a, uint16_t data, uint16_t mask) {
 		case 0x2:
 			if (mask & 0xff) {
 				m1.irqMask = (uint8_t) data;
-				soundReady();
+				soundReady();  // MAME's irq_mask_w calls sound_ready_w
 			}
 			return;
 		case 0x4:
@@ -577,7 +518,7 @@ static void ioWrite16(uint32_t a, uint16_t data, uint16_t mask) {
 // The I/O space: the coprocessor's registers again (MAME's model1_io).
 static uint16_t portRead16(uint32_t p) {
 	p &= 0xffffff;
-	return (p >> 16) >= 0xd0 && (p >> 16) <= 0xdd ? ioRead16(p & ~1u) : 0;
+	return (p >> 16) >= 0xd0 && (p >> 16) <= 0xdd ? ioRead16(p & ~1u, 0xffff) : 0;
 }
 
 static void portWrite16(uint32_t p, uint16_t data, uint16_t mask) {
@@ -595,7 +536,7 @@ static inline uint8_t rd8(uint32_t a) {
 	if (p) {
 		return p[a & 0xffff];
 	}
-	return (uint8_t) (ioRead16(a & ~1u) >> ((a & 1) * 8));
+	return (uint8_t) (ioRead16(a & ~1u, (uint16_t) (0xff << ((a & 1) * 8))) >> ((a & 1) * 8));
 }
 
 static inline uint16_t rd16(uint32_t a) {
@@ -607,7 +548,7 @@ static inline uint16_t rd16(uint32_t a) {
 		return v;
 	}
 	if (!(a & 1) && !p) {
-		return ioRead16(a);
+		return ioRead16(a, 0xffff);
 	}
 	return (uint16_t) (rd8(a) | rd8(a + 1) << 8);
 }
@@ -932,7 +873,6 @@ void model1Power(void) {
 		memset(m1.ramA, 0xff, sizeof(m1.ramA));
 	}
 	m1.irqMask = 0xff;
-	uartReset();
 	mapMemory();
 	model1VideoPower();
 	v60Power();
@@ -959,8 +899,11 @@ void model1Power(void) {
 		coproDataWords = data->size / 4;
 	}
 	m1.v60Halt.at = m1.tgpHalt.at = m1.irqSyncAt = NEVER_AT;
+	// MAME's screen starts at the top of its vertical blank: the first field is drawn 40 lines in, and
+	// the first vertical blank interrupt comes a whole field in.
+	m1.line = M1_VBLANK_LINE;
 	m1.lineAt = M1_LINE_UNITS;
-	m1.uartAt = 0;
+	m1.edgeAt = M1_EDGE_UNITS;
 	m1.timerAt[0] = m1.timerAt[1] = NEVER_AT;
 	running = RUN_NONE;
 	runCycles = 0;
@@ -974,6 +917,13 @@ void model1Power(void) {
 	const struct MdlRegionData* eeprom = &mdlGame.region[MDL_REGION_IOBOARD_EEPROM];
 	model1ioInstructions = 0;
 	model1ioPower(mdlGame.set->features & MDL_IO2 ? NULL : bios->data, bios->size, eeprom->data, eeprom->size, m1.dpram);
+	// The link, in MAME's order: the chips made, the sound board reset (with its end of the link), then
+	// the main board's end, then the main board's own reset holds its CTS low.
+	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReadyLine, uartReadyLine};
+	i8251Power(&m1.uart, 0);
+	model1sndPower();
+	i8251Reset(&m1.uart);
+	i8251WriteCts(&m1.uart, 0);
 }
 
 // The V60's part of a slice: to the target, or (halted) letting the time pass. An instruction it doesn't
@@ -1041,11 +991,10 @@ static inline uint64_t earliest(uint64_t a, uint64_t b) {
 }
 
 // The board's next event: the link's clock's next edge (every 80 units: it runs at 500 kHz), a line, a
-// bit time, a timer, or a sync due.
+// timer, or a sync due.
 static uint64_t nextEventAt(void) {
-	uint64_t at = (m1.time / M1_EDGE_UNITS + 1) * M1_EDGE_UNITS;
+	uint64_t at = m1.edgeAt;
 	at = earliest(at, m1.lineAt);
-	at = earliest(at, m1.uartAt);
 	for (int i = 0; i < 2; i++) {
 		if (m1.timerPeriod[i]) {
 			at = earliest(at, m1.timerAt[i]);
@@ -1088,9 +1037,14 @@ static void runEvents(void) {
 			m1.timerAt[i] += (uint64_t) 0x800 * m1.timerPeriod[i] * M1_V60_UNITS;
 		}
 	}
-	if (m1.uartAt <= now) {
-		m1.uartAt += (uint64_t) M1_EDGE_UNITS * 2 * m1.uart.factor;  // a bit time: 1, 16 or 64 of the clock's
-		uartBit();
+	if (m1.edgeAt <= now) {
+		// The link's clocks (the sound board's first, as MAME made them): TxC then RxC on each chip. Each
+		// sends a bit on a falling edge and samples one on a rising edge.
+		int const level = (int) ((m1.edgeAt / M1_EDGE_UNITS) & 1);
+		m1.edgeAt += M1_EDGE_UNITS;
+		model1sndEdge(level);
+		i8251WriteTxc(&m1.uart, level);
+		i8251WriteRxc(&m1.uart, level);
 	}
 	if (m1.lineAt <= now) {
 		m1.lineAt += M1_LINE_UNITS;
@@ -1110,6 +1064,10 @@ static void runEvents(void) {
 			if ((m1.listctl[0] & 4) && (m1.frame & 1)) {
 				m1.listctl[0] ^= 0x40;
 			}
+		} else if (m1.line == M1_VBLANK_LINE / 2 && model1Mame285) {
+			// MAME 0.285's sound interrupt, unmasked: level 0 for one set by its own name (not its
+			// clones'), level 3 for the rest.
+			irqRaise(mdlGame.set->name == 0xf33db1e4 ? 0 : 3);
 		}
 	}
 	// The syncs, until none is due (a FIFO's check can ask for a halt, due at once).
@@ -1147,34 +1105,72 @@ static void runEvents(void) {
 	}
 }
 
-// The next slice: the V60, then the TGP, then what is due. (The I/O board's Z80 comes after them in
-// MAME's order; here it leads, and runs the slices up to each of its accesses the V60 can see.)
-static void runSlice(void) {
+// A slice runs in two parts: the V60 and the TGP up to the board's next event (or a sync), then what is
+// due at its end. The I/O board's Z80 and the sound board's 68000 come after them in MAME's order; here
+// they lead, each an instruction at a time, and have the board catch up: the Z80 needs the V60 to have run
+// the slice that holds each of its accesses (it sees the V60 through the RAM they share), and the 68000
+// needs the board's events done up to each of its instructions and accesses, and none after (it sees the
+// link's clock and the main board's end of the link). So a slice's events wait until the 68000 has passed
+// them.
+static void runSliceCpus(void) {
 	uint64_t target = nextEventAt();
 	headAt = target;
 	runV60(&target);
 	runTgp(&target);
-	m1.time = target;
+	m1.cpuAt = target;
+	m1.eventsWaiting = true;
+}
+
+static void runSliceEvents(void) {
+	m1.time = m1.cpuAt;
+	m1.eventsWaiting = false;
 	runEvents();
 }
 
 void model1SyncTo(uint64_t time) {
-	while (m1.time <= time) {
-		runSlice();
+	while (m1.cpuAt <= time) {
+		if (!m1.eventsWaiting) {
+			runSliceCpus();
+		} else if (model1sndRunning() && model1sndTime() < m1.cpuAt) {
+			model1sndStep();
+		} else {
+			runSliceEvents();
+		}
+	}
+}
+
+void model1SyncEvents(uint64_t time) {
+	for (;;) {
+		if (m1.eventsWaiting) {
+			if (m1.cpuAt > time) {
+				return;
+			}
+			runSliceEvents();
+		} else {
+			if (nextEventAt() > time) {
+				return;
+			}
+			runSliceCpus();
+		}
 	}
 }
 
 void model1RunFrame(void) {
 	frameDone = false;
 	while (!frameDone) {
-		if (model1ioRunning()) {
+		bool const io = model1ioRunning(), snd = model1sndRunning();
+		if (io && (!snd || model1ioTime() <= model1sndTime())) {
 			// The V60 runs the slice the Z80 has reached, then the Z80 an instruction.
 			model1SyncTo(model1ioTime());
 			if (!frameDone) {
 				model1ioStep();
 			}
+		} else if (snd) {
+			model1sndStep();  // it has the board catch up first
+		} else if (m1.eventsWaiting) {
+			runSliceEvents();
 		} else {
-			runSlice();
+			runSliceCpus();
 		}
 	}
 }
