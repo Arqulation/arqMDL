@@ -52,6 +52,12 @@ uint8_t model1ioLamps(void);
 uint8_t model1ioDrive(void);
 
 // The board's state, for save states: its size and a copy in or out.
+// The EEPROM's cells, for keeping with the power off: 128 bytes, each cell low byte first (as a set's
+// default is), out and in.
+enum { M1IO_EEPROM_BYTES = 128 };
+void model1ioEepromSave(uint8_t* data);
+void model1ioEepromLoad(const uint8_t* data);
+
 size_t model1ioStateSize(void);
 void model1ioStateSave(void* data);
 void model1ioStateLoad(const void* data);

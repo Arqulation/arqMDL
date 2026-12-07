@@ -1191,6 +1191,20 @@ void model1SyncEvents(uint64_t time) {
 	}
 }
 
+// ---- What is kept with the power off
+
+_Static_assert(M1_NVRAM_BYTES == sizeof(m1.ramA) + M1IO_EEPROM_BYTES, "the kept memory's size");
+
+void model1NvramSave(uint8_t* data) {
+	memcpy(data, m1.ramA, sizeof(m1.ramA));
+	model1ioEepromSave(data + sizeof(m1.ramA));
+}
+
+void model1NvramLoad(const uint8_t* data) {
+	memcpy(m1.ramA, data, sizeof(m1.ramA));
+	model1ioEepromLoad(data + sizeof(m1.ramA));
+}
+
 // ---- Save states
 
 enum { STATE_PARTS = 4 };

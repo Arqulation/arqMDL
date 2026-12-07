@@ -37,7 +37,8 @@ Next, in this order:
    TGP into the 490th field of one of them.
 7. Controls, options and save states for real play. Done so far: save states, the whole board,
    checked by running on from a loaded state (`mdlrun -statetest`) for every set; the controls,
-   each set's from MAME's input ports, on the RetroPad.
+   each set's from MAME's input ports, on the RetroPad; the battery-backed RAM and the EEPROM kept
+   between sessions. No options yet: Model 1 has none a player needs (its DIP switches are unused).
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
 

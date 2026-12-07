@@ -68,6 +68,14 @@ void mdlUnload(void);
 void mdlPower(void);
 void mdlRunFrame(void);
 
+// What the set's boards keep with their power off (battery-backed RAM, EEPROMs), for the frontend to
+// save between sessions and put back: mdlSaveSize bytes at mdlSaveData (0 and NULL for none), the
+// board's after each frame. Written after a load or a power-on, they go into the board before its
+// first frame (after a power-on, what was there before it stays: the battery keeps it), unless a state
+// is loaded first.
+size_t mdlSaveSize(void);
+uint8_t* mdlSaveData(void);
+
 // Save states, between frames: a header (the version and the set), the frame count and the board's
 // whole state. Its size is fixed for a set. A state loads only into the set and the build that saved it
 // (the build by its version and its structures' sizes): false, and nothing changed, if it doesn't.

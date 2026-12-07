@@ -30,7 +30,8 @@ were; the files MAME marks as bad dumps are counted the same way.
 
 `build/arq_mdl_libretro.so`, with `libretro/arq_mdl_libretro.info` beside it in the frontend's info
 folder. The content is the set's zip as it is: the core reads the zip itself (and its parent's), so
-the frontend must not unpack it. Save states work; there are no options yet.
+the frontend must not unpack it. Save states work, and the frontend keeps what the boards keep with
+their power off (the battery-backed RAM and the I/O board's EEPROM) as the core's save RAM. There are no options yet.
 
 Each player's pad has the coin on Select and the start on Start, the set's buttons on B, A, Y, X, L,
 R, L2 and R2 in MAME's order (leaving out a trigger that has a pedal), a joystick on the d-pad, and an
@@ -56,6 +57,9 @@ differs (`docs/OPEN-QUESTIONS.md`), for comparing with it only.
 `-input file` plays the pads from a file, a line for each change: the frame, the pad (0 or 1), its
 buttons in hex as libretro numbers them (bit 0 B, 2 Select, 3 Start, 4 to 7 the d-pad, 8 A ...), then
 optionally the left stick's x and y and the triggers' L2 and R2, each held from that frame on.
+
+`-save file` keeps the battery-backed RAM and the EEPROM in a file: read before the first frame if it
+is there, written once the frames are run.
 
 `-statetest frame` saves a state before that frame, and once the frames are run powers the board on
 again, runs a few frames, loads the state and runs the same frames from it: it says whether the

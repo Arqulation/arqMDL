@@ -211,12 +211,11 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 	(void) code;
 }
 
+// Save RAM: the boards' battery-backed RAM and EEPROM (mdl.h).
 void* retro_get_memory_data(unsigned id) {
-	(void) id;
-	return NULL;
+	return loaded && id == RETRO_MEMORY_SAVE_RAM ? mdlSaveData() : NULL;
 }
 
 size_t retro_get_memory_size(unsigned id) {
-	(void) id;
-	return 0;
+	return loaded && id == RETRO_MEMORY_SAVE_RAM ? mdlSaveSize() : 0;
 }

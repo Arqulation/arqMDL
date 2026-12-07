@@ -40,6 +40,19 @@ static bool model1(void) {
 	return mdlGame.set && mdlGame.set->board == MDL_MODEL1;
 }
 
+// ---- What is kept with the power off
+
+static uint8_t saveData[M1_NVRAM_BYTES];
+static bool saveIn;  // saveData goes into the board before the next frame
+
+size_t mdlSaveSize(void) {
+	return model1() ? sizeof(saveData) : 0;
+}
+
+uint8_t* mdlSaveData(void) {
+	return model1() ? saveData : NULL;
+}
+
 // ---- Controls
 
 static const char* const buttonNames[] = {
@@ -185,6 +198,9 @@ bool mdlLoad(const char* path, char* problem, size_t size) {
 	snprintf(problem, size, "%s", mdlGame.problem);
 	bindControls();
 	mdlPower();
+	if (model1()) {
+		model1NvramSave(saveData);  // the set's defaults, until the frontend puts its own there
+	}
 	return true;
 }
 
@@ -199,14 +215,20 @@ void mdlPower(void) {
 	mdlAudioCount = 0;
 	if (model1()) {
 		model1Power();
+		saveIn = true;
 	}
 }
 
 void mdlRunFrame(void) {
 	bool sound = false;
 	if (model1()) {
+		if (saveIn) {
+			model1NvramLoad(saveData);
+			saveIn = false;
+		}
 		applyPads();
 		model1RunFrame();
+		model1NvramSave(saveData);
 		sound = model1sndRunning();
 	}
 	state.frames++;
@@ -256,5 +278,6 @@ bool mdlStateLoad(const void* data, size_t size) {
 		return false;
 	}
 	memcpy(&state, p, sizeof(state));
+	saveIn = false;  // the state's memory stands
 	return true;
 }

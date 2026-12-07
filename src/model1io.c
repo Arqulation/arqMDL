@@ -856,6 +856,19 @@ uint8_t model1ioDrive(void) {
 	return io.portValue[4];
 }
 
+void model1ioEepromSave(uint8_t* data) {
+	for (int i = 0; i < EE_CELLS; i++) {
+		data[2 * i] = (uint8_t) io.eeprom.cell[i];
+		data[2 * i + 1] = (uint8_t) (io.eeprom.cell[i] >> 8);
+	}
+}
+
+void model1ioEepromLoad(const uint8_t* data) {
+	for (int i = 0; i < EE_CELLS; i++) {
+		io.eeprom.cell[i] = (uint16_t) (data[2 * i] | data[2 * i + 1] << 8);
+	}
+}
+
 size_t model1ioStateSize(void) {
 	return sizeof(io);
 }

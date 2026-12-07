@@ -52,6 +52,13 @@ void model1SyncEvents(uint64_t time);
 // The sound board's TxD, the main board's RxD.
 void model1Rxd(int state);
 
+// What the boards keep with their power off, for the frontend to save between sessions: the main
+// board's battery-backed RAM (64 KB, as the V60 sees it) then the I/O board's EEPROM
+// (model1ioEepromSave), out and in.
+enum { M1_NVRAM_BYTES = 0x10000 + 128 };
+void model1NvramSave(uint8_t* data);
+void model1NvramLoad(const uint8_t* data);
+
 // Save states, between frames: the board's whole state (its processors, RAM and time, and the video's,
 // the I/O board's and the sound board's), as copies of their structures with the size of each first.
 // A state from a build whose structures differ in size is refused (false), and one whose structures
