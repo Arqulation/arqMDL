@@ -18,7 +18,9 @@ add_subdirectory(arqulators)
 # The machine: a set's loading (src/sets.c, with the table tools/mksets.py makes in src/sets.inc) and
 # the boards. miniz reads the zips (Arqulators builds it with libchdr); the I/O board's Z80 is
 # Arqulators' (cpu/z80).
-add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model1io.c)
+add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model1io.c src/model1video.c)
+# The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
+set_source_files_properties(src/model1video.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_include_directories(arq_mdl PUBLIC src
 	PRIVATE arqulators/common arqulators/deps/libchdr/deps/miniz-3.1.1)
 target_link_libraries(arq_mdl PUBLIC miniz m PRIVATE arqulators-z80)
@@ -45,6 +47,7 @@ add_test(NAME mb86233test COMMAND mb86233test)
 # mdlrun runs a set without a frontend.
 add_executable(mdlrun tools/mdlrun.c)
 target_link_libraries(mdlrun PRIVATE arq_mdl)
+target_include_directories(mdlrun PRIVATE arqulators/deps/libchdr/deps/miniz-3.1.1)
 
 # The libretro core, with Arqulators' libretro pieces.
 add_library(arq_mdl_libretro SHARED libretro/libretro.c)

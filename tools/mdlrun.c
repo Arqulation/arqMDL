@@ -4,19 +4,24 @@
 
 // mdlrun runs a set without a frontend:
 //
-//   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-mame285] [-q] set.zip
+//   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-shot png] [-mame285] [-q] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
 // prints a hash of the last frame's picture and of all the sound, and what the board did that isn't
 // emulated yet. -t writes a trace of the main processor from the start of frame -ts (0 by default),
 // one line per instruction, in the format tools/mametrace.lua has MAME write (tools/tracecmp.py
-// compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP. -mame285 has the board do what MAME
-// 0.285 does where it differs from 0.289, for comparing with traces from 0.285.
+// compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP. -shot saves the last
+// frame's picture as a PNG. -mame285 has the board do what MAME 0.285 does where it differs from 0.289,
+// for comparing with traces from 0.285.
 
 #include "mdl.h"
 #include "model1.h"
 #include "model1io.h"
+#include "model1video.h"
+
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES  // mdlrun has its own crc32
+#include "miniz.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -43,13 +48,34 @@ static uint32_t crc32(uint32_t crc, const void* data, size_t size) {
 	return ~crc;
 }
 
+// The picture as an RGB PNG.
+static bool writeShot(const char* path) {
+	static uint8_t rgb[MDL_VIDEO_WIDTH * MDL_VIDEO_HEIGHT * 3];
+	for (int i = 0; i < MDL_VIDEO_WIDTH * MDL_VIDEO_HEIGHT; i++) {
+		rgb[3 * i] = (uint8_t) (mdlVideo[i] >> 16);
+		rgb[3 * i + 1] = (uint8_t) (mdlVideo[i] >> 8);
+		rgb[3 * i + 2] = (uint8_t) mdlVideo[i];
+	}
+	size_t size = 0;
+	void* png = tdefl_write_image_to_png_file_in_memory_ex(rgb, MDL_VIDEO_WIDTH, MDL_VIDEO_HEIGHT, 3, &size, 6, MZ_FALSE);
+	FILE* f = png ? fopen(path, "wb") : NULL;
+	bool const ok = f && fwrite(png, 1, size, f) == size;
+	if (f && fclose(f)) {
+		return false;
+	}
+	mz_free(png);
+	return ok;
+}
+
 int main(int argc, char** argv) {
-	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-mame285] [-q] set.zip\n";
+	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-shot png] "
+		"[-mame285] [-q] set.zip\n";
 	long frames = 0, traceStart = 0;
 	const char* path = NULL;
 	const char* tracePath = NULL;
 	const char* ioTracePath = NULL;
 	const char* tgpTracePath = NULL;
+	const char* shotPath = NULL;
 	bool quiet = false;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
@@ -60,6 +86,8 @@ int main(int argc, char** argv) {
 			ioTracePath = argv[++i];
 		} else if (!strcmp(argv[i], "-ttgp") && i + 1 < argc) {
 			tgpTracePath = argv[++i];
+		} else if (!strcmp(argv[i], "-shot") && i + 1 < argc) {
+			shotPath = argv[++i];
 		} else if (!strcmp(argv[i], "-ts") && i + 1 < argc) {
 			traceStart = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
@@ -129,8 +157,16 @@ int main(int argc, char** argv) {
 		printf("TGP: %llu cycles run, %llu halted; V60 halted %llu ticks\n", (unsigned long long) c->tgpCycles,
 			(unsigned long long) c->tgpHalted, (unsigned long long) c->v60Halted);
 		printf("I/O board: %llu Z80 instructions\n", (unsigned long long) model1ioInstructions);
+		const struct Model1VideoCounts* v = &model1VideoCounts;
+		printf("video: at most %u quads and %u points a field, %llu dropped; %llu bad addresses, %llu lists cut; "
+			"polygon RAM used to word %#x\n", v->quadsMost, v->pointsMost, (unsigned long long) v->dropped,
+			(unsigned long long) v->badAddresses, (unsigned long long) v->listsCut, v->polyRamMost);
 		if (c->fatal) {
 			printf("V60 stopped: %s", c->fatalText);
+		}
+		if (shotPath && !writeShot(shotPath)) {
+			fprintf(stderr, "mdlrun: %s couldn't be written\n", shotPath);
+			return 1;
 		}
 	}
 	model1Trace(NULL);

@@ -76,6 +76,28 @@ does.
 - **A float out of an integer's range** (or NaN) converts to 0x80000000, as MAME does on x86-64; what
   the chip does is open.
 
+## The video
+
+The video is MAME 0.289's simulation: what the board's two other MB86233s and its rasterizer do is
+modelled in C, not run, so its open questions are MAME's.
+
+- **Changes since 0.285 that MAME made from pictures, not documents:** pen colors at half brightness
+  where bit 15 of the palette entry is clear; a checkerboard (moiré) quad on the pixels where x and y
+  are both even or both odd, the other phase from 0.285's; color modes in bits 10 and 11 of a texture
+  word (unlit, blinking); specular light; objects over the HUD that show only through its dark
+  pixels (any channel at 8 or below); direct polygons not clipped to the view; wires drawn as lines.
+  arqMDL follows 0.289 in all of them.
+- **What MAME leaves to chance:** a display list without an end, an upload or object outside the
+  color RAM, polygon RAM or ROM, and more polygons than its arrays hold run past MAME's arrays or
+  never stop. Here the walk stops after 65,536 commands, reads outside give 0, writes outside are
+  dropped and polygons past 32,768 in a viewport are dropped, each counted (`mdlrun` prints them). None
+  of the sets that get that far does any of it in its first 1,500 fields.
+- **The polygon RAM** is 0x40000 words, what MAME saves in its save states (it allocates 0x400000);
+  the sets use under 0x600.
+- **When the picture is drawn:** at the end of the vertical blank, before the field's number goes
+  up, as MAME does with VIDEO_UPDATE_AFTER_VBLANK. The drawing sets bit 6 of the list control from
+  bit 3 when bit 2 is clear, which the V60 can read.
+
 ## The sets
 
 - MAME 0.289 marks two of the three TGP program ROMs (315-5711 and 315-5724) as bad dumps. The sets

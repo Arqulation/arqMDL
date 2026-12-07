@@ -30,7 +30,7 @@ Next, in this order:
 3. Done: the MB86233, ported from MAME's interpreter, with its tests, and the board scheduled as
    MAME schedules it. The trace goes on to where MAME's sound board answers over the serial link
    (step 5); the TGP's own trace agrees with MAME's past that.
-4. The tile layers, then the polygons.
+4. Done: the tile layers and the polygons, drawn as MAME 0.289 draws them.
 5. The sound board: Arqulators' 68000, the MultiPCM and the YM3438.
 6. The second kind of I/O board (five sets), then controls, options and save states for real play.
 

@@ -7,6 +7,7 @@
 
 #include "model1.h"
 #include "model1io.h"
+#include "model1video.h"
 
 #include "cpu/mb86233/mb86233.h"
 #include "cpu/v60/v60.h"
@@ -933,6 +934,7 @@ void model1Power(void) {
 	m1.irqMask = 0xff;
 	uartReset();
 	mapMemory();
+	model1VideoPower();
 	v60Power();
 	// The TGP, its ROMs, and the board's time.
 	mb86233Power();
@@ -1059,6 +1061,22 @@ static uint64_t nextEventAt(void) {
 	return at;
 }
 
+static void renderField(void) {
+	const struct MdlRegionData* poly = &mdlGame.region[MDL_REGION_POLYGONS];
+	struct Model1VideoRam const ram = {
+		.tile = m1.tile,
+		.chars = m1.chars,
+		.palette = m1.palette,
+		.colorXlat = m1.colorXlat,
+		.list = {m1.list[0], m1.list[1]},
+		.listctl = m1.listctl,
+		.polyRom = poly->data,
+		.polyRomSize = poly->data ? poly->size : 0,
+		.frame = m1.frame,
+	};
+	model1VideoRender(&ram, mdlVideo);
+}
+
 // What is due when a slice ends: the board's events (MAME's timers), then the syncs.
 static void runEvents(void) {
 	uint64_t const now = m1.time;
@@ -1078,6 +1096,8 @@ static void runEvents(void) {
 		m1.lineAt += M1_LINE_UNITS;
 		if (++m1.line == M1_LINES) {
 			m1.line = 0;
+			// MAME draws the field when the vertical blank ends, before the field's number goes up.
+			renderField();
 			m1.frame++;
 			model1Counts.pc = PC;
 			frameDone = true;
