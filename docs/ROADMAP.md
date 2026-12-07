@@ -18,7 +18,7 @@ The hardware below is as MAME 0.289's drivers have it.
 - **Sound board:** a 68000 at 10 MHz, two MultiPCMs (315-5560) and a YM3438, fed by the main board
   over a serial link at the MIDI rate. One set adds the DSB (a Z80 and MPEG audio).
 - **Also:** an I/O board with its own Z80 (two kinds, both emulated), a link board for linked
-  cabinets, and one set with an i386SX tracker board.
+  cabinets, and one set with an i386SX tracker board (not run: in MAME it is connected to nothing).
 
 Next, in this order:
 

@@ -101,6 +101,13 @@ does.
   as long as one of those changed, but a build from another compiler, or for a machine of the other
   byte order, isn't caught and must not be given one. The TGP's program, its table ROM and the pens
   are worked out again from the set and the palette, and the video's per-field lists start empty.
+- **The tracker board** (one set, for its headset) isn't run. In MAME 0.289 it is an i386SX at 16 MHz
+  with 16 KB of RAM and its 32 KB ROM, connected to nothing: no memory or line of the main board's
+  or the I/O board's, so nothing the board runs could see it run. What MAME does instead is put a
+  pose in the RAM the main board shares with the I/O board at reset (the camera looking ahead),
+  where the tracker's position would be; the board does the same (0.285 doesn't, nor `-mame285`).
+  How the real tracker reaches the board, and what it reports, is open; MAME marks the set not
+  working.
 
 ## The second I/O board
 
