@@ -87,6 +87,12 @@ does.
   `tools/mksets.py`: an axis MAME reverses rests at the other end of its range if it rests at an end
   (a pedal), and where it is if it rests between them (a stick). The second board's Z80 reads the
   same values as MAME's in its traces of two sets.
+- **Save states** are the board's structures copied as they are, taken between fields, where MAME's
+  are its registered variables: one can't load the other's. A state carries a version, raised when a
+  structure changes, and each structure's size: a state from a build with other structures is refused
+  as long as one of those changed, but a build from another compiler, or for a machine of the other
+  byte order, isn't caught and must not be given one. The TGP's program, its table ROM and the pens
+  are worked out again from the set and the palette, and the video's per-field lists start empty.
 
 ## The second I/O board
 

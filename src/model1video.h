@@ -26,11 +26,11 @@ struct Model1VideoRam {
 	uint64_t frame;            // the field's number (MAME's frame_number), for blinking colors
 };
 
-// The video's own state: the color and polygon RAMs the display lists fill, the light parameters and
-// the view. No pointers, so that a save state is a copy of it.
-struct Model1Video;
-extern struct Model1Video* model1Video;
+// The video's own state, for save states: the color and polygon RAMs the display lists fill, the light
+// parameters and the view. No pointers, so that a state is a copy of it.
 size_t model1VideoStateSize(void);
+void model1VideoStateSave(void* data);
+void model1VideoStateLoad(const void* data);
 
 void model1VideoPower(void);
 

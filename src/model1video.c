@@ -65,13 +65,20 @@ struct Model1Video {
 };
 
 static struct Model1Video video;
-struct Model1Video* model1Video = &video;
 struct Model1VideoCounts model1VideoCounts;
 
 #define view (video.view)
 
 size_t model1VideoStateSize(void) {
 	return sizeof(video);
+}
+
+void model1VideoStateSave(void* data) {
+	memcpy(data, &video, sizeof(video));
+}
+
+void model1VideoStateLoad(const void* data) {
+	memcpy(&video, data, sizeof(video));
 }
 
 void model1VideoPower(void) {

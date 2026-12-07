@@ -52,6 +52,14 @@ void model1SyncEvents(uint64_t time);
 // The sound board's TxD, the main board's RxD.
 void model1Rxd(int state);
 
+// Save states, between frames: the board's whole state (its processors, RAM and time, and the video's,
+// the I/O board's and the sound board's), as copies of their structures with the size of each first.
+// A state from a build whose structures differ in size is refused (false), and one whose structures
+// differ otherwise isn't caught: mdl.c's header carries a version for that.
+size_t model1StateSize(void);
+void model1StateSave(void* data);
+bool model1StateLoad(const void* data, size_t size);
+
 // A trace of the V60, or of the TGP, one line per instruction in the format tools/mametrace.lua writes
 // from MAME, to compare the two; NULL for none.
 void model1Trace(FILE* file);

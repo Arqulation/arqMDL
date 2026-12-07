@@ -16,6 +16,7 @@ processor, its I/O board and its sound board, draws its picture and plays its so
 | Model 1 video | The System 24 tile layers (Sega's 315-5292: four maps with window masks, line scroll and split modes) and the flat-shaded polygons the display lists describe, as MAME 0.289 draws them (`src/model1video.c`): transformed, culled, lit through the board's shading tables, clipped, sorted and filled. Against MAME 0.285's picture of the same field, the same but for a checkerboard's phase and a few shades, where 0.289 changed them. |
 | Model 1 sound board | Its 68000 (Arqulators' `cpu/m68k`, a port of ares's), two MultiPCMs (Sega's 315-5560, ported from MAME 0.289's), the YM3438 (Arqulators' `snd/opn`, arqGEN's YM2612) and its end of the serial link, as MAME 0.289's board has them, mixed as MAME mixes them and resampled to the frontend's rate. Against MAME 0.285's recording of the same seconds, the loudness of each second agrees (`-mame285`): to within 1% over one set's first 20 seconds, and over another's first 41 to within 5% from the second after its music begins (MAME's resampler differs, so the samples themselves can't be compared). The DSB, the digital sound board one set adds, isn't emulated. |
 | Model 1 I/O board | Both kinds, with the cabinet's controls at rest. The first (837-8950): its Z80 (Arqulators' `cpu/z80`, a port of ares's), the 315-5338A I/O controller, the MSM6253 for analog controls and the 93C46 EEPROM. The second (837-10859, or 837-11659 for one set; five sets), as MAME 0.289's: a TMPZ84C015 (the same Z80 at 9.8304 MHz, with its CTC's timers and interrupts), the same I/O controller, ADC and EEPROM, a DIP switch bank and the light-gun FPGA as MAME has it. Traced against MAME 0.285, its Z80 and the V60 agree instruction for instruction for two sets' first 10 fields. |
+| Save states | The whole of Model 1's boards, so rewind and run-ahead work too. A state loads only into the set and the build that saved it. `mdlrun -statetest` checks that a set runs on from a loaded state exactly as it ran on from where it was saved: it does for all 10 sets. |
 | Model 2, Model 3 | Not started. |
 
 ## Sets
@@ -28,7 +29,7 @@ were; the files MAME marks as bad dumps are counted the same way.
 
 `build/arq_mdl_libretro.so`, with `libretro/arq_mdl_libretro.info` beside it in the frontend's info
 folder. The content is the set's zip as it is: the core reads the zip itself (and its parent's), so
-the frontend must not unpack it. There are no options or controls yet.
+the frontend must not unpack it. Save states work; there are no options or controls yet.
 
 ## Running without a frontend
 
@@ -43,6 +44,12 @@ starts them at a frame), and `tools/mametrace.sh` has MAME write the same from i
 timing, `-a` lining up traces started at a frame, and `-o` leaving out the V60's OV flag, which
 MAME's MUL sets as the manual doesn't). `-mame285` has the board do what the MAME 0.285 used for traces does where it
 differs (`docs/OPEN-QUESTIONS.md`), for comparing with it only.
+
+`-statetest frame` saves a state before that frame, and once the frames are run powers the board on
+again, runs a few frames, loads the state and runs the same frames from it: it says whether the
+state saved again straight after the load is the same bytes, whether the picture and the sound came
+out the same, and how many bytes of the whole state differ at the end, and exits with 1 if anything
+does.
 
 ## Building
 

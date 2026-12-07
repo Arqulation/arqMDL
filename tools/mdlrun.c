@@ -5,7 +5,7 @@
 // mdlrun runs a set without a frontend:
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
-//          [-wav file] set.zip
+//          [-wav file] [-statetest frame] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -14,7 +14,10 @@
 // one line per instruction, in the format tools/mametrace.lua has MAME write (tools/tracecmp.py
 // compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP, -tsnd for the sound board's 68000.
 // -shot saves the last frame's picture as a PNG, -wav all the sound as a WAV file. -mame285 has the board do what MAME 0.285 does where it differs from 0.289,
-// for comparing with traces from 0.285.
+// for comparing with traces from 0.285. -statetest saves a state before the frame given, and once the
+// frames are run powers the board on again, runs a few frames, loads the state and runs the same frames
+// again from it: the state saved again straight after the load, the picture and the sound from that
+// frame on and the whole state at the end must be what they were (it exits with 1 if they aren't).
 
 #include "mdl.h"
 #include "model1.h"
@@ -89,8 +92,8 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
-		"[-shot png] [-mame285] [-q] [-wav file] set.zip\n";
-	long frames = 0, traceStart = 0;
+		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] set.zip\n";
+	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
 	const char* ioTracePath = NULL;
@@ -116,6 +119,8 @@ int main(int argc, char** argv) {
 			shotPath = argv[++i];
 		} else if (!strcmp(argv[i], "-ts") && i + 1 < argc) {
 			traceStart = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "-statetest") && i + 1 < argc) {
+			stateFrame = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
 			quiet = true;
 		} else if (!strcmp(argv[i], "-mame285")) {
@@ -127,7 +132,7 @@ int main(int argc, char** argv) {
 			return 2;
 		}
 	}
-	if (!path) {
+	if (!path || (stateFrame >= 0 && stateFrame >= frames)) {
 		fprintf(stderr, "%s", usage);
 		return 2;
 	}
@@ -178,8 +183,18 @@ int main(int argc, char** argv) {
 				crc32(0, mdlGame.region[r].data, mdlGame.region[r].size));
 		}
 	}
-	uint32_t sound = 0;
+	uint32_t sound = 0, soundFromState = 0;
+	uint8_t* state = NULL;
+	size_t stateSize = 0;
 	for (long f = 0; f < frames; f++) {
+		if (f == stateFrame) {
+			stateSize = mdlStateSize();
+			if (!(state = malloc(stateSize))) {
+				fprintf(stderr, "mdlrun: out of memory\n");
+				return 1;
+			}
+			mdlStateSave(state);
+		}
 		if (f == traceStart) {
 			model1Trace(trace);
 			model1ioTrace(ioTrace);
@@ -188,6 +203,9 @@ int main(int argc, char** argv) {
 		}
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
+		if (state) {
+			soundFromState = crc32(soundFromState, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
+		}
 		if (wav) {
 			// Little-endian samples, as the machines this runs on store them.
 			wavBytes += (uint32_t) fwrite(mdlAudio, 2 * sizeof(int16_t), mdlAudioCount, wav) * 2 * sizeof(int16_t);
@@ -219,6 +237,46 @@ int main(int argc, char** argv) {
 	model1ioTrace(NULL);
 	model1TraceTgp(NULL);
 	model1sndTrace(NULL);
+	int status = 0;
+	if (state) {
+		uint32_t const picture = crc32(0, mdlVideo, sizeof(mdlVideo));
+		uint8_t* end = malloc(stateSize);
+		uint8_t* again = malloc(stateSize);
+		if (!end || !again) {
+			fprintf(stderr, "mdlrun: out of memory\n");
+			return 1;
+		}
+		mdlStateSave(end);
+		mdlPower();
+		for (int f = 0; f < 5; f++) {
+			mdlRunFrame();
+		}
+		bool const shortRefused = !mdlStateLoad(state, stateSize - 1);
+		bool const loaded = mdlStateLoad(state, stateSize);
+		mdlStateSave(again);
+		bool const sameState = !memcmp(again, state, stateSize);
+		uint32_t sound2 = 0;
+		for (long f = stateFrame; f < frames; f++) {
+			mdlRunFrame();
+			sound2 = crc32(sound2, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
+		}
+		uint32_t const picture2 = crc32(0, mdlVideo, sizeof(mdlVideo));
+		mdlStateSave(again);
+		size_t differ = 0;
+		for (size_t i = 0; i < stateSize; i++) {
+			differ += again[i] != end[i];
+		}
+		bool const good = shortRefused && loaded && sameState && picture2 == picture && sound2 == soundFromState &&
+			!differ;
+		printf("state test: %zu bytes saved before frame %ld; %s; from it, picture %08x and sound %08x (%08x "
+			"before), %zu bytes of the end's state different: %s\n", stateSize, stateFrame, !loaded ? "not loaded" :
+			!shortRefused ? "a short one loaded" : sameState ? "saved again the same" : "saved again different",
+			picture2, sound2, soundFromState, differ, good ? "the same" : "DIFFERENT");
+		status = good ? 0 : 1;
+		free(again);
+		free(end);
+		free(state);
+	}
 	if (sndTrace) {
 		fclose(sndTrace);
 	}
@@ -237,5 +295,5 @@ int main(int argc, char** argv) {
 		fclose(ioTrace);
 	}
 	mdlUnload();
-	return 0;
+	return status;
 }

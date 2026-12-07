@@ -37,6 +37,9 @@ void mdlUnload(void);
 void mdlPower(void);
 void mdlRunFrame(void);
 
+// Save states, between frames: a header (the version and the set), the frame count and the board's
+// whole state. Its size is fixed for a set. A state loads only into the set and the build that saved it
+// (the build by its version and its structures' sizes): false, and nothing changed, if it doesn't.
 size_t mdlStateSize(void);
 void mdlStateSave(void* data);
 bool mdlStateLoad(const void* data, size_t size);

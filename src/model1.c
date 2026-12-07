@@ -1191,6 +1191,65 @@ void model1SyncEvents(uint64_t time) {
 	}
 }
 
+// ---- Save states
+
+enum { STATE_PARTS = 4 };
+
+static void stateSizes(uint32_t sizes[STATE_PARTS]) {
+	sizes[0] = (uint32_t) sizeof(m1);
+	sizes[1] = (uint32_t) model1VideoStateSize();
+	sizes[2] = (uint32_t) model1ioStateSize();
+	sizes[3] = (uint32_t) model1sndStateSize();
+}
+
+size_t model1StateSize(void) {
+	uint32_t sizes[STATE_PARTS];
+	stateSizes(sizes);
+	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3];
+}
+
+void model1StateSave(void* data) {
+	uint32_t sizes[STATE_PARTS];
+	stateSizes(sizes);
+	uint8_t* p = data;
+	memcpy(p, sizes, sizeof(sizes));
+	p += sizeof(sizes);
+	memcpy(p, &m1, sizeof(m1));
+	p += sizes[0];
+	model1VideoStateSave(p);
+	p += sizes[1];
+	model1ioStateSave(p);
+	p += sizes[2];
+	model1sndStateSave(p);
+}
+
+bool model1StateLoad(const void* data, size_t size) {
+	uint32_t sizes[STATE_PARTS], saved[STATE_PARTS];
+	stateSizes(sizes);
+	if (size < model1StateSize()) {
+		return false;
+	}
+	const uint8_t* p = data;
+	memcpy(saved, p, sizeof(saved));
+	if (memcmp(saved, sizes, sizeof(sizes))) {
+		return false;
+	}
+	p += sizeof(sizes);
+	memcpy(&m1, p, sizeof(m1));
+	p += sizes[0];
+	model1VideoStateLoad(p);
+	p += sizes[1];
+	model1ioStateLoad(p);
+	p += sizes[2];
+	model1sndStateLoad(p);
+	// What isn't state: the memory map's bank, and a slice's bookkeeping (none runs between frames).
+	mapBank();
+	running = RUN_NONE;
+	runCycles = 0;
+	headAt = NEVER_AT;
+	return true;
+}
+
 void model1RunFrame(void) {
 	frameDone = false;
 	while (!frameDone) {
