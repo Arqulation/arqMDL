@@ -28,7 +28,7 @@ static struct {
 
 // A save state: this header, the frontend's state, then the board's (model1StateSave). A state loads
 // only into the build and the set that saved it.
-enum { STATE_VERSION = 1 };
+enum { STATE_VERSION = 2 };
 struct StateHeader {
 	char magic[4];      // "AMDL"
 	uint32_t version;   // STATE_VERSION
@@ -141,6 +141,11 @@ static uint8_t analogValue(const struct MdlControl* c, int32_t v) {
 	return (uint8_t) (v < 0 ? center - ((center - low) * -v + 16384) / 32768 : center + ((high - center) * v + 16383) / 32767);
 }
 
+// Where an analog control's value goes.
+static uint8_t* analogInput(struct Model1IoInputs* in, uint8_t input) {
+	return input == MDL_INPUT_THROTTLE ? &in->throttle : &in->analog[input];
+}
+
 // The pads, read into what the I/O board reads.
 static void applyPads(void) {
 	const struct MdlSet* set = mdlGame.set;
@@ -148,6 +153,11 @@ static void applyPads(void) {
 	struct Model1IoInputs* in = &model1ioInputs;
 	memcpy(in->digital, set->digital, sizeof(in->digital));
 	memcpy(in->analog, set->analog, sizeof(in->analog));
+	for (unsigned i = 0; i < set->controls; i++) {
+		if (c[i].input == MDL_INPUT_THROTTLE) {
+			in->throttle = c[i].center;
+		}
+	}
 	for (unsigned i = 0; i < mdlBindingCount; i++) {
 		struct MdlBinding const* b = &mdlBindings[i];
 		if (b->pad == MDL_UNBOUND) {
@@ -166,7 +176,7 @@ static void applyPads(void) {
 			} else if (!v && pad->buttons >> (x ? MDL_PAD_RIGHT : MDL_PAD_DOWN) & 1) {
 				v = 32767;
 			}
-			in->analog[c[i].input] = analogValue(&c[i], v);
+			*analogInput(in, c[i].input) = analogValue(&c[i], v);
 			continue;
 		}
 		case MDL_PAD_L2:
@@ -176,7 +186,7 @@ static void applyPads(void) {
 				if (!v && pad->buttons >> b->id & 1) {
 					v = 32767;
 				}
-				in->analog[c[i].input] = analogValue(&c[i], v < 0 ? 0 : v);
+				*analogInput(in, c[i].input) = analogValue(&c[i], v < 0 ? 0 : v);
 				continue;
 			}
 			break;

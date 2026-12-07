@@ -22,6 +22,7 @@ enum {
 	MDL_DSB = 1 << 1,      // the digital sound board (a Z80 and MPEG audio)
 	MDL_IO2 = 1 << 2,      // the second kind of I/O board (Model 1)
 	MDL_TRACKER = 1 << 3,  // a position tracker board with its own i386SX
+	MDL_R360 = 1 << 4,     // an R360 cabinet, whose controller is on the I/O board's drive port
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
 };
 
@@ -51,17 +52,19 @@ struct MdlStep {
 };
 
 // One of a set's controls, as MAME 0.289's input ports have it: a bit of one of the I/O board's digital
-// ports, or one of its analog inputs.
+// ports, or one of its analog inputs (or, on an R360 cabinet, the throttle its controller reports:
+// MDL_INPUT_THROTTLE).
 enum MdlControlKind {
 	MDL_CTL_COIN, MDL_CTL_START, MDL_CTL_TEST, MDL_CTL_SERVICE, MDL_CTL_BUTTON,
 	MDL_CTL_UP, MDL_CTL_DOWN, MDL_CTL_LEFT, MDL_CTL_RIGHT,
 	MDL_CTL_STICK_X, MDL_CTL_STICK_Y, MDL_CTL_PADDLE, MDL_CTL_PEDAL, MDL_CTL_PEDAL2,
 };
+enum { MDL_INPUT_THROTTLE = 8 };
 struct MdlControl {
 	uint8_t kind;
 	uint8_t player;      // from 1 (a coin's, a start's and a service coin's is its number)
 	uint8_t number;      // a coin's, a start's, a service coin's or a button's number (from 1)
-	uint8_t input, bit;  // the digital port (0 to 2) and its bit, or the analog input (0 to 7)
+	uint8_t input, bit;  // the digital port (0 to 2) and its bit, or the analog input (0 to 7, or 8)
 	uint8_t on;          // a digital one's bit when pressed
 	uint8_t low, high, center;  // an analog one's range and default (a pedal's released is low)
 	bool reverse;        // MAME reverses the axis

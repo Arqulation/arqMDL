@@ -88,6 +88,8 @@ static struct {
 	uint8_t wdtmr, priority;
 	uint8_t lcdData;
 	uint32_t fpgaCounter;
+	bool r360;
+	uint8_t r360Status;  // what the R360 cabinet's controller reports, on port C
 } io;
 
 #define z80 (io.cpu)
@@ -271,10 +273,42 @@ static void eeLines(int clk, int di, int cs) {
 // ---- The 315-5338A (MAME's sega_315_5338a_device, with model1io_device's or model1io2_device's port
 // callbacks)
 
+// An R360 cabinet's controller (MAME's r360_w, "the feedback board protocol"), as MAME has it: a game
+// state written to port E sets the status the controller reports on port C (inverted), the one each
+// state is waiting for (0x44 lever up, 0x45 button pushed, 0x46 game start; 0x40 the default), as
+// though the player did at once what each asks; 0xaf asks for the throttle. Before any command it
+// reports 0. What the real controller reports, and when, is open.
+static void r360Command(uint8_t data) {
+	switch (data) {
+	case 0xbf:  // initialising
+	case 0xbe:  // the attract mode
+	case 0xba:  // in the game
+	case 0xb9:  // game over
+		io.r360Status = (uint8_t) ~0x40;
+		break;
+	case 0xbd:  // lower the safety bar and so on
+		io.r360Status = (uint8_t) ~0x44;
+		break;
+	case 0xbc:  // push the emergency button
+		io.r360Status = (uint8_t) ~0x45;
+		break;
+	case 0xbb:  // ready to go
+		io.r360Status = (uint8_t) ~0x46;
+		break;
+	case 0xaf:
+		io.r360Status = (uint8_t) ~model1ioInputs.throttle;
+		break;
+	}
+}
+
 static uint8_t portIn(int port) {
 	struct Model1IoInputs const* in = &model1ioInputs;
 	if (io.second) {
-		// The cabinet's three digital ports; port E reads the drive board, which isn't there.
+		// The cabinet's three digital ports (on an R360 cabinet the third is its controller's status);
+		// port E reads the drive board, which isn't there.
+		if (port == 2 && io.r360) {
+			return io.r360Status;
+		}
 		return port < 3 ? in->digital[port] : 0xff;
 	}
 	switch (port) {
@@ -293,7 +327,11 @@ static void portOut(int port, uint8_t data) {
 	if (io.second) {
 		switch (port) {
 		case 4:
-			io.lcdData = data;  // to the drive board and the diagnostic LCD, neither there
+			// To the drive board (on an R360 cabinet its controller) and the diagnostic LCD.
+			io.lcdData = data;
+			if (io.r360) {
+				r360Command(data);
+			}
 			break;
 		case 5:
 			// The EEPROM's lines; the rest drive the LCD.
@@ -772,9 +810,11 @@ static void portWrite(uint16_t a, uint8_t data) {
 
 // ---- Running
 
-bool model1ioPower(bool second, const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom, uint32_t eepromSize, uint8_t* sharedRam) {
+bool model1ioPower(bool second, bool r360, const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom, uint32_t eepromSize,
+	uint8_t* sharedRam) {
 	memset(&io, 0, sizeof(io));
 	io.second = second;
+	io.r360 = second && r360;
 	rom = bios;
 	romSize = bios ? biosSize : 0;
 	shared = sharedRam;

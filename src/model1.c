@@ -942,7 +942,8 @@ void model1Power(void) {
 	const struct MdlRegionData* bios = &mdlGame.region[MDL_REGION_IOBOARD_IOCPU];
 	const struct MdlRegionData* eeprom = &mdlGame.region[MDL_REGION_IOBOARD_EEPROM];
 	model1ioInstructions = 0;
-	model1ioPower(mdlGame.set->features & MDL_IO2, bios->data, bios->size, eeprom->data, eeprom->size, m1.dpram);
+	model1ioPower(mdlGame.set->features & MDL_IO2, mdlGame.set->features & MDL_R360, bios->data, bios->size, eeprom->data,
+		eeprom->size, m1.dpram);
 	// The one set with a tracker board for its headset (by its name), which isn't emulated: MAME 0.289
 	// puts a pose in the shared RAM at reset, the camera looking ahead (12868 a quarter turn), as the
 	// tracker would; 0.285 doesn't.

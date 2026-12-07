@@ -24,20 +24,24 @@ enum { M1IO_UNITS_PER_CLOCK = 20 };
 // What the board reads from the cabinet: its three digital ports and its eight analog inputs (the second
 // four when the program switches to the second set of controls), the four buttons on the board itself
 // (active low) and its three DIP switch banks (the second kind's; the first reads them in place of the
-// digital ports when switched to its second set of controls).
+// digital ports when switched to its second set of controls). On an R360 cabinet, what its controller
+// reports as the throttle.
 struct Model1IoInputs {
 	uint8_t digital[3];
 	uint8_t analog[8];
 	uint8_t buttons;
 	uint8_t dsw[3];
+	uint8_t throttle;
 };
 extern struct Model1IoInputs model1ioInputs;
 
 // Powers the board on, of the second kind or the first, with its BIOS (rom, at least 16 KB for the first
 // kind and 32 KB for the second), the EEPROM's contents (128 bytes, or NULL for a blank one) and the main
-// board's 2 KB of shared RAM, which the board writes through its I/O controller. False if the BIOS isn't
-// there, and the board then does nothing.
-bool model1ioPower(bool second, const uint8_t* rom, uint32_t romSize, const uint8_t* eeprom, uint32_t eepromSize, uint8_t* sharedRam);
+// board's 2 KB of shared RAM, which the board writes through its I/O controller. With r360, the second
+// kind has an R360 cabinet's controller on its drive port. False if the BIOS isn't there, and the board
+// then does nothing.
+bool model1ioPower(bool second, bool r360, const uint8_t* rom, uint32_t romSize, const uint8_t* eeprom, uint32_t eepromSize,
+	uint8_t* sharedRam);
 
 // Whether the Z80 runs (the board has its BIOS), the Z80's clock in the main board's units since
 // power-on, and one instruction of it. Before each access to its I/O controller, which the V60 sees through the RAM

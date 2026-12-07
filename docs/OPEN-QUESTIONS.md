@@ -123,6 +123,14 @@ The second kind follows MAME 0.289's model1io2.cpp and the TMPZ84C015's parts it
   board's MB3773 (which resets the board when the program stops kicking it) aren't emulated.
 - **The FPGA** for a light gun reads 0x80 until it has been loaded (0x1400 writes), then what MAME's
   light-gun reads give with no gun, as MAME has it; none of these sets has a gun.
+- **The R360 cabinet's controller** (one set: the cabinet that turns the player over) is on the drive
+  port (E): the program writes it a game state and reads its status back on port C, which MAME 0.289
+  answers as though the player did at once whatever the state asks (lever up, button pushed, game
+  start; 0x40 otherwise), inverted, and with the throttle after command 0xaf; before any command it
+  reads 0. The board does the same, and the throttle is a control of its own (the board's third
+  analog input reads 0 on that set, as in MAME). The I/O board's Z80 then agrees with MAME 0.285's
+  trace over the first commands. What the real controller answers, and when, is open, and in MAME as
+  here that set's attract mode doesn't take a start with credits in; why hasn't been looked into.
 
 ## The sound board
 

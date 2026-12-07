@@ -254,6 +254,8 @@ class Driver:
 			f.append("MDL_IO2")
 		if "I386SX(" in body:
 			f.append("MDL_TRACKER")
+		if re.search(r"drive_write_callback\(\)\.set\(\s*FUNC\(\s*\w+::r360_w\s*\)\s*\)", body):
+			f.append("MDL_R360")
 		return f
 
 	def ports(self, name, ports=None, seen=None):
@@ -323,17 +325,26 @@ class Driver:
 		# The controls the set's I/O board reads, as (kind, player, number, input, bit, the bit's value when
 		# pressed, low, high, default, reversed, name): a digital one is a bit of one of the three digital
 		# ports, an analog one one of the eight analog inputs, with its range and default. A pedal or a
-		# paddle without a name of its own is named after its port ("Brake").
+		# paddle without a name of its own is named after its port ("Brake"). An input given a constant
+		# or a function of the driver's has no controls (and hides one the configuration it includes
+		# gives); an R360 cabinet's controller reports the throttle (MAME's r360_w reads THROTTLE), as
+		# the input MDL_INPUT_THROTTLE (8).
 		body = self.config_text(game["machine"])
 		ports = self.ports(game["input"])
 		seen = set()
-		controls = []
-		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.set_ioport\(\s*([^)]*?)\s*\)", body):
+		wired = []
+		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.(set_ioport|set_constant|set)\(\s*([^)]*?)\s*\)", body):
 			analog, i = m.group(1) == "an", int(m.group(2))
 			if (analog, i) in seen:
 				continue  # the configuration nearer the set comes first
 			seen.add((analog, i))
-			tag = string(m.group(3), self.defines)
+			if m.group(3) == "set_ioport":
+				wired.append((m.group(1), i, string(m.group(4), self.defines)))
+		if "MDL_R360" in self.features(game["machine"]):
+			wired.append(("an", 8, "THROTTLE"))
+		controls = []
+		for direction, i, tag in wired:
+			analog = direction == "an"
 			for mask, default, kind, low, high, reverse, player, name in ports[tag]:
 				if kind in IGNORED:
 					continue
@@ -348,7 +359,7 @@ class Driver:
 					player = number_
 				shift = (mask & -mask).bit_length() - 1
 				if analog != (kind in ANALOG):
-					fail("%s: %s on a %s input" % (game["name"], kind, m.group(1)))
+					fail("%s: %s on a %s input" % (game["name"], kind, direction))
 				if name:
 					# The public text names no games: one set's view buttons are named after its game,
 					# and are called "View" with their number here.
