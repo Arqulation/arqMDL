@@ -173,7 +173,30 @@ The second kind follows MAME 0.289's model1io2.cpp and the TMPZ84C015's parts it
 - **The mix and the rate.** MAME's mix (the YM3438 at 0.30, each MultiPCM at 0.5 and clamped
   first) is resampled to the frontend's rate by averaging each output sample's time, so loudness
   matches MAME's and the samples don't.
-- **The DSB**, the digital sound board one set adds (a Z80 and an MPEG decoder), isn't emulated.
+
+## The digital sound board
+
+The DSB one set adds (`src/dsb.c`): a Z80 at 4 MHz listening in on the sound board's TxD through its
+own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME 0.289's decoder).
+
+- **The decoder** gives the same samples as MAME's: built on its own beside MAME's file, the two
+  decode all 7281 frames of the set's data the same, bit for bit, with 802 decodes cut short by a
+  limit along the way. One place differs from MAME's on purpose: joint stereo's bands above its
+  bound. MAME's loop for them stops at the bound, so it drops them and reads the rest of the frame
+  out of step; here they are decoded as ISO 11172-3 has them. The set's data is all plain stereo
+  (128 kbit/s at 32 kHz), so this doesn't change what it plays.
+- **When a write is heard.** MAME brings the board's stream up to date only at its own sound
+  updates, so a write is heard from the start of the update it falls in; here each 32 kHz sample is
+  made at its own time, after the writes before it. Against MAME 0.285's recording of the board's
+  own channels, over a minute of a game coined up and started (`-mame285`), the Z80's writes to the
+  stream's ports are the same, value for value and to within 45 microseconds. The music starts in the
+  same half second, each half second's loudness agrees to within 4%, and the waveforms correlate at
+  0.987 to 0.999, ours 10 to 12 ms later.
+- **The Z80** runs whole instructions to each edge of the link's clock (MAME's stops within one at a
+  slice's end); nothing but its i8251 sees it. Its interrupt is the i8251's RxRDY, its data bus
+  0xff when one is taken. Its own TxD goes nowhere, as in MAME.
+- **Panning 3**, which the Z80 never writes, plays silence here; MAME moves the update's later
+  samples up in its place. What bit 7 of the volume does isn't known (MAME's note).
 
 ## The TGP
 

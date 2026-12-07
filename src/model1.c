@@ -6,6 +6,7 @@
  * its emu/schedule.cpp (BSD-3-Clause, copyright Aaron Giles); see LICENSES/BSD-3-Clause-MAME.txt. */
 
 #include "model1.h"
+#include "dsb.h"
 #include "i8251.h"
 #include "model1io.h"
 #include "model1snd.h"
@@ -961,6 +962,8 @@ void model1Power(void) {
 	model1sndPower();
 	i8251Reset(&m1.uart);
 	i8251WriteCts(&m1.uart, 0);
+	// The digital sound board, where there is one (made last).
+	dsbPower();
 }
 
 // The V60's part of a slice: to the target, or (halted) letting the time pass. An instruction it doesn't
@@ -1078,11 +1081,15 @@ static void runEvents(void) {
 	if (m1.edgeAt <= now) {
 		// The link's clocks (the sound board's first, as MAME made them): TxC then RxC on each chip. Each
 		// sends a bit on a falling edge and samples one on a rising edge.
+		// The digital sound board, last in MAME's order of processors and of the link's clocks, runs its
+		// part of the slice first, then takes the edge after the others.
 		int const level = (int) ((m1.edgeAt / M1_EDGE_UNITS) & 1);
+		dsbRunTo(m1.edgeAt);
 		m1.edgeAt += M1_EDGE_UNITS;
 		model1sndEdge(level);
 		i8251WriteTxc(&m1.uart, level);
 		i8251WriteRxc(&m1.uart, level);
+		dsbEdge(level);
 	}
 	if (m1.lineAt <= now) {
 		m1.lineAt += M1_LINE_UNITS;
@@ -1225,19 +1232,20 @@ void model1NvramLoad(const uint8_t* data) {
 
 // ---- Save states
 
-enum { STATE_PARTS = 4 };
+enum { STATE_PARTS = 5 };
 
 static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[0] = (uint32_t) sizeof(m1);
 	sizes[1] = (uint32_t) model1VideoStateSize();
 	sizes[2] = (uint32_t) model1ioStateSize();
 	sizes[3] = (uint32_t) model1sndStateSize();
+	sizes[4] = (uint32_t) dsbStateSize();
 }
 
 size_t model1StateSize(void) {
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
-	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3];
+	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
 }
 
 void model1StateSave(void* data) {
@@ -1253,6 +1261,8 @@ void model1StateSave(void* data) {
 	model1ioStateSave(p);
 	p += sizes[2];
 	model1sndStateSave(p);
+	p += sizes[3];
+	dsbStateSave(p);
 }
 
 bool model1StateLoad(const void* data, size_t size) {
@@ -1274,6 +1284,8 @@ bool model1StateLoad(const void* data, size_t size) {
 	model1ioStateLoad(p);
 	p += sizes[2];
 	model1sndStateLoad(p);
+	p += sizes[3];
+	dsbStateLoad(p);
 	// What isn't state: the memory map's bank, and a slice's bookkeeping (none runs between frames).
 	mapBank();
 	running = RUN_NONE;

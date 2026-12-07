@@ -16,7 +16,7 @@ The hardware below is as MAME 0.289's drivers have it.
 - **Video:** flat-shaded polygons over the System 24 tile layers; 496x384 of a 656x424 field at a
   16 MHz pixel clock, about 57.52 frames a second.
 - **Sound board:** a 68000 at 10 MHz, two MultiPCMs (315-5560) and a YM3438, fed by the main board
-  over a serial link at the MIDI rate. One set adds the DSB (a Z80 and MPEG audio).
+  over a serial link at the MIDI rate. One set adds the DSB (a Z80 and MPEG audio), emulated too.
 - **Also:** an I/O board with its own Z80 (two kinds, both emulated), a link board for linked
   cabinets, and one set with an i386SX tracker board (not run: in MAME it is connected to nothing).
 

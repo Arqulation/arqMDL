@@ -6,10 +6,12 @@
 
 #include "model1snd.h"
 
+#include "dsb.h"
 #include "i8251.h"
 #include "mdl.h"
 #include "model1.h"
 #include "multipcm.h"
+#include "resample.h"
 
 #include "m68k.h"
 #include "opn.h"
@@ -22,16 +24,6 @@ enum {
 	PCM_CLOCK = 10000000,
 	PCM_PERIOD = MULTIPCM_DIVIDER * M1SND_UNITS_PER_CLOCK,  // 1792
 	YM_PERIOD = 144 * 10,                                   // 1440
-	OUT_FIFO = 4096,
-};
-
-// A stream of samples at one rate, resampled to the output's by averaging over each output sample's time.
-// Lengths are in units times the output's rate, so that both periods are whole numbers.
-struct Resampler {
-	int64_t acc[2];
-	uint64_t filled;                // of the output sample being made
-	int32_t out[OUT_FIFO][2];       // those made, not yet taken
-	uint32_t head, count;
 };
 
 // The board's state: no pointers, so that a save state is a copy of it.
@@ -77,27 +69,6 @@ static struct MultiPcmRom pcmView(int i) {
 	return r;
 }
 
-static void resamplePush(struct Resampler* r, int32_t left, int32_t right, uint64_t length) {
-	uint64_t const bin = M1_UNIT_HZ;
-	while (length) {
-		uint64_t const take = length < bin - r->filled ? length : bin - r->filled;
-		r->acc[0] += (int64_t) left * (int64_t) take;
-		r->acc[1] += (int64_t) right * (int64_t) take;
-		r->filled += take;
-		length -= take;
-		if (r->filled == bin) {
-			if (r->count < OUT_FIFO) {
-				int32_t* o = r->out[(r->head + r->count) % OUT_FIFO];
-				o[0] = (int32_t) (r->acc[0] / (int64_t) bin);
-				o[1] = (int32_t) (r->acc[1] / (int64_t) bin);
-				r->count++;
-			}
-			r->acc[0] = r->acc[1] = 0;
-			r->filled = 0;
-		}
-	}
-}
-
 // The chips' samples up to time (those that start before it), as MAME's streams are brought up to date
 // before a chip is written.
 static void soundTo(uint64_t time) {
@@ -128,29 +99,39 @@ unsigned model1sndAudio(int16_t* out, unsigned max, unsigned rate) {
 	}
 	soundTo(model1sndTime());
 	unsigned n = snd.pcmOut.count < snd.ymOut.count ? snd.pcmOut.count : snd.ymOut.count;
+	bool const dsb = dsbPresent();
+	if (dsb) {
+		unsigned const d = dsbAudioCount(rate);
+		n = d < n ? d : n;
+	}
 	if (n > max) {
 		n = max;
 	}
 	for (unsigned i = 0; i < n; i++) {
-		const int32_t* p = snd.pcmOut.out[(snd.pcmOut.head + i) % OUT_FIFO];
-		const int32_t* y = snd.ymOut.out[(snd.ymOut.head + i) % OUT_FIFO];
+		const int32_t* p = resamplePeek(&snd.pcmOut, i);
+		const int32_t* y = resamplePeek(&snd.ymOut, i);
+		const int32_t* d = dsb ? dsbAudioPeek(i) : NULL;
 		for (int c = 0; c < 2; c++) {
-			// MAME's mix: the YM3438 at 0.30, each MultiPCM at 0.5.
-			int32_t const v = y[c] * 3 / 10 + p[c] / 2;
+			// MAME's mix: the YM3438 at 0.30, each MultiPCM at 0.5, the digital sound board's speaker at 1.
+			int32_t const v = y[c] * 3 / 10 + p[c] / 2 + (d ? d[c] / DSB_OUT_SCALE : 0);
 			out[i * 2 + c] = (int16_t) (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
 		}
 	}
-	snd.pcmOut.head = (snd.pcmOut.head + n) % OUT_FIFO;
-	snd.pcmOut.count -= n;
-	snd.ymOut.head = (snd.ymOut.head + n) % OUT_FIFO;
-	snd.ymOut.count -= n;
+	resampleDrop(&snd.pcmOut, n);
+	resampleDrop(&snd.ymOut, n);
+	if (dsb) {
+		dsbAudioDrop(n);
+	}
 	return n;
 }
 
 // ---- The serial link
 
+// The board's TxD goes to the main board and, where there is one, to the digital sound board, which
+// listens in (MAME's order).
 static void uartTxd(int state) {
 	model1Rxd(state);
+	dsbRxd(state);
 }
 
 static void uartRxReady(int state) {

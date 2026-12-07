@@ -5,7 +5,8 @@
  * Miodrag Milanovic); see LICENSES/BSD-3-Clause-MAME.txt. */
 
 // Intel's 8251 serial chip and the parts made like it (NEC's uPD71051 on Model 1's main board, Toshiba's
-// T82C51 on its sound board), as MAME has it: the two ends of the serial link between the boards. It is
+// T82C51 on its sound board, and the digital sound board's, which listens in), as MAME has it: the two
+// ends of the serial link between the boards, and the third on the sound board's TxD. It is
 // clocked by its TxC and RxC lines, one edge at a time, and it drives its TxD, RxRDY and TxRDY lines
 // through the board's I8251Lines.
 
@@ -58,7 +59,7 @@ struct I8251Lines {
 	void (*rxrdy)(int state);
 	void (*txrdy)(int state);
 };
-enum { I8251_UNITS = 2 };
+enum { I8251_UNITS = 3 };
 extern struct I8251Lines i8251Lines[I8251_UNITS];
 
 // Power-on (MAME's device_start) and the reset line (device_reset).
