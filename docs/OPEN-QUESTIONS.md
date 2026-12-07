@@ -67,8 +67,11 @@ does.
   of the serial link's 500 kHz clock (16 V60 clocks) and at each event, in that order. A processor
   that ends short of the slice's end (its clock doesn't divide the time left) brings the end back for
   those after it, and a sync (a FIFO read empty or written full, an interrupt or halt line changed)
-  ends the running processor's slice after its instruction. A halted processor runs (letting its
-  time pass) after those that aren't: MAME's list of processors puts a suspended one at the end. The
+  ends the running processor's slice after its instruction. The V60's interrupt line changes at that
+  sync, as MAME queues the change: when the V60's own write changes it (unmasking a level already
+  pending, say), it takes the interrupt after that instruction, not partway through it. A halted
+  processor runs (letting its time pass) after those that aren't: MAME's list of processors puts a
+  suspended one at the end. The
   board does the same, keeping time in 80 MHz units, with the TGP's cycle as MAME's scheduler has it
   (`src/model1.h`): 5 parts in 10^8 short of 6 units, so its cycle count gains a cycle about every
   1.5 seconds, as MAME's does, and the traces show. MAME's Z80 stops partway through an instruction

@@ -42,6 +42,9 @@ struct Fifo {
 	uint64_t syncEmptyAt, syncFullAt;    // its checks, due when the board syncs at or after them
 };
 
+// The V60's interrupt line changes waiting for a sync, at most (MAME's queue of a line's events).
+enum { IRQ_QUEUE = 32 };
+
 // The board's state: no pointers, so that a save state is a copy of it.
 static struct {
 	struct V60 cpu;
@@ -87,7 +90,8 @@ static struct {
 	uint64_t v60Total, tgpTotal;
 	bool v60Halted, tgpHalted;
 	struct HaltLine v60Halt, tgpHalt;
-	uint64_t irqSyncAt;  // the V60's interrupt line changed (it is changed at once; the board syncs)
+	uint64_t irqSyncAt;  // its interrupt line changed: the board syncs, then makes the changes queued
+	uint8_t irqQueue[IRQ_QUEUE], irqQueued;
 	uint64_t lineAt, edgeAt, timerAt[2];
 	int line;
 	uint64_t frame;
@@ -298,10 +302,19 @@ static void fifoSyncFull(struct Fifo* f, struct HaltLine* writer) {
 
 static void v60SetIrq(int state);
 
-// The V60's interrupt line is changed at once, which is the same for it as at the sync MAME makes for the
-// change (it is between instructions either way); the sync is still made, for the other processors.
+// A change to the V60's interrupt line is made at the sync it asks for (MAME's set_input_line queues it,
+// and the sync's timer makes the changes queued, in order). From the V60's own instruction, that is
+// after the instruction: made at once, the V60 would take the interrupt partway through it. From
+// anything else the V60 is between instructions and doesn't run before the sync, so the change is made
+// at once, unless others are queued before it.
 static void irqLine(int state) {
-	v60SetIrq(state);
+	if (running == RUN_V60 || m1.irqQueued) {
+		if (m1.irqQueued < IRQ_QUEUE) {
+			m1.irqQueue[m1.irqQueued++] = (uint8_t) state;
+		}
+	} else {
+		v60SetIrq(state);
+	}
 	if (m1.irqSyncAt == NEVER_AT) {
 		m1.irqSyncAt = syncNow();
 	}
@@ -1130,6 +1143,10 @@ static void runEvents(void) {
 		}
 		if (m1.irqSyncAt <= now) {
 			m1.irqSyncAt = NEVER_AT;
+			for (int i = 0; i < m1.irqQueued; i++) {
+				v60SetIrq(m1.irqQueue[i]);
+			}
+			m1.irqQueued = 0;
 		}
 	}
 }
