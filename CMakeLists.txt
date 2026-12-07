@@ -16,12 +16,14 @@ set(ARQULATORS_TOOLS ON)
 add_subdirectory(arqulators)
 
 # The machine: a set's loading (src/sets.c, with the table tools/mksets.py makes in src/sets.inc) and
-# the boards. miniz reads the zips (Arqulators builds it with libchdr).
-add_library(arq_mdl STATIC src/mdl.c src/sets.c)
+# the boards. miniz reads the zips (Arqulators builds it with libchdr); the I/O board's Z80 is
+# Arqulators' (cpu/z80).
+add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model1io.c)
 target_include_directories(arq_mdl PUBLIC src
 	PRIVATE arqulators/common arqulators/deps/libchdr/deps/miniz-3.1.1)
-target_link_libraries(arq_mdl PUBLIC miniz m)
-target_compile_options(arq_mdl PRIVATE -O2 -Wall -Wextra)
+target_link_libraries(arq_mdl PUBLIC miniz m PRIVATE arqulators-z80)
+# -ffp-contract=off keeps the V60's floating point the same on x86-64 and AArch64 (src/cpu/v60/v60.inc).
+target_compile_options(arq_mdl PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 
 # The NEC V60, Model 1's main processor: a port of MAME's (src/cpu/v60), built with the board's bus.
 # v60test runs it on its own, on programs written from NEC's manual.

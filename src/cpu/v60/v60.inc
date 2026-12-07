@@ -26,6 +26,7 @@
 //                                                         isn't V60_READ
 //   V60_LOG(...)                 what MAME logs (printf's arguments); nothing without it
 //   V60_PIR                      the processor's ID register (0x6000, the V60's, without it)
+//   V60_HOOK()                   called before each instruction (a trace or a debugger)
 // and gets v60Power, v60Run, v60SetIrq, v60SetNmi, v60Stall, v60ReadPSW and v60WritePSW.
 //
 // Timing: every instruction takes 8 clock ticks, MAME's average ("actual cycles / instruction is
@@ -423,6 +424,9 @@ static void v60Run(int32_t ticks) {
 	while (v60.icount > 0)
 	{
 		uint32_t inc;
+#ifdef V60_HOOK
+		V60_HOOK();
+#endif
 		v60.PPC = PC;
 		v60.icount -= 8;  /* fix me -- this is just an average */
 		inc = s_OpCodeTable[OpRead8(PC)]();

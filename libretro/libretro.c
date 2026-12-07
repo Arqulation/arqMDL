@@ -114,7 +114,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 			log_cb(RETRO_LOG_WARN, "arqMDL: %d of its files are dumps MAME marks as bad\n", mdlGame.badDumps);
 		}
 	}
-	struct retro_message m = { "arqMDL: the set is loaded, but its board isn't emulated yet", 300 };
+	struct retro_message m = { "arqMDL: the set is loaded and its board runs, but nothing is drawn or heard yet", 300 };
 	environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
 	return true;
 }

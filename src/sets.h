@@ -28,6 +28,8 @@ enum {
 enum MdlStepOp {
 	MDL_STEP_REGION,  // a region of `length` bytes, filled with `flags`
 	MDL_STEP_LOAD,    // a file into the last region made
+	MDL_STEP_ZIP,     // the files after it are a board's own (its I/O board's BIOS): looked for in that
+	                  // board's zip too, mdlDeviceZips[region], whose name's CRC-32 is `name`
 };
 
 enum {
@@ -54,6 +56,10 @@ struct MdlSet {
 	uint8_t board;
 	uint16_t features;
 	uint16_t first, count;  // its steps
+	// What the I/O board's inputs read with nothing pressed or moved, as MAME 0.289 has them: its three
+	// digital ports and its eight analog ones (0xff where the set's cabinet has none).
+	uint8_t digital[3];
+	uint8_t analog[8];
 };
 
 #include "sets.inc"

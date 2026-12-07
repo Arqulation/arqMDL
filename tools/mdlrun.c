@@ -4,14 +4,21 @@
 
 // mdlrun runs a set without a frontend:
 //
-//   mdlrun [-f frames] set.zip
+//   mdlrun [-f frames] [-t trace] [-tio trace] [-ts frame] [-mame285] [-q] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
-// each region with its size and CRC-32, runs the frames asked for (none by default) and prints a hash
-// of the last frame's picture and of all the sound.
+// each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
+// prints a hash of the last frame's picture and of all the sound, and what the board did that isn't
+// emulated yet. -t writes a trace of the main processor from the start of frame -ts (0 by default),
+// one line per instruction, in the format tools/mametrace.lua has MAME write (tools/tracecmp.py
+// compares the two). -tio does the same for the I/O board's Z80. -mame285 has the board do what MAME
+// 0.285 does where it differs from 0.289, for comparing with traces from 0.285.
 
 #include "mdl.h"
+#include "model1.h"
+#include "model1io.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,21 +44,41 @@ static uint32_t crc32(uint32_t crc, const void* data, size_t size) {
 }
 
 int main(int argc, char** argv) {
-	long frames = 0;
+	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ts frame] [-mame285] [-q] set.zip\n";
+	long frames = 0, traceStart = 0;
 	const char* path = NULL;
+	const char* tracePath = NULL;
+	const char* ioTracePath = NULL;
+	bool quiet = false;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
 			frames = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
+			tracePath = argv[++i];
+		} else if (!strcmp(argv[i], "-tio") && i + 1 < argc) {
+			ioTracePath = argv[++i];
+		} else if (!strcmp(argv[i], "-ts") && i + 1 < argc) {
+			traceStart = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "-q")) {
+			quiet = true;
+		} else if (!strcmp(argv[i], "-mame285")) {
+			model1Mame285 = true;
 		} else if (argv[i][0] != '-' && !path) {
 			path = argv[i];
 		} else {
-			fprintf(stderr, "usage: mdlrun [-f frames] set.zip\n");
+			fprintf(stderr, "%s", usage);
 			return 2;
 		}
 	}
 	if (!path) {
-		fprintf(stderr, "usage: mdlrun [-f frames] set.zip\n");
+		fprintf(stderr, "%s", usage);
 		return 2;
+	}
+	FILE* trace = NULL;
+	FILE* ioTrace = NULL;
+	if ((tracePath && !(trace = fopen(tracePath, "w"))) || (ioTracePath && !(ioTrace = fopen(ioTracePath, "w")))) {
+		fprintf(stderr, "mdlrun: %s couldn't be written\n", trace || !tracePath ? ioTracePath : tracePath);
+		return 1;
 	}
 	char problem[512];
 	if (!mdlLoad(path, problem, sizeof(problem))) {
@@ -65,7 +92,7 @@ int main(int argc, char** argv) {
 	if (mdlGame.badDumps) {
 		printf("note: %d of its files are dumps MAME marks as bad\n", mdlGame.badDumps);
 	}
-	for (int r = 0; r < MDL_REGIONS; r++) {
+	for (int r = 0; r < MDL_REGIONS && !quiet; r++) {
 		if (mdlGame.region[r].data) {
 			printf("region %-16s 0x%07x bytes, crc %08x\n", mdlRegionTags[r], mdlGame.region[r].size,
 				crc32(0, mdlGame.region[r].data, mdlGame.region[r].size));
@@ -73,11 +100,31 @@ int main(int argc, char** argv) {
 	}
 	uint32_t sound = 0;
 	for (long f = 0; f < frames; f++) {
+		if (f == traceStart) {
+			model1Trace(trace);
+			model1ioTrace(ioTrace);
+		}
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 	}
 	if (frames > 0) {
 		printf("%ld frames: picture %08x, sound %08x\n", frames, crc32(0, mdlVideo, sizeof(mdlVideo)), sound);
+		const struct Model1Counts* c = &model1Counts;
+		printf("V60: %llu instructions, at %08x; coprocessor FIFO: %llu empty reads, %llu full writes; %llu bytes "
+			"to the sound board\n", (unsigned long long) c->instructions, c->pc, (unsigned long long) c->fifoEmptyReads,
+			(unsigned long long) c->fifoFullWrites, (unsigned long long) c->soundBytes);
+		printf("I/O board: %llu Z80 instructions\n", (unsigned long long) model1ioInstructions);
+		if (c->fatal) {
+			printf("V60 stopped: %s", c->fatalText);
+		}
+	}
+	model1Trace(NULL);
+	model1ioTrace(NULL);
+	if (trace) {
+		fclose(trace);
+	}
+	if (ioTrace) {
+		fclose(ioTrace);
 	}
 	mdlUnload();
 	return 0;

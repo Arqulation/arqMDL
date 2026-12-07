@@ -17,20 +17,20 @@ The hardware below is as MAME 0.289's drivers have it.
   16 MHz pixel clock, about 57.52 frames a second.
 - **Sound board:** a 68000 at 10 MHz, two MultiPCMs (315-5560) and a YM3438, fed by the main board
   over a serial link at the MIDI rate. One set adds the DSB (a Z80 and MPEG audio).
-- **Also:** an I/O board with its own Z80, a link board for linked cabinets, and one set with an
-  i386SX tracker board.
+- **Also:** an I/O board with its own Z80 (two kinds; the first is emulated), a link board for linked
+  cabinets, and one set with an i386SX tracker board.
 
 Next, in this order:
 
 1. The V60 checked against MAME's own V60 in lockstep on random code (a test program only, never in
    the core), each difference settled from the manual.
-2. The board's memory map, interrupts and serial link, with the I/O board's inputs written straight
-   into its shared RAM, and the V60 running a set's start-up code (traced against MAME 0.285 to find
-   where they part).
-3. The MB86233, ported from MAME's interpreter, with its tests.
+2. Done: the board's memory map, interrupts, timers and serial link, and the first kind of I/O board
+   (its Z80, from Arqulators), traced against MAME 0.285 until a set waits for the geometry
+   processor.
+3. The MB86233, ported from MAME's interpreter, with its tests; then the trace goes on.
 4. The tile layers, then the polygons.
 5. The sound board: Arqulators' 68000, the MultiPCM and the YM3438.
-6. Controls, options and save states for real play; the I/O board's Z80 if a set needs it.
+6. The second kind of I/O board (five sets), then controls, options and save states for real play.
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
 

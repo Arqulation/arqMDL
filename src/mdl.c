@@ -4,6 +4,8 @@
 
 #include "mdl.h"
 
+#include "model1.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -12,7 +14,8 @@ int16_t mdlAudio[2 * 1024];
 unsigned mdlAudioCount;
 struct MdlGame mdlGame;
 
-// The state saved: so far the frame count and the fraction of a sample the frames have left over.
+// The state saved: so far the frame count and the fraction of a sample the frames have left over
+// (the boards' own state isn't saved yet).
 static struct {
 	uint64_t frames;
 	double audioCarry;
@@ -38,9 +41,15 @@ void mdlPower(void) {
 	memset(&state, 0, sizeof(state));
 	memset(mdlVideo, 0, sizeof(mdlVideo));
 	mdlAudioCount = 0;
+	if (mdlGame.set && mdlGame.set->board == MDL_MODEL1) {
+		model1Power();
+	}
 }
 
 void mdlRunFrame(void) {
+	if (mdlGame.set && mdlGame.set->board == MDL_MODEL1) {
+		model1RunFrame();
+	}
 	state.frames++;
 	// A frame's samples, the fractions carried over so that every second has its 44100.
 	state.audioCarry += MDL_AUDIO_RATE / MDL_FIELD_RATE;

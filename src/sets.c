@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // A set loaded as MAME loads it: each region made and filled, each file found in the set's zip or its
-// parent's (a split set's clone holds only the files that differ) and spread over its region.
+// parent's (a split set's clone holds only the files that differ), or for a board with ROMs of its own
+// (the I/O board) in that board's zip, and spread over its region.
 
 #include "sets.h"
 #include "crc32.h"
@@ -180,26 +181,27 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 		snprintf(g->problem, sizeof(g->problem), "this zip's name isn't one of the Model 1 sets arqMDL knows (it knows them by their MAME 0.289 names)");
 		return false;
 	}
-	enum { ZIPS = 2 };
+	// The set's zip, its parent's, and the zip of the board whose files are being loaded.
+	enum { ZIPS = 3 };
 	struct Zip zip[ZIPS];
 	memset(zip, 0, sizeof(zip));
 	if (!zipOpen(&zip[0], path)) {
 		snprintf(g->problem, sizeof(g->problem), "the zip couldn't be read");
 		return false;
 	}
-	if (g->set->parent) {
-		char folder[4096], parent[4096 + 256];
-		snprintf(folder, sizeof(folder), "%s", path);
-		char* slash = strrchr(folder, '/');
-		if (slash) {
-			*slash = 0;
-		} else {
-			snprintf(folder, sizeof(folder), ".");
-		}
-		if (findZip(folder, g->set->parent, parent, sizeof(parent))) {
-			zipOpen(&zip[1], parent);
-		}
+	char folder[4096], other[4096 + 256];
+	snprintf(folder, sizeof(folder), "%s", path);
+	char* slash = strrchr(folder, '/');
+	if (slash) {
+		*slash = 0;
+	} else {
+		snprintf(folder, sizeof(folder), ".");
 	}
+	if (g->set->parent && findZip(folder, g->set->parent, other, sizeof(other))) {
+		zipOpen(&zip[1], other);
+	}
+	const char* device = NULL;  // the board whose files are being loaded, if one's are
+	char missingDevices[64] = "";
 	int missing = 0;
 	char missingList[256] = "";
 	uint8_t* buffer = NULL;
@@ -208,6 +210,14 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 	uint32_t fileSize = 0;  // the size of the last file loaded, which a reload loads again
 	for (unsigned i = 0; i < g->set->count; i++) {
 		const struct MdlStep* s = &mdlSteps[g->set->first + i];
+		if (s->op == MDL_STEP_ZIP) {
+			zipClose(&zip[2]);
+			device = mdlDeviceZips[s->region];
+			if (findZip(folder, s->name, other, sizeof(other))) {
+				zipOpen(&zip[2], other);
+			}
+			continue;
+		}
 		if (s->op == MDL_STEP_REGION) {
 			region = &g->region[s->region];
 			free(region->data);
@@ -252,6 +262,11 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 			}
 		}
 		if (found < 0) {
+			if (device && !zip[2].open && !strstr(missingDevices, device) && strlen(missingDevices) + strlen(device) < sizeof(missingDevices) - 8) {
+				strcat(missingDevices, *missingDevices ? ", " : "");
+				strcat(missingDevices, device);
+				strcat(missingDevices, ".zip");
+			}
 			missing++;
 			char one[32];
 			snprintf(one, sizeof(one), "%s%08x (%u KB)", missing > 1 ? ", " : "", s->crc, fileSize / 1024);
@@ -282,8 +297,9 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 	}
 	if (missing) {
 		if (missing > 0) {
-			snprintf(g->problem, sizeof(g->problem), "%d of the set's files %s missing (by CRC: %s)%s", missing, missing == 1 ? "is" : "are",
-				missingList, g->set->parent && !parentFound ? "; its parent's zip wasn't found beside it" : "");
+			snprintf(g->problem, sizeof(g->problem), "%d of the set's files %s missing (by CRC: %s)%s%s%s", missing, missing == 1 ? "is" : "are",
+				missingList, g->set->parent && !parentFound ? "; its parent's zip wasn't found beside it" : "",
+				*missingDevices ? "; the I/O board's BIOS is in a zip of its own, not found beside it: " : "", missingDevices);
 		}
 		struct MdlGame keep = *g;
 		mdlGameFree(g);

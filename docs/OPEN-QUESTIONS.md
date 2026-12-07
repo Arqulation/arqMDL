@@ -39,6 +39,27 @@ does.
   instructions) is ported as it is and not yet tested here. The lockstep check against MAME's V60
   (`docs/ROADMAP.md`) will show only where the port and MAME differ, so the manual still decides.
 
+## The Model 1 board
+
+- **What the traces compare with.** The MAME here is 0.285; the board follows 0.289. `mdlrun
+  -mame285` does what 0.285 does where they differ, for traces only: the interrupt mask reads 0
+  (0.289 reads it back), the two timers never run (0.289 has them), and the serial link to the sound
+  board raises level 3 only when the V60 writes its registers. 0.289's i8251 raises it at every bit
+  time while the link is idle, as the board does by default; 0.285's traces show it doesn't, and
+  whether the real board does is open.
+- **The Z80 at power-on.** MAME starts it with AF 0x0040, IX and IY 0xffff and SP 0; Zilog's part
+  starts with AF and SP 0xffff and the rest undefined, as ares has it, which the board follows (and
+  `-mame285` doesn't). The I/O board's program sets them before it needs them.
+- **Timeslices.** MAME runs the V60 and the I/O board's Z80 in slices that end at every edge of the
+  serial link's 500 kHz clock (16 V60 clocks) and at each event, the V60 first. Its Z80 stops partway
+  through an instruction at a slice's end. The board gets the same order a cheaper way: the Z80 runs
+  whole instructions, and before each access to its I/O controller, the V60 runs to that access's
+  time. A real board has no slices; what the two processors see of each other within 16 clocks is
+  MAME's model.
+- **The I/O board's analog inputs at rest** are worked out from MAME's input ports by
+  `tools/mksets.py` (a pedal at the bottom of its range, a reversed one turned over), not yet
+  checked against what MAME reads.
+
 ## The sets
 
 - MAME 0.289 marks two of the three TGP program ROMs (315-5711 and 315-5724) as bad dumps. The sets

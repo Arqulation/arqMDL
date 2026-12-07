@@ -33,6 +33,20 @@ DRIVERS = [
 # Header files whose #define'd region names the drivers use.
 HEADERS = ["src/mame/shared/segam1audio.h"]
 
+# The boards a set's board carries that have ROMs of their own, which MAME keeps in a zip named after the
+# board (not the set) and finds there or in the set's zips: the device type in a machine configuration,
+# its source, its zip's name, the tag the set's configuration gives it, and the board each one is for.
+DEVICES = [
+	("SEGA_MODEL1IO", "src/mame/sega/model1io.cpp", "model1io", "ioboard"),
+	("SEGA_MODEL1IO2", "src/mame/sega/model1io2.cpp", "model1io2", "ioboard"),
+]
+
+# The analog inputs that rest where they're left (the others rest at their default), and those that
+# rest at the bottom of their range (pedals).
+ANALOG = ("IPT_PADDLE", "IPT_PADDLE_V", "IPT_AD_STICK_X", "IPT_AD_STICK_Y", "IPT_AD_STICK_Z", "IPT_PEDAL", "IPT_PEDAL2",
+	"IPT_PEDAL3", "IPT_DIAL", "IPT_DIAL_V", "IPT_TRACKBALL_X", "IPT_TRACKBALL_Y", "IPT_POSITIONAL", "IPT_POSITIONAL_V")
+PEDALS = ("IPT_PEDAL", "IPT_PEDAL2", "IPT_PEDAL3")
+
 
 def fail(message):
 	sys.exit("mksets: " + message)
@@ -184,10 +198,13 @@ class Driver:
 				depth += {"{": 1, "}": -1}.get(self.text[j], 0)
 				j += 1
 			self.configs[m.group(2)] = self.text[m.end():j - 1]
+		self.inputs = {}
+		for m in re.finditer(r"INPUT_PORTS_START\(\s*(\w+)\s*\)(.*?)INPUT_PORTS_END", self.text, re.S):
+			self.inputs[m.group(1)] = m.group(2)
 		self.games = []
 		for m in re.finditer(r"^GAMEL?\s*\((.*)\)\s*$", self.text, re.M):
 			a = split_args(m.group(1))
-			self.games.append({"name": a[1], "parent": a[2], "machine": a[3], "flags": a[10]})
+			self.games.append({"name": a[1], "parent": a[2], "machine": a[3], "input": a[4], "flags": a[10]})
 
 	def config_text(self, name, seen=None):
 		# A machine configuration with the configurations it starts from.
@@ -212,6 +229,94 @@ class Driver:
 		if "I386SX(" in body:
 			f.append("MDL_TRACKER")
 		return f
+
+	def ports(self, name, ports=None, seen=None):
+		# An INPUT_PORTS block's ports, each a list of its fields (mask, default, type, minimum, maximum,
+		# reversed), with the blocks it includes and the changes it makes to them.
+		ports = {} if ports is None else ports
+		seen = seen or set()
+		if name in seen or name not in self.inputs:
+			fail("no INPUT_PORTS block " + name)
+		seen.add(name)
+		port = None
+		for call, args in calls(self.inputs[name]):
+			if args is None:
+				if call == "PORT_REVERSE" and port:
+					port[-1][5] = True
+				continue
+			if call == "PORT_INCLUDE":
+				self.ports(args[0], ports, seen)
+				port = None
+			elif call == "PORT_START":
+				port = ports[string(args[0], self.defines)] = []
+			elif call == "PORT_MODIFY":
+				port = ports.setdefault(string(args[0], self.defines), [])
+			elif call in ("PORT_BIT", "PORT_DIPNAME", "PORT_DIPUNUSED_DIPLOC", "PORT_DIPUNUSED", "PORT_SERVICE_NO_TOGGLE", "PORT_SERVICE",
+					"PORT_SERVICE_DIPLOC"):
+				if port is None:
+					fail(name + ": " + call + " outside a port")
+				mask = number(args[0], self.defines)
+				default = {"IP_ACTIVE_LOW": 0xffffffff, "IP_ACTIVE_HIGH": 0}.get(args[1].strip())
+				if default is None:
+					default = number(args[1], self.defines)
+				kind = args[2].strip() if call == "PORT_BIT" else call
+				# A field put over others replaces them where they meet.
+				port[:] = [f for f in port if not f[0] & mask]
+				port.append([mask, default & mask, kind, None, None, False])
+			elif call == "PORT_MINMAX" and port:
+				port[-1][3] = number(args[0], self.defines)
+				port[-1][4] = number(args[1], self.defines)
+		return ports
+
+	def resting(self, ports, tag):
+		# What a port reads with nothing pressed or moved, as MAME reads it.
+		if tag not in ports:
+			fail("no port " + tag)
+		value = 0
+		for mask, default, kind, low, high, reverse in ports[tag]:
+			shift = (mask & -mask).bit_length() - 1
+			if kind in ANALOG:
+				full = mask >> shift
+				low = 0 if low is None else low
+				high = full if high is None else high
+				v = low if kind in PEDALS else default >> shift
+				if reverse:
+					v = low + high - v
+				value |= (v << shift) & mask
+			else:
+				value |= default
+		return value & 0xff
+
+	def inputs_of(self, game):
+		# The I/O board's digital inputs (three) and analog ones (eight) at rest: what each of its
+		# callbacks gives in the set's configuration (0xff where one isn't connected, as MAME's are).
+		body = self.config_text(game["machine"])
+		ports = self.ports(game["input"])
+		digital, analog = [None] * 3, [None] * 8
+		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.(set_ioport|set_constant)\(\s*([^)]*?)\s*\)", body):
+			table = digital if m.group(1) == "in" else analog
+			i = int(m.group(2))
+			if table[i] is not None:
+				continue  # the configuration nearer the set comes first
+			if m.group(3) == "set_constant":
+				table[i] = number(m.group(4), self.defines) & 0xff
+			else:
+				table[i] = self.resting(ports, string(m.group(4), self.defines))
+		return [0xff if v is None else v for v in digital], [0xff if v is None else v for v in analog]
+
+	def device(self, game):
+		# The board with ROMs of its own that the set has (its I/O board), and the BIOS it starts.
+		body = self.config_text(game["machine"])
+		found = None
+		for kind, path, zipname, tag in DEVICES:
+			at = body.find(kind + "(")
+			if at >= 0 and (found is None or at < found[0]):
+				found = (at, kind, path, zipname, tag)
+		if found is None:
+			return None
+		_, kind, path, zipname, tag = found
+		bios = re.search(re.escape(tag) + r"\.set_default_bios_tag\(\s*\"(\w+)\"\s*\)", body)
+		return path, zipname, tag, bios.group(1) if bios else None
 
 	def steps(self, game, regions):
 		# The set's ROM_START block as load steps.
@@ -260,12 +365,59 @@ class Driver:
 		return out
 
 
+def device_steps(root, path, zipname, tag, bios, regions, devices):
+	# The steps that load a board's own ROMs: where to look (its zip), then its regions, with only the
+	# files of the BIOS the set starts (or the board's default).
+	text = strip_comments(open(os.path.join(root, path), encoding="latin-1").read())
+	m = re.search(r"ROM_START\(\s*" + re.escape(zipname) + r"\s*\)(.*?)ROM_END", text, re.S)
+	if not m:
+		fail(path + " has no ROM_START block for " + zipname)
+	if zipname not in devices:
+		devices.append(zipname)
+	out = [("MDL_STEP_ZIP", devices.index(zipname), zipname, 0, 0, 0, 0, 0, None)]
+	names = {}
+	default = None
+	region = None
+	loads = []
+	for name, args in calls(m.group(1)):
+		if args is None:
+			continue
+		if name == "ROM_REGION":
+			region = tag + ":" + string(args[1], {})
+			if region not in regions:
+				regions.append(region)
+			fill = 0xff if "ROMREGION_ERASEFF" in (args[2] if len(args) > 2 else "") else 0
+			out.append(("MDL_STEP_REGION", regions.index(region), None, 0, 0, number(args[0], {}), 0, 0, fill))
+		elif name == "ROM_DEFAULT_BIOS":
+			default = string(args[0], {})
+		elif name == "ROM_SYSTEM_BIOS":
+			names[string(args[1], {})] = number(args[0], {})
+		elif name == "ROMX_LOAD":
+			which = re.search(r"ROM_BIOS\(\s*(\d+)\s*\)", args[4] if len(args) > 4 else "")
+			crc, nodump, bad = hashes(args[3])
+			flags = (["MDL_ROM_NODUMP"] if nodump else []) + (["MDL_ROM_BADDUMP"] if bad else [])
+			load = ("MDL_STEP_LOAD", regions.index(region), string(args[0], {}), crc or 0, number(args[1], {}), number(args[2], {}), 1, 0, flags)
+			loads.append((int(which.group(1)) if which else None, len(out)))
+			out.append(load)
+		elif name in ("ROM_LOAD",):
+			crc, nodump, bad = hashes(args[3])
+			out.append(("MDL_STEP_LOAD", regions.index(region), string(args[0], {}), crc or 0, number(args[1], {}), number(args[2], {}), 1, 0, []))
+		else:
+			fail("%s: %s isn't known to mksets.py" % (zipname, name))
+	bios = bios or default
+	if bios not in names:
+		fail("%s has no BIOS %s" % (zipname, bios))
+	drop = {at for which, at in loads if which is not None and which != names[bios]}
+	return [step for i, step in enumerate(out) if i not in drop]
+
+
 def main():
 	if len(sys.argv) != 2:
 		sys.exit(__doc__)
 	root = sys.argv[1]
 	defines = read_defines([os.path.join(root, h) for h in HEADERS])
 	regions = []
+	devices = []
 	sets = []
 	steps = []
 	for path, board in DRIVERS:
@@ -273,6 +425,10 @@ def main():
 		for g in d.games:
 			first = len(steps)
 			steps += d.steps(g["name"], regions)
+			device = d.device(g)
+			if device:
+				steps += device_steps(root, device[0], device[1], device[2], device[3], regions, devices)
+			digital, analog = d.inputs_of(g)
 			sets.append({
 				"hash": zlib.crc32(g["name"].lower().encode()),
 				"parent": 0 if g["parent"] == "0" else zlib.crc32(g["parent"].lower().encode()),
@@ -280,6 +436,8 @@ def main():
 				"features": d.features(g["machine"]) + (["MDL_NOT_WORKING"] if "MACHINE_NOT_WORKING" in g["flags"] else []),
 				"first": first,
 				"count": len(steps) - first,
+				"digital": digital,
+				"analog": analog,
 			})
 	hashes_seen = {}
 	for s in sets:
@@ -298,10 +456,18 @@ def main():
 	for r in regions:
 		w("\t\"%s\",\n" % r)
 	w("};\n\n")
+	w("// The zips of the boards with ROMs of their own (MAME's device ROM sets), which hold no game's files.\n")
+	w("enum { MDL_DEVICES = %d };\n\n" % len(devices))
+	w("static const char* const mdlDeviceZips[MDL_DEVICES] = {\n")
+	for z in devices:
+		w("\t\"%s\",\n" % z)
+	w("};\n\n")
 	w("static const struct MdlStep mdlSteps[] = {\n")
 	for s in steps:
 		op, region, name, crc, offset, length, group, skip, extra = s
-		if op == "MDL_STEP_REGION":
+		if op == "MDL_STEP_ZIP":
+			w("\t{ %s, %d, 0x%08x, 0, 0, 0, 0, 0, 0 },\n" % (op, region, zlib.crc32(name.lower().encode())))
+		elif op == "MDL_STEP_REGION":
 			w("\t{ %s, %d, 0, 0, 0, 0x%x, 0, 0, 0x%02x },\n" % (op, region, length, extra))
 		else:
 			flags = " | ".join(extra) if extra else "0"
@@ -310,7 +476,8 @@ def main():
 	w("static const struct MdlSet mdlSets[] = {\n")
 	for s in sets:
 		features = " | ".join(s["features"]) if s["features"] else "0"
-		w("\t{ 0x%08x, 0x%08x, %s, %s, %d, %d },\n" % (s["hash"], s["parent"], s["board"], features, s["first"], s["count"]))
+		w("\t{ 0x%08x, 0x%08x, %s, %s, %d, %d, { %s }, { %s } },\n" % (s["hash"], s["parent"], s["board"], features, s["first"], s["count"],
+			", ".join("0x%02x" % v for v in s["digital"]), ", ".join("0x%02x" % v for v in s["analog"])))
 	w("};\n")
 
 
