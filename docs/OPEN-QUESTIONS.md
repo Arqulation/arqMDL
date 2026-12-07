@@ -71,18 +71,28 @@ does.
   sync, as MAME queues the change: when the V60's own write changes it (unmasking a level already
   pending, say), it takes the interrupt after that instruction, not partway through it. A halted
   processor runs (letting its time pass) after those that aren't: MAME's list of processors puts a
-  suspended one at the end. The
-  board does the same, keeping time in 80 MHz units, with the TGP's cycle as MAME's scheduler has it
-  (`src/model1.h`): 5 parts in 10^8 short of 6 units, so its cycle count gains a cycle about every
-  1.5 seconds, as MAME's does, and the traces show. MAME's Z80 stops partway through an instruction
-  at a slice's end; the board gets the same order a cheaper way: the Z80 runs whole instructions, and
-  before each access to its I/O controller, the board runs the slices up to that access's time. That
-  cheaper way misses one thing: MAME's Z80 (and perhaps its 68000) comes before a halted processor in
-  the list, and when it stops at the end of one of its machine cycles short of the slice's end, it
-  brings the end back for the halted one, which then lets less time pass. In one set's 490th field,
-  the V60 halted for the TGP resumes a clock later than in MAME for that reason, and the traces part
-  there. A real board has no slices; what the processors see of each other within a slice is MAME's
-  model.
+  suspended one at the end. The board does the same, keeping time in 80 MHz units, with the TGP's
+  cycle as MAME's scheduler has it (`src/model1.h`): 5 parts in 10^8 short of 6 units, so its cycle
+  count gains a cycle about every 1.5 seconds, as MAME's does, and the traces show. MAME's Z80 stops
+  partway through an instruction at a slice's end; the board gets the same order a cheaper way: the
+  Z80 runs whole instructions, and before each access to its I/O controller, the board runs the
+  slices up to that access's time.
+- **Where MAME's slices end on the other boards.** That cheaper way misses one thing, which matters
+  only to a halted processor: MAME's list puts it after the I/O board's Z80 and the sound board's
+  68000, and either can end its part of the slice short of the slice's end, which brings the end
+  back for the halted one, so it lets less time pass. In MAME 0.285's source the Z80 stops at the
+  first step of an instruction (an access, or a count of clocks) at or past the time it was given,
+  and the 68000 never runs past it: its core keeps what an instruction runs over for its next slice,
+  so it always stops on its own clock, the last one before the slice's end. Two places where the
+  traces part come from this, each with the halted V60 resuming a clock earlier in MAME than here:
+  in one set's 490th field, where the Z80 stopped partway through an instruction, and in another's
+  209th, where the 68000 stopped on its clock. Following the 68000's rule alone brings the second
+  into line but parts the first set's trace a clock the other way at an earlier resume in the same
+  field, so MAME's slices end elsewhere there too: the YM3438's timers and the syncs MAME's ymfm
+  makes on some of its writes are events of MAME's, and a link board's Z80 is in the list once the
+  program lets it out of reset. The board doesn't follow these: it would mean running MAME's slices
+  on all three boards, for a clock of difference in when a halted processor resumes. A real board
+  has no slices; what the processors see of each other within a slice is MAME's model.
 - **The FIFOs between the V60 and the TGP** are MAME's: a read of one empty stalls the reader (the
   instruction is run again) and, if it is still empty when the board syncs, halts it until the other
   side pushes; a halted processor's clock runs on. How long the real chips wait is open.
