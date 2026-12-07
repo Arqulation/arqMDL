@@ -5,6 +5,7 @@
 #include "mdl.h"
 
 #include "model1.h"
+#include "model1io.h"
 #include "model1snd.h"
 
 #include <stdio.h>
@@ -14,6 +15,9 @@ uint32_t mdlVideo[MDL_VIDEO_WIDTH * MDL_VIDEO_HEIGHT];
 int16_t mdlAudio[2 * 1024];
 unsigned mdlAudioCount;
 struct MdlGame mdlGame;
+struct MdlPad mdlPads[MDL_PADS];
+struct MdlBinding mdlBindings[MDL_BINDINGS_MAX];
+unsigned mdlBindingCount;
 
 // The frontend's own state: the frame count and the fraction of a sample the frames have left over when
 // they are silent.
@@ -36,6 +40,141 @@ static bool model1(void) {
 	return mdlGame.set && mdlGame.set->board == MDL_MODEL1;
 }
 
+// ---- Controls
+
+static const char* const buttonNames[] = {
+	"Button 1", "Button 2", "Button 3", "Button 4", "Button 5", "Button 6", "Button 7", "Button 8",
+	"Button 9", "Button 10", "Button 11", "Button 12", "Button 13", "Button 14", "Button 15", "Button 16",
+};
+
+static const struct MdlControl* controlsOf(const struct MdlSet* set) {
+	return &mdlControls[set->firstControl];
+}
+
+// Puts each of the set's controls on the pads (mdl.h says where).
+static void bindControls(void) {
+	const struct MdlSet* set = mdlGame.set;
+	const struct MdlControl* c = controlsOf(set);
+	mdlBindingCount = set->controls < MDL_BINDINGS_MAX ? set->controls : MDL_BINDINGS_MAX;
+	for (unsigned i = 0; i < mdlBindingCount; i++) {
+		mdlBindings[i] = (struct MdlBinding) {MDL_UNBOUND, 0, NULL};
+	}
+	for (int pad = 0; pad < MDL_PADS; pad++) {
+		// The buttons left to each player: the triggers less those a pedal has.
+		uint8_t left[] = {MDL_PAD_B, MDL_PAD_A, MDL_PAD_Y, MDL_PAD_X, MDL_PAD_L, MDL_PAD_R, MDL_PAD_L2, MDL_PAD_R2};
+		unsigned leftCount = 0;
+		for (unsigned f = 0; f < sizeof(left); f++) {
+			bool taken = false;
+			for (unsigned i = 0; i < mdlBindingCount; i++) {
+				taken |= c[i].player == pad + 1 && ((c[i].kind == MDL_CTL_PEDAL && left[f] == MDL_PAD_R2) ||
+					(c[i].kind == MDL_CTL_PEDAL2 && left[f] == MDL_PAD_L2));
+			}
+			if (!taken) {
+				left[leftCount++] = left[f];
+			}
+		}
+		// The player's buttons in MAME's order, on what is left.
+		unsigned next = 0;
+		for (unsigned number = 1; number <= 16; number++) {
+			for (unsigned i = 0; i < mdlBindingCount; i++) {
+				if (c[i].kind == MDL_CTL_BUTTON && c[i].player == pad + 1 && c[i].number == number) {
+					mdlBindings[i] = (struct MdlBinding) {next < leftCount ? (uint8_t) pad : MDL_UNBOUND,
+						next < leftCount ? left[next] : 0, c[i].name ? c[i].name : buttonNames[number - 1]};
+					next++;
+				}
+			}
+		}
+	}
+	for (unsigned i = 0; i < mdlBindingCount; i++) {
+		struct MdlBinding* b = &mdlBindings[i];
+		static const struct {
+			uint8_t id;
+			const char* name;
+		} fixed[] = {
+			[MDL_CTL_COIN] = {MDL_PAD_SELECT, "Coin"},
+			[MDL_CTL_START] = {MDL_PAD_START, "Start"},
+			[MDL_CTL_TEST] = {MDL_PAD_R3, "Test"},
+			[MDL_CTL_SERVICE] = {MDL_PAD_L3, "Service"},
+			[MDL_CTL_UP] = {MDL_PAD_UP, "Up"},
+			[MDL_CTL_DOWN] = {MDL_PAD_DOWN, "Down"},
+			[MDL_CTL_LEFT] = {MDL_PAD_LEFT, "Left"},
+			[MDL_CTL_RIGHT] = {MDL_PAD_RIGHT, "Right"},
+			[MDL_CTL_STICK_X] = {MDL_PAD_STICK_X, "Stick Left/Right"},
+			[MDL_CTL_STICK_Y] = {MDL_PAD_STICK_Y, "Stick Up/Down"},
+			[MDL_CTL_PADDLE] = {MDL_PAD_STICK_X, "Paddle"},
+			[MDL_CTL_PEDAL] = {MDL_PAD_R2, "Pedal"},
+			[MDL_CTL_PEDAL2] = {MDL_PAD_L2, "Pedal 2"},
+		};
+		if (c[i].kind == MDL_CTL_BUTTON) {
+			continue;
+		}
+		unsigned const pad = c[i].kind == MDL_CTL_TEST ? 0 : c[i].player - 1u;
+		*b = (struct MdlBinding) {pad < MDL_PADS ? (uint8_t) pad : MDL_UNBOUND, fixed[c[i].kind].id,
+			c[i].name ? c[i].name : fixed[c[i].kind].name};
+	}
+}
+
+// An analog control's value for a stick's axis (-32768 to 32767) or a trigger (0 to 32767), as MAME
+// scales one: a stick's halves each side of its default, a pedal from the bottom of its range.
+static uint8_t analogValue(const struct MdlControl* c, int32_t v) {
+	int32_t const low = c->low, high = c->high, center = c->center;
+	if (c->kind == MDL_CTL_PEDAL || c->kind == MDL_CTL_PEDAL2) {
+		int32_t const value = low + ((high - low) * v + 16383) / 32767;
+		return (uint8_t) (c->reverse ? low + high - value : value);
+	}
+	if (c->reverse) {
+		v = v == -32768 ? 32767 : -v;
+	}
+	return (uint8_t) (v < 0 ? center - ((center - low) * -v + 16384) / 32768 : center + ((high - center) * v + 16383) / 32767);
+}
+
+// The pads, read into what the I/O board reads.
+static void applyPads(void) {
+	const struct MdlSet* set = mdlGame.set;
+	const struct MdlControl* c = controlsOf(set);
+	struct Model1IoInputs* in = &model1ioInputs;
+	memcpy(in->digital, set->digital, sizeof(in->digital));
+	memcpy(in->analog, set->analog, sizeof(in->analog));
+	for (unsigned i = 0; i < mdlBindingCount; i++) {
+		struct MdlBinding const* b = &mdlBindings[i];
+		if (b->pad == MDL_UNBOUND) {
+			continue;
+		}
+		struct MdlPad const* pad = &mdlPads[b->pad];
+		int32_t v;
+		switch (b->id) {
+		case MDL_PAD_STICK_X:
+		case MDL_PAD_STICK_Y: {
+			// The d-pad pushes the stick all the way where the stick is at rest.
+			bool const x = b->id == MDL_PAD_STICK_X;
+			v = x ? pad->x : pad->y;
+			if (!v && pad->buttons >> (x ? MDL_PAD_LEFT : MDL_PAD_UP) & 1) {
+				v = -32768;
+			} else if (!v && pad->buttons >> (x ? MDL_PAD_RIGHT : MDL_PAD_DOWN) & 1) {
+				v = 32767;
+			}
+			in->analog[c[i].input] = analogValue(&c[i], v);
+			continue;
+		}
+		case MDL_PAD_L2:
+		case MDL_PAD_R2:
+			if (c[i].kind == MDL_CTL_PEDAL || c[i].kind == MDL_CTL_PEDAL2) {
+				v = b->id == MDL_PAD_L2 ? pad->l2 : pad->r2;
+				if (!v && pad->buttons >> b->id & 1) {
+					v = 32767;
+				}
+				in->analog[c[i].input] = analogValue(&c[i], v < 0 ? 0 : v);
+				continue;
+			}
+			break;
+		}
+		if (pad->buttons >> b->id & 1) {
+			uint8_t const mask = (uint8_t) (1u << c[i].bit);
+			in->digital[c[i].input] = (uint8_t) ((in->digital[c[i].input] & ~mask) | (c[i].on ? mask : 0));
+		}
+	}
+}
+
 bool mdlLoad(const char* path, char* problem, size_t size) {
 	mdlUnload();
 	if (!mdlGameLoad(&mdlGame, path)) {
@@ -44,12 +183,14 @@ bool mdlLoad(const char* path, char* problem, size_t size) {
 		return false;
 	}
 	snprintf(problem, size, "%s", mdlGame.problem);
+	bindControls();
 	mdlPower();
 	return true;
 }
 
 void mdlUnload(void) {
 	mdlGameFree(&mdlGame);
+	mdlBindingCount = 0;
 }
 
 void mdlPower(void) {
@@ -64,6 +205,7 @@ void mdlPower(void) {
 void mdlRunFrame(void) {
 	bool sound = false;
 	if (model1()) {
+		applyPads();
 		model1RunFrame();
 		sound = model1sndRunning();
 	}

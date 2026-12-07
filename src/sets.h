@@ -50,6 +50,24 @@ struct MdlStep {
 	uint8_t flags;
 };
 
+// One of a set's controls, as MAME 0.289's input ports have it: a bit of one of the I/O board's digital
+// ports, or one of its analog inputs.
+enum MdlControlKind {
+	MDL_CTL_COIN, MDL_CTL_START, MDL_CTL_TEST, MDL_CTL_SERVICE, MDL_CTL_BUTTON,
+	MDL_CTL_UP, MDL_CTL_DOWN, MDL_CTL_LEFT, MDL_CTL_RIGHT,
+	MDL_CTL_STICK_X, MDL_CTL_STICK_Y, MDL_CTL_PADDLE, MDL_CTL_PEDAL, MDL_CTL_PEDAL2,
+};
+struct MdlControl {
+	uint8_t kind;
+	uint8_t player;      // from 1 (a coin's, a start's and a service coin's is its number)
+	uint8_t number;      // a coin's, a start's, a service coin's or a button's number (from 1)
+	uint8_t input, bit;  // the digital port (0 to 2) and its bit, or the analog input (0 to 7)
+	uint8_t on;          // a digital one's bit when pressed
+	uint8_t low, high, center;  // an analog one's range and default (a pedal's released is low)
+	bool reverse;        // MAME reverses the axis
+	const char* name;    // MAME's name for it, or NULL
+};
+
 struct MdlSet {
 	uint32_t name;    // the CRC-32 of the set's name, in lower case
 	uint32_t parent;  // the same of its parent's, 0 for none
@@ -60,6 +78,8 @@ struct MdlSet {
 	// digital ports and its eight analog ones (0xff where the set's cabinet has none).
 	uint8_t digital[3];
 	uint8_t analog[8];
+	uint16_t firstControl;  // its controls in mdlControls
+	uint8_t controls;
 };
 
 #include "sets.inc"

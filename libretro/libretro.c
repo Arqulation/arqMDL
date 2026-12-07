@@ -20,6 +20,46 @@ static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
 static bool loaded;
+static bool bitmasks;  // the frontend gives the pad's buttons in one call
+
+// Tells the frontend what each of the set's controls is, where mdl.c has put it.
+static void describeControls(void) {
+	static struct retro_input_descriptor d[MDL_BINDINGS_MAX + 4];
+	unsigned n = 0;
+	for (unsigned i = 0; i < mdlBindingCount; i++) {
+		struct MdlBinding const* b = &mdlBindings[i];
+		if (b->pad == MDL_UNBOUND) {
+			continue;
+		}
+		if (b->id == MDL_PAD_STICK_X || b->id == MDL_PAD_STICK_Y) {
+			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,
+				b->id == MDL_PAD_STICK_X ? RETRO_DEVICE_ID_ANALOG_X : RETRO_DEVICE_ID_ANALOG_Y, b->name};
+		} else {
+			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_JOYPAD, 0, b->id, b->name};
+		}
+	}
+	d[n] = (struct retro_input_descriptor) {0};
+	environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, d);
+}
+
+// The pads, before each frame.
+static void readPads(void) {
+	for (unsigned p = 0; p < MDL_PADS; p++) {
+		struct MdlPad* pad = &mdlPads[p];
+		if (bitmasks) {
+			pad->buttons = (uint16_t) input_state_cb(p, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+		} else {
+			pad->buttons = 0;
+			for (unsigned id = 0; id < 16; id++) {
+				pad->buttons |= (uint16_t) ((input_state_cb(p, RETRO_DEVICE_JOYPAD, 0, id) ? 1u : 0u) << id);
+			}
+		}
+		pad->x = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+		pad->y = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
+		pad->l2 = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_L2);
+		pad->r2 = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2);
+	}
+}
 
 void retro_set_environment(retro_environment_t cb) {
 	environ_cb = cb;
@@ -29,6 +69,7 @@ void retro_set_environment(retro_environment_t cb) {
 	}
 	bool noGame = false;
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+	bitmasks = cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
@@ -114,8 +155,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 			log_cb(RETRO_LOG_WARN, "arqMDL: %d of its files are dumps MAME marks as bad\n", mdlGame.badDumps);
 		}
 	}
-	struct retro_message m = { "arqMDL: the set is loaded and its board runs, but nothing is drawn or heard yet", 300 };
-	environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
+	describeControls();
 	return true;
 }
 
@@ -128,6 +168,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 
 void retro_unload_game(void) {
 	loaded = false;
+	memset(mdlPads, 0, sizeof(mdlPads));
 	mdlUnload();
 }
 
@@ -137,6 +178,7 @@ unsigned retro_get_region(void) {
 
 void retro_run(void) {
 	input_poll_cb();
+	readPads();
 	mdlRunFrame();
 	video_cb(mdlVideo, MDL_VIDEO_WIDTH, MDL_VIDEO_HEIGHT, MDL_VIDEO_WIDTH * sizeof(uint32_t));
 	if (mdlAudioCount) {

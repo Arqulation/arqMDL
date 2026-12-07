@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // arqMDL's machine: Sega's Model 1, Model 2 and Model 3 boards, the board picked by the set loaded.
-// So far a set is loaded and checked, and a frame is black and silent: the boards come next, Model 1
-// first (docs/ROADMAP.md).
+// So far Model 1's boards run; Model 2 and Model 3 come next (docs/ROADMAP.md).
 
 #ifndef ARQ_MDL_H
 #define ARQ_MDL_H
@@ -30,6 +29,38 @@ extern int16_t mdlAudio[2 * 1024];  // stereo pairs
 extern unsigned mdlAudioCount;      // pairs in mdlAudio this frame
 
 extern struct MdlGame mdlGame;
+
+// The players' pads, as the frontend reads them before each frame: libretro's RetroPad, its buttons as
+// bits numbered as libretro numbers them (MDL_PAD_B is RETRO_DEVICE_ID_JOYPAD_B), its left stick (-32768
+// to 32767, left and up negative) and its analog triggers (0 to 32767). Left at zero, the cabinet's
+// controls rest as MAME's do.
+enum {
+	MDL_PAD_B, MDL_PAD_Y, MDL_PAD_SELECT, MDL_PAD_START, MDL_PAD_UP, MDL_PAD_DOWN, MDL_PAD_LEFT, MDL_PAD_RIGHT,
+	MDL_PAD_A, MDL_PAD_X, MDL_PAD_L, MDL_PAD_R, MDL_PAD_L2, MDL_PAD_R2, MDL_PAD_L3, MDL_PAD_R3,
+	MDL_PAD_STICK_X, MDL_PAD_STICK_Y,  // in a binding: the left stick's axes
+};
+enum { MDL_PADS = 2, MDL_BINDINGS_MAX = 32 };
+struct MdlPad {
+	uint16_t buttons;
+	int16_t x, y;
+	int16_t l2, r2;
+};
+extern struct MdlPad mdlPads[MDL_PADS];
+
+// Where each of the set's controls is on the pads, worked out when it loads: the pad and the button or
+// axis (MDL_PAD_*: a pedal is on a trigger, L2 or R2, which the digital button pushes all the way), with
+// a name for the frontend to show. A player's pad has the coin on Select, the start on Start, the
+// buttons on B, A, Y, X, L, R, L2 and R2 in MAME's order (less a trigger a pedal has), a joystick on
+// the d-pad, an analog stick or a wheel on the left stick (or the d-pad, all the way), and the first
+// pad the test switch on R3 and the service coin on L3.
+// One for each of the set's controls, in mdlControls' order; pad MDL_UNBOUND for one with no room.
+struct MdlBinding {
+	uint8_t pad, id;
+	const char* name;
+};
+enum { MDL_UNBOUND = 0xff };
+extern struct MdlBinding mdlBindings[MDL_BINDINGS_MAX];
+extern unsigned mdlBindingCount;
 
 // Loads the set at path; false with the reason in problem.
 bool mdlLoad(const char* path, char* problem, size_t size);

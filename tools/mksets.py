@@ -18,6 +18,10 @@ parent's in the same folder. Each ROM is kept as MAME lists it, but with the CRC
 its CRC, and by its name's CRC when the CRC differs (a bad dump, or a fix MAME made since).
 
 It stops on any ROM macro it doesn't know, so a driver that uses a new one is seen at once.
+
+Each set's controls are MAME's input ports as the set's I/O board reads them: what each bit of its
+digital ports and each of its analog inputs is (a coin, a start, a button and whose, a stick's axis, a
+pedal), with MAME's name for it and an analog input's range, its default and whether MAME reverses it.
 """
 
 import os
@@ -46,6 +50,28 @@ DEVICES = [
 ANALOG = ("IPT_PADDLE", "IPT_PADDLE_V", "IPT_AD_STICK_X", "IPT_AD_STICK_Y", "IPT_AD_STICK_Z", "IPT_PEDAL", "IPT_PEDAL2",
 	"IPT_PEDAL3", "IPT_DIAL", "IPT_DIAL_V", "IPT_TRACKBALL_X", "IPT_TRACKBALL_Y", "IPT_POSITIONAL", "IPT_POSITIONAL_V")
 PEDALS = ("IPT_PEDAL", "IPT_PEDAL2", "IPT_PEDAL3")
+
+# The controls src/sets.h knows (MdlControlKind), by MAME's input types. A coin, a start and a service
+# coin have their number in the type; the others take theirs (a button's) from it and their player from
+# PORT_PLAYER. Other types are left out, as are unused bits.
+CONTROLS = [
+	(r"IPT_COIN(\d)", "MDL_CTL_COIN"),
+	(r"IPT_START(\d)", "MDL_CTL_START"),
+	(r"PORT_SERVICE_NO_TOGGLE|PORT_SERVICE|IPT_SERVICE", "MDL_CTL_TEST"),
+	(r"IPT_SERVICE(\d)", "MDL_CTL_SERVICE"),
+	(r"IPT_BUTTON(\d+)", "MDL_CTL_BUTTON"),
+	(r"IPT_JOYSTICK_UP", "MDL_CTL_UP"),
+	(r"IPT_JOYSTICK_DOWN", "MDL_CTL_DOWN"),
+	(r"IPT_JOYSTICK_LEFT", "MDL_CTL_LEFT"),
+	(r"IPT_JOYSTICK_RIGHT", "MDL_CTL_RIGHT"),
+	(r"IPT_AD_STICK_X", "MDL_CTL_STICK_X"),
+	(r"IPT_AD_STICK_Y", "MDL_CTL_STICK_Y"),
+	(r"IPT_PADDLE", "MDL_CTL_PADDLE"),
+	(r"IPT_PEDAL", "MDL_CTL_PEDAL"),
+	(r"IPT_PEDAL2", "MDL_CTL_PEDAL2"),
+]
+ANALOG_CONTROLS = ("MDL_CTL_STICK_X", "MDL_CTL_STICK_Y", "MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2")
+IGNORED = ("IPT_UNUSED", "IPT_UNKNOWN", "PORT_DIPNAME", "PORT_DIPUNUSED_DIPLOC", "PORT_DIPUNUSED", "PORT_SERVICE_DIPLOC")
 
 
 def fail(message):
@@ -232,7 +258,7 @@ class Driver:
 
 	def ports(self, name, ports=None, seen=None):
 		# An INPUT_PORTS block's ports, each a list of its fields (mask, default, type, minimum, maximum,
-		# reversed), with the blocks it includes and the changes it makes to them.
+		# reversed, player, name), with the blocks it includes and the changes it makes to them.
 		ports = {} if ports is None else ports
 		seen = seen or set()
 		if name in seen or name not in self.inputs:
@@ -262,7 +288,11 @@ class Driver:
 				kind = args[2].strip() if call == "PORT_BIT" else call
 				# A field put over others replaces them where they meet.
 				port[:] = [f for f in port if not f[0] & mask]
-				port.append([mask, default & mask, kind, None, None, False])
+				port.append([mask, default & mask, kind, None, None, False, 1, None])
+			elif call == "PORT_PLAYER" and port:
+				port[-1][6] = number(args[0], self.defines)
+			elif call == "PORT_NAME" and port:
+				port[-1][7] = string(args[0], self.defines)
 			elif call == "PORT_MINMAX" and port:
 				port[-1][3] = number(args[0], self.defines)
 				port[-1][4] = number(args[1], self.defines)
@@ -273,7 +303,7 @@ class Driver:
 		if tag not in ports:
 			fail("no port " + tag)
 		value = 0
-		for mask, default, kind, low, high, reverse in ports[tag]:
+		for mask, default, kind, low, high, reverse, _, _ in ports[tag]:
 			shift = (mask & -mask).bit_length() - 1
 			if kind in ANALOG:
 				full = mask >> shift
@@ -288,6 +318,54 @@ class Driver:
 			else:
 				value |= default
 		return value & 0xff
+
+	def controls_of(self, game):
+		# The controls the set's I/O board reads, as (kind, player, number, input, bit, the bit's value when
+		# pressed, low, high, default, reversed, name): a digital one is a bit of one of the three digital
+		# ports, an analog one one of the eight analog inputs, with its range and default. A pedal or a
+		# paddle without a name of its own is named after its port ("Brake").
+		body = self.config_text(game["machine"])
+		ports = self.ports(game["input"])
+		seen = set()
+		controls = []
+		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.set_ioport\(\s*([^)]*?)\s*\)", body):
+			analog, i = m.group(1) == "an", int(m.group(2))
+			if (analog, i) in seen:
+				continue  # the configuration nearer the set comes first
+			seen.add((analog, i))
+			tag = string(m.group(3), self.defines)
+			for mask, default, kind, low, high, reverse, player, name in ports[tag]:
+				if kind in IGNORED:
+					continue
+				for pattern, ctl in CONTROLS:
+					c = re.fullmatch(pattern, kind)
+					if c:
+						break
+				else:
+					fail("%s: no control for %s" % (game["name"], kind))
+				number_ = int(c.group(1)) if c.groups() else 0
+				if ctl in ("MDL_CTL_COIN", "MDL_CTL_START", "MDL_CTL_SERVICE"):
+					player = number_
+				shift = (mask & -mask).bit_length() - 1
+				if analog != (kind in ANALOG):
+					fail("%s: %s on a %s input" % (game["name"], kind, m.group(1)))
+				if name:
+					# The public text names no games: one set's view buttons are named after its game,
+					# and are called "View" with their number here.
+					for g in self.games:
+						name = re.sub(r"(?<![a-z])%s(\d*)(?![a-z])" % re.escape(g["name"]),
+							lambda v: "View" + (" " + v.group(1) if v.group(1) else ""), name, flags=re.I)
+				if analog:
+					full = mask >> shift
+					if not name and ctl in ("MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2"):
+						name = tag.capitalize()
+					controls.append((ctl, player, number_, i, 0, 0, 0 if low is None else low, full if high is None else high,
+						default >> shift, reverse, name))
+				else:
+					for b in range(8):
+						if mask >> b & 1:
+							controls.append((ctl, player, number_, i, b, 0 if default >> b & 1 else 1, 0, 0, 0, False, name))
+		return sorted(controls, key=lambda c: (c[0] in ANALOG_CONTROLS, c[3], c[4]))
 
 	def inputs_of(self, game):
 		# The I/O board's digital inputs (three) and analog ones (eight) at rest: what each of its
@@ -422,6 +500,7 @@ def main():
 	devices = []
 	sets = []
 	steps = []
+	controls = []
 	for path, board in DRIVERS:
 		d = Driver(root, path, board, defines)
 		for g in d.games:
@@ -431,7 +510,10 @@ def main():
 			if device:
 				steps += device_steps(root, device[0], device[1], device[2], device[3], regions, devices)
 			digital, analog = d.inputs_of(g)
+			own = d.controls_of(g)
 			sets.append({
+				"firstControl": len(controls),
+				"controls": len(own),
 				"hash": zlib.crc32(g["name"].lower().encode()),
 				"parent": 0 if g["parent"] == "0" else zlib.crc32(g["parent"].lower().encode()),
 				"board": board,
@@ -441,6 +523,7 @@ def main():
 				"digital": digital,
 				"analog": analog,
 			})
+			controls += own
 	hashes_seen = {}
 	for s in sets:
 		if s["hash"] in hashes_seen:
@@ -475,11 +558,17 @@ def main():
 			flags = " | ".join(extra) if extra else "0"
 			w("\t{ %s, %d, 0x%08x, 0x%08x, 0x%x, 0x%x, %d, %d, %s },\n" % (op, region, zlib.crc32(name.lower().encode()), crc, offset, length, group, skip, flags))
 	w("};\n\n")
+	w("static const struct MdlControl mdlControls[] = {\n")
+	for kind, player, number_, i, bit, on, low, high, default, reverse, name in controls:
+		w("\t{ %s, %d, %d, %d, %d, %d, 0x%02x, 0x%02x, 0x%02x, %s, %s },\n" % (kind, player, number_, i, bit, on, low, high, default,
+			"true" if reverse else "false", '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"') if name else "NULL"))
+	w("};\n\n")
 	w("static const struct MdlSet mdlSets[] = {\n")
 	for s in sets:
 		features = " | ".join(s["features"]) if s["features"] else "0"
-		w("\t{ 0x%08x, 0x%08x, %s, %s, %d, %d, { %s }, { %s } },\n" % (s["hash"], s["parent"], s["board"], features, s["first"], s["count"],
-			", ".join("0x%02x" % v for v in s["digital"]), ", ".join("0x%02x" % v for v in s["analog"])))
+		w("\t{ 0x%08x, 0x%08x, %s, %s, %d, %d, { %s }, { %s }, %d, %d },\n" % (s["hash"], s["parent"], s["board"], features, s["first"],
+			s["count"], ", ".join("0x%02x" % v for v in s["digital"]), ", ".join("0x%02x" % v for v in s["analog"]), s["firstControl"],
+			s["controls"]))
 	w("};\n")
 
 

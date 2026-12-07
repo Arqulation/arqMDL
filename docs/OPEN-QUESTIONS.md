@@ -87,6 +87,11 @@ does.
   `tools/mksets.py`: an axis MAME reverses rests at the other end of its range if it rests at an end
   (a pedal), and where it is if it rests between them (a stick). The second board's Z80 reads the
   same values as MAME's in its traces of two sets.
+- **The controls** are scaled as MAME scales a pad's: a stick's or a wheel's two halves each side of
+  its default to the two ends of its range, a pedal from the bottom of its range (the top, where MAME
+  reverses it) with the trigger. A real cabinet's pots don't reach the ends of the range, and MAME's
+  sensitivity and key speed settings aren't followed (the d-pad pushes a stick all the way at once).
+  How the buttons sit on a pad is the core's choice, not MAME's (`src/mdl.h`).
 - **Save states** are the board's structures copied as they are, taken between fields, where MAME's
   are its registered variables: one can't load the other's. A state carries a version, raised when a
   structure changes, and each structure's size: a state from a build with other structures is refused
@@ -105,7 +110,13 @@ The second kind follows MAME 0.289's model1io2.cpp and the TMPZ84C015's parts it
 - **RETI** (ED 4D) ends the CTC's interrupt in service: the board sees it by reading the two bytes
   at PC before running the instruction, where MAME's daisy chain watches the opcode fetches.
 - **The SIO and the PIO** hold what is written to them, and the PIO's ports read their inputs; the
-  sets never set either up to interrupt, so neither does here. The TMPZ84C015's watchdog and the
+  sets never set either up to interrupt, so neither does here. The SIO's transmitters run as far as
+  the BIOSes see them: about 683 fields in, one BIOS starts sending a short string out of channel A, a
+  character at a time, polling for the transmit buffer to empty before each (nothing is plugged in, so
+  it goes nowhere). The buffer empties at once while the shift register is idle, as in MAME; a byte
+  written while it is busy waits a character's time from the write, where MAME ends it at the bit slot
+  its clock's edges fall in (the BIOSes never write that fast). Before this the board hung there,
+  reading no controls. The TMPZ84C015's watchdog and the
   board's MB3773 (which resets the board when the program stops kicking it) aren't emulated.
 - **The FPGA** for a light gun reads 0x80 until it has been loaded (0x1400 writes), then what MAME's
   light-gun reads give with no gun, as MAME has it; none of these sets has a gun.

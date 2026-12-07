@@ -80,6 +80,10 @@ static struct {
 	} pio[2];
 	struct {
 		uint8_t pointer, wr[8];
+		// Its transmitter: a byte waits in its buffer while one is being sent, until txIdleAt (in the
+		// Z80's clocks: the shift register is idle from then; CTC_NEVER while its clock doesn't run).
+		bool txFull;
+		uint64_t txIdleAt;
 	} sio[2];
 	uint8_t wdtmr, priority;
 	uint8_t lcdData;
@@ -635,6 +639,82 @@ static void pioControl(int port, uint8_t data) {
 // ---- The Z80's I/O ports: the TMPZ84C015's own (the first kind has none). The SIO's write registers
 // are kept and nothing else of it: nothing is attached to it, and the programs only set it up.
 
+// ---- The SIO's transmitters, as far as the BIOSes see them (MAME's z80sio): a byte written while the
+// shift register is idle goes into it at once, leaving the buffer empty; one written while it is busy
+// waits in the buffer until the character before it has gone, the start, data, parity and stop bits at
+// the channel's clock (CTC channel 2 or 3's zero counts) over its clock mode. MAME times that end to
+// the bit slot its clock edges fall in; here it is the character's length from the write. The bytes
+// go nowhere (nothing is plugged into either port), and nothing is received.
+
+enum { SIO_WR3_RX_ENABLE = 0x01, SIO_WR5_TX_ENABLE = 0x08 };
+enum { SIO_RR0_TX_EMPTY = 0x04, SIO_RR0_SYNC_HUNT = 0x10, SIO_RR0_TX_UNDERRUN = 0x40 };
+
+// A character's length in the Z80's clocks, or CTC_NEVER while the channel's clock doesn't run.
+static uint64_t sioCharClocks(int c) {
+	struct CtcChannel const* t = &io.ctc.ch[2 + c];
+	if (t->zeroAt == CTC_NEVER) {
+		return CTC_NEVER;
+	}
+	uint8_t const wr4 = io.sio[c].wr[4], wr5 = io.sio[c].wr[5];
+	static const uint8_t mode[4] = {1, 16, 32, 64};
+	static const uint8_t dataBits[4] = {5, 7, 6, 8};
+	// In half bits: the start bit, the data, the parity and 1, 1.5 or 2 stop bits.
+	unsigned const halves = 2 * (1 + dataBits[wr5 >> 5 & 3] + (wr4 & 1)) + ((wr4 >> 2 & 3) + 1);
+	return (uint64_t) halves * mode[wr4 >> 6] * t->period / 2;
+}
+
+// The transmitter up to now: a byte waiting goes into the shift register once it is idle.
+static void sioTxRun(int c) {
+	if (io.sio[c].txFull && (io.sio[c].wr[5] & SIO_WR5_TX_ENABLE) && io.sio[c].txIdleAt != CTC_NEVER &&
+		io.sio[c].txIdleAt <= io.clock) {
+		uint64_t const length = sioCharClocks(c);
+		io.sio[c].txFull = false;
+		io.sio[c].txIdleAt = length == CTC_NEVER ? CTC_NEVER : io.sio[c].txIdleAt + length;
+	}
+}
+
+static void sioData(int c) {
+	sioTxRun(c);
+	bool const idle = io.sio[c].txIdleAt != CTC_NEVER && io.sio[c].txIdleAt <= io.clock;
+	if (idle && (io.sio[c].wr[5] & SIO_WR5_TX_ENABLE)) {
+		uint64_t const length = sioCharClocks(c);
+		io.sio[c].txIdleAt = length == CTC_NEVER ? CTC_NEVER : io.clock + length;
+	} else {
+		io.sio[c].txFull = true;
+	}
+}
+
+// A read register, the one WR0 points at (the pointer then goes back to 0). RR0: the transmit buffer, and
+// with nothing plugged in no character received, CTS and DCD high and the sync input low (which the
+// BIOSes don't look at). RR1: all sent, once the buffer and the shift register are empty. RR2 (channel
+// B's): the vector.
+static uint8_t sioStatus(int c) {
+	sioTxRun(c);
+	uint8_t const pointer = io.sio[c].pointer;
+	io.sio[c].pointer = 0;
+	switch (pointer) {
+	case 0:
+		return (uint8_t) ((io.sio[c].txFull ? 0 : SIO_RR0_TX_EMPTY) | SIO_RR0_SYNC_HUNT | SIO_RR0_TX_UNDERRUN);
+	case 1:
+		return !io.sio[c].txFull && io.sio[c].txIdleAt <= io.clock ? 0x01 : 0x00;
+	case 2:
+		return c ? io.sio[1].wr[2] : 0;
+	}
+	return 0;
+}
+
+static void sioControl(int c, uint8_t data) {
+	if (!io.sio[c].pointer && (data >> 3 & 7) == 3) {
+		// A channel reset: the transmitter and the receiver off, the transmitter emptied.
+		io.sio[c].wr[3] &= (uint8_t) ~SIO_WR3_RX_ENABLE;
+		io.sio[c].wr[5] &= (uint8_t) ~SIO_WR5_TX_ENABLE;
+		io.sio[c].txFull = false;
+		io.sio[c].txIdleAt = 0;
+	}
+	io.sio[c].wr[io.sio[c].pointer] = data;
+	io.sio[c].pointer = io.sio[c].pointer ? 0 : data & 7;
+}
+
 static uint8_t portRead(uint16_t a) {
 	if (!io.second) {
 		return 0;
@@ -642,6 +722,9 @@ static uint8_t portRead(uint16_t a) {
 	switch (a & 0xff) {
 	case 0x10: case 0x11: case 0x12: case 0x13:
 		return ctcRead(a & 3);
+	case 0x19: case 0x1b:
+		// The data register reads 0 (the default below), MAME's empty FIFO.
+		return sioStatus(a >> 1 & 1);
 	case 0x1c: case 0x1e:
 		return pioRead(a >> 1 & 1);
 	case 0xf0:
@@ -658,12 +741,12 @@ static void portWrite(uint16_t a, uint8_t data) {
 	case 0x10: case 0x11: case 0x12: case 0x13:
 		ctcWrite(a & 3, data);
 		break;
-	case 0x19: case 0x1b: {
-		int const c = a >> 1 & 1;
-		io.sio[c].wr[io.sio[c].pointer] = data;
-		io.sio[c].pointer = io.sio[c].pointer ? 0 : data & 7;
+	case 0x18: case 0x1a:
+		sioData(a >> 1 & 1);
 		break;
-	}
+	case 0x19: case 0x1b:
+		sioControl(a >> 1 & 1, data);
+		break;
 	case 0x1c: case 0x1e:
 		io.pio[a >> 1 & 1].output = data;
 		break;

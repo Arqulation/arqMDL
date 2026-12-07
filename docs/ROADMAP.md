@@ -36,7 +36,8 @@ Next, in this order:
 6. Done: the second kind of I/O board (five sets), traced against MAME 0.285 with the V60 and the
    TGP into the 490th field of one of them.
 7. Controls, options and save states for real play. Done so far: save states, the whole board,
-   checked by running on from a loaded state (`mdlrun -statetest`) for every set.
+   checked by running on from a loaded state (`mdlrun -statetest`) for every set; the controls,
+   each set's from MAME's input ports, on the RetroPad.
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
 

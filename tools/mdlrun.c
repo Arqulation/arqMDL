@@ -5,7 +5,7 @@
 // mdlrun runs a set without a frontend:
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
-//          [-wav file] [-statetest frame] set.zip
+//          [-wav file] [-statetest frame] [-input file] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -14,7 +14,10 @@
 // one line per instruction, in the format tools/mametrace.lua has MAME write (tools/tracecmp.py
 // compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP, -tsnd for the sound board's 68000.
 // -shot saves the last frame's picture as a PNG, -wav all the sound as a WAV file. -mame285 has the board do what MAME 0.285 does where it differs from 0.289,
-// for comparing with traces from 0.285. -statetest saves a state before the frame given, and once the
+// for comparing with traces from 0.285. -input plays the pads from a file, a line per change: the frame,
+// the pad (0 or 1), its buttons in hex (bit 0 B, 2 Select, 3 Start, 4 Up ... as libretro numbers them)
+// and optionally its left stick's x and y and its triggers' L2 and R2, held from that frame on (as
+// retrorun's --input, with the triggers). -statetest saves a state before the frame given, and once the
 // frames are run powers the board on again, runs a few frames, loads the state and runs the same frames
 // again from it: the state saved again straight after the load, the picture and the sound from that
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't).
@@ -92,7 +95,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
-		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] set.zip\n";
+		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -101,6 +104,7 @@ int main(int argc, char** argv) {
 	const char* sndTracePath = NULL;
 	const char* wavPath = NULL;
 	const char* shotPath = NULL;
+	const char* inputPath = NULL;
 	bool quiet = false;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
@@ -119,6 +123,8 @@ int main(int argc, char** argv) {
 			shotPath = argv[++i];
 		} else if (!strcmp(argv[i], "-ts") && i + 1 < argc) {
 			traceStart = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "-input") && i + 1 < argc) {
+			inputPath = argv[++i];
 		} else if (!strcmp(argv[i], "-statetest") && i + 1 < argc) {
 			stateFrame = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
@@ -161,6 +167,31 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "mdlrun: %s couldn't be written\n", wavPath);
 		return 1;
 	}
+	enum { EVENTS_MAX = 4096 };
+	static struct {
+		long frame;
+		int pad;
+		struct MdlPad state;
+	} events[EVENTS_MAX];
+	int eventCount = 0;
+	if (inputPath) {
+		FILE* f = fopen(inputPath, "r");
+		if (!f) {
+			fprintf(stderr, "mdlrun: %s couldn't be read\n", inputPath);
+			return 1;
+		}
+		char line[256];
+		while (fgets(line, sizeof(line), f) && eventCount < EVENTS_MAX) {
+			unsigned buttons;
+			int x = 0, y = 0, l2 = 0, r2 = 0;
+			if (sscanf(line, "%ld %d %x %d %d %d %d", &events[eventCount].frame, &events[eventCount].pad, &buttons, &x, &y, &l2, &r2) >= 3 &&
+				events[eventCount].pad >= 0 && events[eventCount].pad < MDL_PADS) {
+				events[eventCount].state = (struct MdlPad) {(uint16_t) buttons, (int16_t) x, (int16_t) y, (int16_t) l2, (int16_t) r2};
+				eventCount++;
+			}
+		}
+		fclose(f);
+	}
 	uint32_t wavBytes = 0;
 	if (wav) {
 		writeWavHeader(wav, 0);
@@ -186,6 +217,7 @@ int main(int argc, char** argv) {
 	uint32_t sound = 0, soundFromState = 0;
 	uint8_t* state = NULL;
 	size_t stateSize = 0;
+	struct MdlPad padsAtState[MDL_PADS];
 	for (long f = 0; f < frames; f++) {
 		if (f == stateFrame) {
 			stateSize = mdlStateSize();
@@ -194,6 +226,12 @@ int main(int argc, char** argv) {
 				return 1;
 			}
 			mdlStateSave(state);
+			memcpy(padsAtState, mdlPads, sizeof(mdlPads));
+		}
+		for (int e = 0; e < eventCount; e++) {
+			if (events[e].frame == f) {
+				mdlPads[events[e].pad] = events[e].state;
+			}
 		}
 		if (f == traceStart) {
 			model1Trace(trace);
@@ -256,7 +294,13 @@ int main(int argc, char** argv) {
 		mdlStateSave(again);
 		bool const sameState = !memcmp(again, state, stateSize);
 		uint32_t sound2 = 0;
+		memcpy(mdlPads, padsAtState, sizeof(mdlPads));
 		for (long f = stateFrame; f < frames; f++) {
+			for (int e = 0; e < eventCount; e++) {
+				if (events[e].frame == f) {
+					mdlPads[events[e].pad] = events[e].state;
+				}
+			}
 			mdlRunFrame();
 			sound2 = crc32(sound2, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		}

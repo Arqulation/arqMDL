@@ -15,7 +15,8 @@ processor, its I/O board and its sound board, draws its picture and plays its so
 | Model 1 board | The V60's memory map, interrupts, timers, the TGP with its FIFOs, RAM and table lookups, the serial link to the sound board (both ends MAME's i8251, bit by bit) and the RAM shared with the I/O board, scheduled as MAME schedules them, with the field timed as MAME's screen times it. Traced against MAME 0.285 (`-mame285`), the V60, the I/O board's Z80 and the sound board's 68000 agree instruction for instruction, registers and clocks, for the first 10 fields of a set's start-up, and the V60 again for fields 262 to 271 of one set and, in a second-board set, from power-on to field 490 wherever traced (fields 256 to 261, 440 to 442 and 466 to 489, where MAME's scheduler first parts from the board's; `docs/OPEN-QUESTIONS.md`). The TGP does the same work as MAME's, register for register, for all 5.7 million instructions of the first 600 fields compared (`tracecmp.py -l`). |
 | Model 1 video | The System 24 tile layers (Sega's 315-5292: four maps with window masks, line scroll and split modes) and the flat-shaded polygons the display lists describe, as MAME 0.289 draws them (`src/model1video.c`): transformed, culled, lit through the board's shading tables, clipped, sorted and filled. Against MAME 0.285's picture of the same field, the same but for a checkerboard's phase and a few shades, where 0.289 changed them. |
 | Model 1 sound board | Its 68000 (Arqulators' `cpu/m68k`, a port of ares's), two MultiPCMs (Sega's 315-5560, ported from MAME 0.289's), the YM3438 (Arqulators' `snd/opn`, arqGEN's YM2612) and its end of the serial link, as MAME 0.289's board has them, mixed as MAME mixes them and resampled to the frontend's rate. Against MAME 0.285's recording of the same seconds, the loudness of each second agrees (`-mame285`): to within 1% over one set's first 20 seconds, and over another's first 41 to within 5% from the second after its music begins (MAME's resampler differs, so the samples themselves can't be compared). The DSB, the digital sound board one set adds, isn't emulated. |
-| Model 1 I/O board | Both kinds, with the cabinet's controls at rest. The first (837-8950): its Z80 (Arqulators' `cpu/z80`, a port of ares's), the 315-5338A I/O controller, the MSM6253 for analog controls and the 93C46 EEPROM. The second (837-10859, or 837-11659 for one set; five sets), as MAME 0.289's: a TMPZ84C015 (the same Z80 at 9.8304 MHz, with its CTC's timers and interrupts), the same I/O controller, ADC and EEPROM, a DIP switch bank and the light-gun FPGA as MAME has it. Traced against MAME 0.285, its Z80 and the V60 agree instruction for instruction for two sets' first 10 fields. |
+| Model 1 I/O board | Both kinds, with the cabinet's controls. The first (837-8950): its Z80 (Arqulators' `cpu/z80`, a port of ares's), the 315-5338A I/O controller, the MSM6253 for analog controls and the 93C46 EEPROM. The second (837-10859, or 837-11659 for one set; five sets), as MAME 0.289's: a TMPZ84C015 (the same Z80 at 9.8304 MHz, with its CTC's timers and interrupts and its SIO's transmitters), the same I/O controller, ADC and EEPROM, a DIP switch bank and the light-gun FPGA as MAME has it. Traced against MAME 0.285, its Z80 and the V60 agree instruction for instruction for two sets' first 10 fields. |
+| Controls | Each set's, as MAME 0.289's input ports have them (`tools/mksets.py`), on the RetroPad (below). Checked by coining up and starting three sets, on both kinds of I/O board, two of them on into play with a stick, a wheel, pedals and buttons. |
 | Save states | The whole of Model 1's boards, so rewind and run-ahead work too. A state loads only into the set and the build that saved it. `mdlrun -statetest` checks that a set runs on from a loaded state exactly as it ran on from where it was saved: it does for all 10 sets. |
 | Model 2, Model 3 | Not started. |
 
@@ -29,7 +30,14 @@ were; the files MAME marks as bad dumps are counted the same way.
 
 `build/arq_mdl_libretro.so`, with `libretro/arq_mdl_libretro.info` beside it in the frontend's info
 folder. The content is the set's zip as it is: the core reads the zip itself (and its parent's), so
-the frontend must not unpack it. Save states work; there are no options or controls yet.
+the frontend must not unpack it. Save states work; there are no options yet.
+
+Each player's pad has the coin on Select and the start on Start, the set's buttons on B, A, Y, X, L,
+R, L2 and R2 in MAME's order (leaving out a trigger that has a pedal), a joystick on the d-pad, and an
+analog stick or a wheel on the left stick (or the d-pad, pushed all the way). A pedal is on a trigger,
+the accelerator or throttle on R2 and a brake on L2, analog where the pad's triggers are. The first
+pad has the test switch on R3 and the service coin on L3. The frontend shows each set's names for its
+buttons (MAME's).
 
 ## Running without a frontend
 
@@ -44,6 +52,10 @@ starts them at a frame), and `tools/mametrace.sh` has MAME write the same from i
 timing, `-a` lining up traces started at a frame, and `-o` leaving out the V60's OV flag, which
 MAME's MUL sets as the manual doesn't). `-mame285` has the board do what the MAME 0.285 used for traces does where it
 differs (`docs/OPEN-QUESTIONS.md`), for comparing with it only.
+
+`-input file` plays the pads from a file, a line for each change: the frame, the pad (0 or 1), its
+buttons in hex as libretro numbers them (bit 0 B, 2 Select, 3 Start, 4 to 7 the d-pad, 8 A ...), then
+optionally the left stick's x and y and the triggers' L2 and R2, each held from that frame on.
 
 `-statetest frame` saves a state before that frame, and once the frames are run powers the board on
 again, runs a few frames, loads the state and runs the same frames from it: it says whether the
