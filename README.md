@@ -1,9 +1,9 @@
 # arqMDL
 
 An emulator for Sega's Model 1, Model 2 and Model 3 arcade boards, for ARM and x86 handhelds and
-desktops. It is at its start: it loads Model 1 sets and runs Model 1's main board and I/O board up
-to where the sets wait for the geometry processor, which comes next. Nothing is drawn or heard yet
-(`docs/ROADMAP.md` has the order and what each board needs).
+desktops. It is at its start: it loads Model 1 sets and runs Model 1's main board, its geometry
+processor and its I/O board. Nothing is drawn or heard yet (`docs/ROADMAP.md` has the order and what
+each board needs).
 
 ## Status
 
@@ -11,7 +11,8 @@ to where the sets wait for the geometry processor, which comes next. Nothing is 
 |---|---|
 | Set loading | Model 1's 10 sets, as MAME 0.289 names and lays them out: the set's zip, a clone's parent zip beside it, and the I/O board's BIOS from its own zip beside them (`model1io.zip` or `model1io2.zip`), searched by CRC first and by file name after. All 10 load from a full split set. |
 | NEC V60 (Model 1's main processor) | Ported from MAME 0.289's to C (`src/cpu/v60`). `v60test` runs hand-assembled programs written from NEC's manual: the flags of arithmetic, logic and shifts, every branch condition, the addressing modes, calls and returns, I/O and interrupts. Where the manual and MAME differ, the port follows the manual (`docs/OPEN-QUESTIONS.md`). Every instruction takes MAME's 8 clocks. |
-| Model 1 board | The V60's memory map, interrupts, timers, the coprocessor's FIFOs and RAM, the serial link to the sound board (its bytes go nowhere yet) and the RAM shared with the I/O board. Traced against MAME 0.285, the V60 and the I/O board's Z80 agree instruction for instruction, registers and clocks, for the first 314,069 V60 instructions of a set's start-up: there the set waits for the geometry processor. |
+| Fujitsu MB86233 (the TGP, Model 1's geometry processor) | Ported from MAME 0.289's to C (`src/cpu/mb86233`). `mb86233test` runs hand-assembled programs: the floating-point and integer operations, the flags and branches, counted loops, repeats, the addressing modes and a stall on an empty FIFO, with their cycle counts. Floating point only and no interrupts, as in MAME. |
+| Model 1 board | The V60's memory map, interrupts, timers, the TGP with its FIFOs, RAM and table lookups, the serial link to the sound board (its bytes go nowhere yet) and the RAM shared with the I/O board, scheduled as MAME schedules them. Traced against MAME 0.285, the V60, the TGP and the I/O board's Z80 agree instruction for instruction, registers and clocks, for the first 327,364 V60 instructions of a set's start-up: there MAME's sound board answers over the serial link. Past that point the TGP still does the same work as MAME's, register for register, for all 5.7 million instructions of the first 600 fields compared (`tracecmp.py -l`). |
 | Model 1 I/O board | The first kind (837-8950): its Z80 (Arqulators' `cpu/z80`, a port of ares's), the 315-5338A I/O controller, the MSM6253 for analog controls and the 93C46 EEPROM, with the cabinet's controls at rest. The second kind (five sets) isn't emulated yet, so those sets stop early. |
 | Model 2, Model 3 | Not started. |
 
@@ -33,9 +34,10 @@ the frontend must not unpack it. There are no options or controls yet.
 its size and CRC-32, then runs the frames and prints the picture's and the sound's hashes and what
 the board did that isn't emulated yet.
 
-`-t file` and `-tio file` write a trace of the V60 or the I/O board's Z80, one line per instruction,
-and `tools/mametrace.sh` has MAME write the same from its debugger; `tools/tracecmp.py` shows where
-two traces first part. `-mame285` has the board do what the MAME 0.285 used for traces does where it
+`-t file`, `-tio file` and `-ttgp file` write a trace of the V60, the I/O board's Z80 or the TGP, one
+line per instruction, and `tools/mametrace.sh` has MAME write the same from its debugger;
+`tools/tracecmp.py` shows where two traces first part (with `-l`, comparing the work without the
+timing). `-mame285` has the board do what the MAME 0.285 used for traces does where it
 differs (`docs/OPEN-QUESTIONS.md`), for comparing with it only.
 
 ## Building

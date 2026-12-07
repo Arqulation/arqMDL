@@ -11,8 +11,8 @@ The hardware below is as MAME 0.289's drivers have it.
 - **Main processor:** NEC V60 (uPD70615) at 16 MHz. Ported (`src/cpu/v60`), tested on its own.
 - **Geometry:** one Fujitsu MB86233 "TGP" at 40 MHz, running an 8 KB program ROM that comes with
   each set (three versions; MAME marks two of them as bad dumps). It takes the V60's commands through
-  FIFOs and a shared RAM. The video board's two other MB86233s aren't run as processors in MAME,
-  which does their work in C.
+  FIFOs and a shared RAM. Ported (`src/cpu/mb86233`), tested on its own and traced. The video board's
+  two other MB86233s aren't run as processors in MAME, which does their work in C.
 - **Video:** flat-shaded polygons over the System 24 tile layers; 496x384 of a 656x424 field at a
   16 MHz pixel clock, about 57.52 frames a second.
 - **Sound board:** a 68000 at 10 MHz, two MultiPCMs (315-5560) and a YM3438, fed by the main board
@@ -27,7 +27,9 @@ Next, in this order:
 2. Done: the board's memory map, interrupts, timers and serial link, and the first kind of I/O board
    (its Z80, from Arqulators), traced against MAME 0.285 until a set waits for the geometry
    processor.
-3. The MB86233, ported from MAME's interpreter, with its tests; then the trace goes on.
+3. Done: the MB86233, ported from MAME's interpreter, with its tests, and the board scheduled as
+   MAME schedules it. The trace goes on to where MAME's sound board answers over the serial link
+   (step 5); the TGP's own trace agrees with MAME's past that.
 4. The tile layers, then the polygons.
 5. The sound board: Arqulators' 68000, the MultiPCM and the YM3438.
 6. The second kind of I/O board (five sets), then controls, options and save states for real play.

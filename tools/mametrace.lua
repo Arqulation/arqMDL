@@ -12,7 +12,9 @@
 -- The trace starts at the start of frame ARQ_TRACE_START (0 by default: from the reset) and MAME
 -- quits after ARQ_TRACE_FRAMES frames (10 by default). ARQ_TRACE_CPU=io traces the I/O board's Z80 in
 -- place of the V60, in the format `mdlrun -tio` writes: "Z", then PC, AF, BC, DE, HL, IX, IY, SP and the
--- Z80's clocks since power-on. (One CPU a run: tracelog writes to the trace of the debugger's visible CPU.)
+-- Z80's clocks since power-on. ARQ_TRACE_CPU=tgp traces the TGP, as `mdlrun -ttgp` does: "G", then PC,
+-- ST, A, B, D, P, B0, B1, X0, X1, I0, I1, C0, C1, R and its cycles since power-on (MAME names its PC
+-- and ST curpc and curflags). (One CPU a run: tracelog writes to the trace of the debugger's visible CPU.)
 
 local file = os.getenv("ARQ_TRACE")
 local start = tonumber(os.getenv("ARQ_TRACE_START") or "0")
@@ -34,6 +36,11 @@ if os.getenv("ARQ_TRACE_CPU") == "io" then
 	debugger.visible_cpu = manager.machine.devices[":" .. cpu]
 	command = 'trace ' .. file .. ',' .. cpu .. ',noloop,{tracelog "Z %04X %04X %04X %04X %04X %04X %04X %04X %d\\n",'
 		.. 'pc,af,bc,de,hl,ix,iy,sp,totalcycles}'
+elseif os.getenv("ARQ_TRACE_CPU") == "tgp" then
+	cpu = "tgp_copro"
+	debugger.visible_cpu = manager.machine.devices[":" .. cpu]
+	command = 'trace ' .. file .. ',' .. cpu .. ',noloop,{tracelog "G %04X %08X %08X %08X %08X %08X %04X %04X %04X '
+		.. '%04X %04X %04X %02X %02X %02X %d\\n",curpc,curflags,a,b,d,p,b0,b1,x0,x1,i0,i1,c0,c1,r,totalcycles}'
 end
 
 local frame = 0

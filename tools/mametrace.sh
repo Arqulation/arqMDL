@@ -7,7 +7,8 @@
 #
 #   tools/mametrace.sh set rompath out.tr [frames [start]]
 #
-# With ARQ_TRACE_CPU=io set, the I/O board's Z80 is traced in place of the V60 (tools/mametrace.lua).
+# With ARQ_TRACE_CPU=io set, the I/O board's Z80 is traced in place of the V60, and with
+# ARQ_TRACE_CPU=tgp the TGP (tools/mametrace.lua).
 # MAME keeps what it writes (settings, NVRAM) in a folder made beside out.tr and emptied first.
 
 set -e

@@ -15,8 +15,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-// The Z80 runs at 32 MHz / 8: a quarter of the V60's clock.
-enum { M1IO_TICKS_PER_CLOCK = 4 };
+// The Z80 runs at 32 MHz / 8: a clock is 20 of the main board's 80 MHz units (a quarter of the V60's).
+enum { M1IO_UNITS_PER_CLOCK = 20 };
 
 // What the board reads from the cabinet: its three digital ports and its eight analog inputs (the second
 // four when the program switches to the second set of controls), the four buttons on the board itself
@@ -34,8 +34,8 @@ extern struct Model1IoInputs model1ioInputs;
 // False if the BIOS isn't there, and the board then does nothing.
 bool model1ioPower(const uint8_t* rom, uint32_t romSize, const uint8_t* eeprom, uint32_t eepromSize, uint8_t* sharedRam);
 
-// Whether the Z80 runs (the board has its BIOS), the Z80's clock in the V60's ticks since power-on, and
-// one instruction of it. Before each access to its I/O controller, which the V60 sees through the RAM
+// Whether the Z80 runs (the board has its BIOS), the Z80's clock in the main board's units since
+// power-on, and one instruction of it. Before each access to its I/O controller, which the V60 sees through the RAM
 // they share, it has the main board catch up (model1SyncTo).
 bool model1ioRunning(void);
 uint64_t model1ioTime(void);

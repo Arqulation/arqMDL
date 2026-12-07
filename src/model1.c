@@ -2,11 +2,13 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * The memory map, interrupts and coprocessor interface follow MAME 0.289's model1.cpp and model1_m.cpp
- * (BSD-3-Clause, copyright Olivier Galibert); see LICENSES/BSD-3-Clause-MAME.txt. */
+ * (BSD-3-Clause, copyright Olivier Galibert), the FIFOs its gen_fifo.cpp (the same) and the scheduling
+ * its emu/schedule.cpp (BSD-3-Clause, copyright Aaron Giles); see LICENSES/BSD-3-Clause-MAME.txt. */
 
 #include "model1.h"
 #include "model1io.h"
 
+#include "cpu/mb86233/mb86233.h"
 #include "cpu/v60/v60.h"
 #include "mdl.h"
 
@@ -16,10 +18,25 @@
 struct Model1Counts model1Counts;
 bool model1Mame285;
 
-// A 16-entry FIFO of words, as the coprocessor's two are.
+#define NEVER_AT UINT64_MAX
+
+// A change to a processor's halt line, made when the board next syncs (MAME's synced input line): the
+// time it was asked for (NEVER_AT for none) and the line's state then.
+struct HaltLine {
+	uint64_t at;
+	bool state;
+};
+
+// One of the 16-word FIFOs between the V60 and the TGP (MAME's generic_fifo_u32_device). A read of it
+// empty stalls the reader (its instruction is run again) and, if it is still empty when the board syncs,
+// halts it until the writer pushes. A push to it full is kept aside (the writer goes on) and, if there is
+// still no room when the board syncs, halts the writer until the reader pops.
 struct Fifo {
 	uint32_t data[16];
-	uint8_t head, count;
+	uint32_t extra[16];  // pushed while it was full
+	uint8_t head, count, extraCount;
+	bool emptyTriggered, fullTriggered;  // the reader (or the writer) halted
+	uint64_t syncEmptyAt, syncFullAt;    // its checks, due when the board syncs at or after them
 };
 
 // The board's state: no pointers, so that a save state is a copy of it.
@@ -36,11 +53,17 @@ static struct {
 	uint8_t dpram[0x800];       // 0xc00000, odd bytes: the RAM shared with the I/O board
 	uint16_t listctl[2];        // 0x680000
 
-	// The coprocessor interface: its RAM, read and written by the V60 through an address register
-	// (MAME's v60_copro_ram_*), and its FIFOs.
+	// The coprocessor, the TGP (an MB86233), with its two banks of RAM (0x000-0x0ff and 0x200-0x3ff),
+	// and the glue around it (MAME's copro_*): the RAM it shares with the V60, which each reads and writes
+	// through address registers (the V60's at 0xd00000, the TGP's four on its external bus), the lookups
+	// in the table ROM, and the FIFOs, V60 to TGP (in) and back (out).
+	struct MB86233 tgp;
+	uint32_t tgpRam[0x400];
 	uint32_t coproRam[0x2000];
 	uint16_t coproRamAdr;
 	uint16_t coproRamLatch[2];
+	uint32_t coproAdr[4];
+	uint32_t sincosBase, invBase, isqrtBase, atanBase[4], dataBase;
 	uint32_t fifoReadLatch, fifoWriteLatch;
 	struct Fifo fifoIn, fifoOut;
 
@@ -48,26 +71,30 @@ static struct {
 	uint8_t irqStatus, lastIrq, irqMask;
 	uint8_t bank;
 	uint16_t timerMode, timerPeriod[2], timerVal[2];
-	int64_t timerLeft[2];  // ticks until each fires (when its period isn't 0)
 
 	// The serial link to the sound board: a uPD71051 (MAME's i8251).
 	struct {
 		uint8_t mode, command, status, next, txData, factor;
 		uint8_t shiftBits;  // bits of a byte still being sent
 		uint8_t shiftData;
-		int32_t clockLeft;  // ticks to the next bit time
 	} uart;
 
-	// Where the field is, and the V60's clock ticks since power-on.
-	int line;
-	int32_t lineLeft;  // ticks to the next line
-	uint64_t frame;
+	// Time, in the board's 80 MHz units (M1_UNIT_HZ): where the board is (the end of the slices run so
+	// far), the V60's ticks and the TGP's cycles since power-on (run, or let pass while halted), and when
+	// the board's events fall (the next line, the link's next bit time, the timers).
 	uint64_t time;
-	uint64_t v60Given;  // ticks given to the V60 to run: less its icount, the ticks it has run
+	uint64_t v60Total, tgpTotal;
+	bool v60Halted, tgpHalted;
+	struct HaltLine v60Halt, tgpHalt;
+	uint64_t irqSyncAt;  // the V60's interrupt line changed (it is changed at once; the board syncs)
+	uint64_t lineAt, uartAt, timerAt[2];
+	int line;
+	uint64_t frame;
 	bool stopped;  // at an instruction the V60 doesn't have
 } m1;
 
 #define v60 (m1.cpu)
+#define tgp (m1.tgp)
 
 // ---- The memory map
 
@@ -118,35 +145,159 @@ static void mapMemory(void) {
 	mapRom(0xf80000, 0x80000, region(MDL_REGION_MAINCPU, 0xf80000, 0x80000));
 }
 
+// ---- Syncing (MAME's scheduler)
+//
+// The board runs in slices, as MAME's scheduler does: each processor in turn (the V60, then the TGP) runs
+// up to the slice's end, its target, which is the board's next event; one that ends short of the target
+// (its clock doesn't divide the time left, or it was stopped) brings the target back to where it ended,
+// for the processors after it. A processor that changes another's input line, or reads an empty FIFO or
+// pushes to a full one, makes the board sync: if that comes before the board's next event, the slice ends
+// after its instruction (MAME's abort_timeslice). What is due at the sync (a halt, a FIFO's check) is done
+// when the slice ends. A halted processor lets its slice pass without running.
+
+enum { RUN_NONE, RUN_V60, RUN_TGP };
+static int running;        // the processor running its part of the slice
+static int32_t runCycles;  // what it was given, less what a sync took back (MAME's m_cycles_running)
+static uint64_t headAt;    // the board's first event (MAME's first timer): a sync before it cuts the slice
+
+// The time now: the running processor's (with what its instruction has used so far), or the board's.
+static uint64_t nowAt(void) {
+	switch (running) {
+	case RUN_V60:
+		return (m1.v60Total + (uint64_t) (int64_t) (runCycles - v60.icount)) * M1_V60_UNITS;
+	case RUN_TGP:
+		return (m1.tgpTotal + (uint64_t) (int64_t) (runCycles - tgp.icount)) * M1_TGP_UNITS;
+	}
+	return m1.time;
+}
+
+// A sync now (MAME's synchronize(), or a timer set for now): before the board's first event, the running
+// processor stops after its instruction. Its time.
+static uint64_t syncNow(void) {
+	uint64_t const now = nowAt();
+	if (now < headAt) {
+		headAt = now;
+		switch (running) {
+		case RUN_V60:
+			runCycles -= v60.icount;
+			v60.icount = 0;
+			break;
+		case RUN_TGP:
+			runCycles -= tgp.icount;
+			tgp.icount = 0;
+			break;
+		}
+	}
+	return now;
+}
+
+// A processor's halt line changes at the next sync; the first change asks for it.
+static void haltLine(struct HaltLine* line, bool state) {
+	if (line->at == NEVER_AT) {
+		line->at = syncNow();
+	}
+	line->state = state;
+}
+
 // ---- The FIFOs
 
-static bool fifoPush(struct Fifo* f, uint32_t v) {
-	if (f->count == 16) {
-		return false;
+static void v60Stall(void);
+static inline void mb86233Stall(void);
+
+static void fifoReset(struct Fifo* f) {
+	memset(f, 0, sizeof(*f));
+	f->syncEmptyAt = f->syncFullAt = NEVER_AT;
+}
+
+// A word out: none, if it is empty (the reader is stalled; `writer` is the other side's halt line).
+static uint32_t fifoPop(struct Fifo* f, bool readerIsV60, struct HaltLine* writer) {
+	if (!f->count) {
+		f->syncEmptyAt = syncNow();
+		if (readerIsV60) {
+			model1Counts.fifoEmptyReads++;
+			v60Stall();
+		} else {
+			mb86233Stall();
+		}
+		return 0;
+	}
+	uint32_t const v = f->data[f->head];
+	f->head = (f->head + 1) & 15;
+	f->count--;
+	if (f->extraCount) {
+		f->data[(f->head + f->count) & 15] = f->extra[0];
+		f->count++;
+		f->extraCount--;
+		memmove(f->extra, f->extra + 1, f->extraCount * sizeof(*f->extra));
+		if (!f->extraCount && f->fullTriggered) {
+			f->fullTriggered = false;
+			haltLine(writer, false);
+		}
+	}
+	return v;
+}
+
+// A word in (`reader` is the other side's halt line).
+static void fifoPush(struct Fifo* f, uint32_t v, bool writerIsV60, struct HaltLine* reader) {
+	if (f->extraCount || f->count == 16) {
+		if (writerIsV60) {
+			model1Counts.fifoFullWrites++;
+		}
+		if (f->extraCount < 16) {
+			f->extra[f->extraCount++] = v;
+		}
+		if (f->extraCount == 1) {
+			f->syncFullAt = syncNow();
+		}
+		return;
 	}
 	f->data[(f->head + f->count) & 15] = v;
 	f->count++;
-	return true;
+	if (f->emptyTriggered) {
+		f->emptyTriggered = false;
+		haltLine(reader, false);
+	}
 }
 
-static bool fifoPop(struct Fifo* f, uint32_t* v) {
-	if (!f->count) {
-		return false;
+// The checks at the sync: an empty FIFO halts its reader, a full one with words aside its writer.
+static void fifoSyncEmpty(struct Fifo* f, struct HaltLine* reader) {
+	f->syncEmptyAt = NEVER_AT;
+	if (!f->count && !f->emptyTriggered) {
+		f->emptyTriggered = true;
+		haltLine(reader, true);
 	}
-	*v = f->data[f->head];
-	f->head = (f->head + 1) & 15;
-	f->count--;
-	return true;
+}
+
+static void fifoSyncFull(struct Fifo* f, struct HaltLine* writer) {
+	f->syncFullAt = NEVER_AT;
+	while (f->extraCount && f->count < 16) {
+		f->data[(f->head + f->count) & 15] = f->extra[0];
+		f->count++;
+		f->extraCount--;
+		memmove(f->extra, f->extra + 1, f->extraCount * sizeof(*f->extra));
+	}
+	if (f->extraCount && !f->fullTriggered) {
+		f->fullTriggered = true;
+		haltLine(writer, true);
+	}
 }
 
 // ---- Interrupts (MAME's irq_raise, irq_callback, irq_control_w)
 
 static void v60SetIrq(int state);
-static void v60Stall(void);
+
+// The V60's interrupt line is changed at once, which is the same for it as at the sync MAME makes for the
+// change (it is between instructions either way); the sync is still made, for the other processors.
+static void irqLine(int state) {
+	v60SetIrq(state);
+	if (m1.irqSyncAt == NEVER_AT) {
+		m1.irqSyncAt = syncNow();
+	}
+}
 
 static void irqRaise(int level) {
 	m1.irqStatus |= (uint8_t) (1 << level);
-	v60SetIrq(V60_LINE_ASSERT);
+	irqLine(V60_LINE_ASSERT);
 }
 
 static int irqVector(void) {
@@ -162,11 +313,11 @@ static int irqVector(void) {
 static void irqControl(uint8_t data) {
 	if (data == 0x10) {
 		m1.irqStatus = 0;
-		v60SetIrq(V60_LINE_CLEAR);
+		irqLine(V60_LINE_CLEAR);
 	} else if (data == 0x20) {
 		m1.irqStatus &= (uint8_t) ~(1 << m1.lastIrq);
 		if (!m1.irqStatus) {
-			v60SetIrq(V60_LINE_CLEAR);
+			irqLine(V60_LINE_CLEAR);
 		}
 	}
 }
@@ -270,26 +421,23 @@ static void uartWrite(int offset, uint8_t data) {
 
 // ---- The timers (MAME's timer_r and timer_period_w): a period counts 0x800 ticks
 
-// How far the V60 is into the slice it is running: the time of what it reads or writes now.
-static int64_t v60IntoSlice(void) {
-	return (int64_t) (m1.v60Given - (uint64_t) (int64_t) v60.icount - m1.time);
-}
-
 static uint16_t timerRead(int i) {
 	if (m1.timerPeriod[i]) {
-		m1.timerVal[i] = (uint16_t) ((m1.timerLeft[i] - v60IntoSlice()) / 0x800);
+		uint64_t const now = nowAt();
+		uint64_t const left = m1.timerAt[i] > now ? (m1.timerAt[i] - now) / M1_V60_UNITS : 0;
+		m1.timerVal[i] = (uint16_t) (left / 0x800);
 	}
 	return m1.timerVal[i];
 }
 
-// A timer counts from when the V60 writes its period. (timerLeft counts from the start of the slice.)
-// MAME 0.285 has no timers: they came with 0.289's readable mask.
+// A timer counts from when the V60 writes its period. MAME 0.285 has no timers: they came with 0.289's
+// readable mask.
 static void timerSetPeriod(int i, uint16_t period) {
 	if (model1Mame285) {
 		return;
 	}
 	m1.timerPeriod[i] = period;
-	m1.timerLeft[i] = (int64_t) 0x800 * period + v60IntoSlice();
+	m1.timerAt[i] = nowAt() + (uint64_t) 0x800 * period * M1_V60_UNITS;
 }
 
 // ---- The board's registers
@@ -326,10 +474,7 @@ static uint16_t ioRead16(uint32_t a) {
 	case 0xd8:
 	case 0xd9:
 		if (!(a & 2)) {
-			if (!fifoPop(&m1.fifoOut, &m1.fifoReadLatch)) {
-				model1Counts.fifoEmptyReads++;
-				v60Stall();
-			}
+			m1.fifoReadLatch = fifoPop(&m1.fifoOut, true, &m1.tgpHalt);
 			return (uint16_t) m1.fifoReadLatch;
 		}
 		return (uint16_t) (m1.fifoReadLatch >> 16);
@@ -390,9 +535,7 @@ static void ioWrite16(uint32_t a, uint16_t data, uint16_t mask) {
 	case 0xd9:
 		if (a & 2) {
 			m1.fifoWriteLatch = (m1.fifoWriteLatch & 0xffff) | (uint32_t) data << 16;
-			if (!fifoPush(&m1.fifoIn, m1.fifoWriteLatch)) {
-				model1Counts.fifoFullWrites++;
-			}
+			fifoPush(&m1.fifoIn, m1.fifoWriteLatch, true, &m1.tgpHalt);
 		} else {
 			m1.fifoWriteLatch = (m1.fifoWriteLatch & 0xffff0000) | data;
 		}
@@ -569,11 +712,209 @@ static void traceLine(void) {
 	for (int r = 0; r < 32; r++) {
 		fprintf(traceFile, " %08X", v60.reg[r]);
 	}
-	fprintf(traceFile, " %llu\n", (unsigned long long) (m1.v60Given - (uint64_t) (int64_t) v60.icount));
+	fprintf(traceFile, " %llu\n", (unsigned long long) (m1.v60Total + (uint64_t) (int64_t) (runCycles - v60.icount)));
 }
 
 void model1Trace(FILE* file) {
 	traceFile = file;
+}
+
+// ---- The TGP's buses (MAME's copro_*_map and copro_*_r/w)
+
+// Its program (0x800 words) and the table ROM's 0x10000 words, read from the set at power-on (not state),
+// and the data ROM (copro_data, which some sets don't have), read where it is.
+static uint32_t tgpProgram[0x800];
+static uint32_t coproTable[0x10000];
+static bool tgpPresent;
+static const uint8_t* coproData;
+static uint32_t coproDataWords;
+static FILE* tgpTraceFile;
+
+static inline uint32_t le32(const uint8_t* p) {
+	return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+}
+
+// The data bus: its RAM, the input FIFO at 0x100 and the output FIFO at 0x400.
+static uint32_t tgpDataRead(uint16_t a) {
+	if (a < 0x100 || (a >= 0x200 && a < 0x400)) {
+		return m1.tgpRam[a];
+	}
+	if (a == 0x100) {
+		return fifoPop(&m1.fifoIn, false, &m1.v60Halt);
+	}
+	return 0;
+}
+
+static void tgpDataWrite(uint16_t a, uint32_t v) {
+	if (a < 0x100 || (a >= 0x200 && a < 0x400)) {
+		m1.tgpRam[a] = v;
+	} else if (a == 0x400) {
+		fifoPush(&m1.fifoOut, v, false, &m1.v60Halt);
+	}
+}
+
+// The external bus: the shared RAM through four address registers (at 0x00, 0x08, 0x10 and 0x18, their
+// data a word above), the table lookups (sine and cosine, arctangent, inverse, inverse square root) and
+// the data ROM at 0x8000-0xffff, in banks of 0x8000 words.
+static inline uint32_t* coproRamAt(int i) {
+	return &m1.coproRam[m1.coproAdr[i] & 0x1fff];
+}
+
+static inline void coproAdrStep(int i) {
+	m1.coproAdr[i] += (m1.coproAdr[i] & 0x40000) ? 4 : 1;  // page 4 walks words four apart
+}
+
+static uint32_t coproSincos(uint32_t offset) {
+	uint32_t const ang = m1.sincosBase + offset * 0x4000;
+	uint32_t index = ang & 0x3fff;
+	if (ang & 0x4000) {
+		index = 0x4000 - index < 0x3fff ? 0x4000 - index : 0x3fff;
+	}
+	uint32_t result = coproTable[index];
+	if (ang & 0x8000) {
+		result ^= 0x80000000;
+	}
+	return result;
+}
+
+static uint32_t coproInv(uint32_t offset) {
+	uint32_t const index = ((m1.invBase >> 9) & 0x3ffe) | (offset & 1);
+	uint32_t result = coproTable[index | 0x8000];
+	uint8_t const bexp = (uint8_t) (m1.invBase >> 23);
+	uint8_t const exp = (uint8_t) ((result >> 23) + (0x7f - bexp));
+	result = (result & 0x807fffff) | (uint32_t) exp << 23;
+	if (m1.invBase & 0x80000000) {
+		result ^= 0x80000000;
+	}
+	return result;
+}
+
+static uint32_t coproIsqrt(uint32_t offset) {
+	uint32_t const index = 0x2000 ^ (((m1.isqrtBase >> 10) & 0x3ffe) | (offset & 1));
+	uint32_t result = coproTable[index | 0xc000];
+	uint8_t const bexp = (m1.isqrtBase >> 24) & 0x7f;
+	uint8_t const exp = (uint8_t) ((result >> 23) + (0x3f - bexp));
+	result = (result & 0x807fffff) | (uint32_t) exp << 23;
+	if (!(offset & 1)) {
+		result &= 0x7fffffff;
+	}
+	return result;
+}
+
+static uint32_t coproAtan(void) {
+	uint32_t idx = m1.atanBase[3] & 0xffff;
+	if (idx & 0xc000) {
+		idx = 0x3fff;
+	}
+	uint32_t result = coproTable[idx | 0x4000];
+	// MAME: "Correct for table bug, it seems that the hardware does something equivalent somehow, or
+	// maybe there are boards with updated opr roms".
+	uint16_t const dt = (uint16_t) ((result >> 16) + result);
+	if (dt & 0x001) {
+		result -= (result & 0x00f) == 0x00e ? 0x00000001 : 0x00010000;
+	}
+	if (dt & 0x010) {
+		result -= (result & 0x0f0) == 0x0e0 ? 0x00000010 : 0x00100000;
+	}
+	if (dt & 0x100) {
+		result -= (result & 0xf00) == 0xe00 ? 0x00000100 : 0x01000000;
+	}
+	bool const s0 = (m1.atanBase[0] & 0x80000000) != 0;
+	bool const s1 = (m1.atanBase[1] & 0x80000000) != 0;
+	bool const s2 = (m1.atanBase[2] & 0x80000000) != 0;
+	if (s0 ^ s1 ^ s2) {
+		result >>= 16;
+	}
+	if (s2) {
+		result += 0x4000;
+	}
+	if ((s0 && !s2) || (s1 && s2)) {
+		result += 0x8000;
+	}
+	return result & 0xffff;
+}
+
+static uint32_t tgpIoRead(uint16_t a) {
+	if (a >= 0x8000) {
+		if (!coproData) {
+			return 0;
+		}
+		uint32_t const index = ((m1.dataBase & ~0x7fffu) | (a - 0x8000u)) & (coproDataWords - 1);
+		return le32(coproData + index * 4);
+	}
+	switch (a) {
+	case 0x00: case 0x08: case 0x10: case 0x18:
+		return m1.coproAdr[a >> 3];
+	case 0x01: case 0x09: case 0x11: case 0x19: {
+		uint32_t const v = *coproRamAt(a >> 3);
+		coproAdrStep(a >> 3);
+		return v;
+	}
+	case 0x20: case 0x21: case 0x22: case 0x23:
+		return coproSincos(a - 0x20u);
+	case 0x24: case 0x25: case 0x26: case 0x27:
+		return coproAtan();
+	case 0x28: case 0x29:
+		return coproInv(a - 0x28u);
+	case 0x2a: case 0x2b:
+		return coproIsqrt(a - 0x2au);
+	}
+	return 0;
+}
+
+static void tgpIoWrite(uint16_t a, uint32_t v) {
+	switch (a) {
+	case 0x00: case 0x08: case 0x10: case 0x18:
+		m1.coproAdr[a >> 3] = v;
+		break;
+	case 0x01: case 0x09: case 0x11: case 0x19:
+		*coproRamAt(a >> 3) = v;
+		coproAdrStep(a >> 3);
+		break;
+	case 0x20: case 0x21: case 0x22: case 0x23:
+		m1.sincosBase = v;
+		break;
+	case 0x24: case 0x25: case 0x26: case 0x27:
+		m1.atanBase[a - 0x24] = v;
+		break;
+	case 0x28: case 0x29:
+		m1.invBase = v;
+		break;
+	case 0x2a: case 0x2b:
+		m1.isqrtBase = v;
+		break;
+	case 0x2e:
+		m1.dataBase = v;
+		break;
+	}
+}
+
+static void tgpTraceLine(void);
+
+#define MB86233_FETCH(a) tgpProgram[(a) & 0x7ff]
+#define MB86233_PROGRAM(a) ((a) < 0x800 ? tgpProgram[(a)] : 0u)
+#define MB86233_DATA_READ(a) tgpDataRead(a)
+#define MB86233_DATA_WRITE(a, v) tgpDataWrite((a), (v))
+#define MB86233_IO_READ(a) tgpIoRead(a)
+#define MB86233_IO_WRITE(a, v) tgpIoWrite((a), (v))
+#define MB86233_HOOK() \
+	do { \
+		if (tgpTraceFile) \
+			tgpTraceLine(); \
+	} while (0)
+
+#include "cpu/mb86233/mb86233.inc"
+
+// One line per instruction: "G", the PC, ST, A, B, D, P, B0, B1, X0, X1, I0, I1, C0, C1, R and the TGP's
+// cycles so far, as tools/mametrace.lua has MAME write them.
+static void tgpTraceLine(void) {
+	fprintf(tgpTraceFile, "G %04X %08X %08X %08X %08X %08X %04X %04X %04X %04X %04X %04X %02X %02X %02X %llu\n",
+		tgp.pc, tgp.st, tgp.a, tgp.b, tgp.d, tgp.p, tgp.b0, tgp.b1, tgp.x0, tgp.x1, tgp.i0, tgp.i1, tgp.c0, tgp.c1,
+		tgp.r, (unsigned long long) (m1.tgpTotal + (uint64_t) (int64_t) (runCycles - tgp.icount)));
+}
+
+void model1TraceTgp(FILE* file) {
+	tgpTraceFile = file;
 }
 
 // ---- Running
@@ -590,10 +931,37 @@ void model1Power(void) {
 		memset(m1.ramA, 0xff, sizeof(m1.ramA));
 	}
 	m1.irqMask = 0xff;
-	m1.lineLeft = M1_LINE_TICKS;
 	uartReset();
 	mapMemory();
 	v60Power();
+	// The TGP, its ROMs, and the board's time.
+	mb86233Power();
+	fifoReset(&m1.fifoIn);
+	fifoReset(&m1.fifoOut);
+	const struct MdlRegionData* program = &mdlGame.region[MDL_REGION_TGP_COPRO];
+	const struct MdlRegionData* tables = &mdlGame.region[MDL_REGION_COPRO_TABLES];
+	const struct MdlRegionData* data = &mdlGame.region[MDL_REGION_COPRO_DATA];
+	memset(tgpProgram, 0, sizeof(tgpProgram));
+	memset(coproTable, 0, sizeof(coproTable));
+	tgpPresent = program->data != NULL;
+	for (uint32_t i = 0; program->data && i < 0x800 && i * 4 + 4 <= program->size; i++) {
+		tgpProgram[i] = le32(program->data + i * 4);
+	}
+	for (uint32_t i = 0; tables->data && i < 0x10000 && i * 4 + 4 <= tables->size; i++) {
+		coproTable[i] = le32(tables->data + i * 4);
+	}
+	coproData = NULL;
+	coproDataWords = 0;
+	if (data->data && data->size >= 4 && !(data->size & (data->size - 1))) {
+		coproData = data->data;
+		coproDataWords = data->size / 4;
+	}
+	m1.v60Halt.at = m1.tgpHalt.at = m1.irqSyncAt = NEVER_AT;
+	m1.lineAt = M1_LINE_UNITS;
+	m1.uartAt = 0;
+	m1.timerAt[0] = m1.timerAt[1] = NEVER_AT;
+	running = RUN_NONE;
+	runCycles = 0;
 	// The I/O board, with the cabinet's controls at rest. The second kind (MDL_IO2) isn't emulated yet.
 	struct Model1IoInputs* in = &model1ioInputs;
 	memcpy(in->digital, mdlGame.set->digital, sizeof(in->digital));
@@ -606,66 +974,108 @@ void model1Power(void) {
 	model1ioPower(mdlGame.set->features & MDL_IO2 ? NULL : bios->data, bios->size, eeprom->data, eeprom->size, m1.dpram);
 }
 
-// Runs the V60 for a slice of ticks; an instruction it doesn't have stops it for good.
-static void v60Slice(int32_t slice) {
-	if (setjmp(fatalJump)) {
-		m1.stopped = true;
-		model1Counts.fatal++;
+// The V60's part of a slice: to the target, or (halted) letting the time pass. An instruction it doesn't
+// have stops it for good.
+static void runV60(uint64_t* target) {
+	uint64_t const local = m1.v60Total * M1_V60_UNITS;
+	if (*target < local + M1_V60_UNITS) {
 		return;
 	}
-	int32_t const before = v60.icount + slice;
-	m1.v60Given += (uint64_t) slice;
-	v60Run(slice);
-	model1Counts.instructions += (uint64_t) (before - v60.icount) / 8;
+	int32_t const cycles = (int32_t) ((*target - local) / M1_V60_UNITS);
+	int32_t ran = cycles;
+	if (!m1.v60Halted && !m1.stopped) {
+		running = RUN_V60;
+		runCycles = cycles;
+		v60.icount = 0;
+		if (setjmp(fatalJump)) {
+			m1.stopped = true;
+			model1Counts.fatal++;
+		} else {
+			v60Run(cycles);
+		}
+		ran = runCycles - v60.icount;
+		running = RUN_NONE;
+		model1Counts.instructions += (uint64_t) ran / 8;
+	} else if (m1.v60Halted) {
+		model1Counts.v60Halted += (uint64_t) ran;
+	}
+	m1.v60Total += (uint64_t) ran;
+	uint64_t const now = m1.v60Total * M1_V60_UNITS;
+	if (now < *target) {
+		*target = now > m1.time ? now : m1.time;
+	}
 }
 
-// The board runs a slice at a time: the V60 first, to the slice's end, then the I/O board's Z80 within
-// it, as MAME's timeslices run them. A slice ends at each of the board's events (the two timers, the
-// serial link's bit times, the start of each line) and at each edge of the link's 500 kHz clock, every
-// 16 ticks. So the Z80 sees what the V60 wrote in a slice in that slice, and the V60 what the Z80 wrote
-// in the slices before.
-//
-// The Z80 is run an instruction at a time and leads: the V60 runs a slice when the Z80 reaches it. MAME
-// leaves a Z80 instruction partway at the end of a slice and goes on with it in the next, so each of its
-// accesses happens in the slice that holds its own clock; here an instruction is run whole, and when one
-// of its accesses to the I/O controller falls past the slices the V60 has run (model1SyncTo), the V60 is
-// run on to it first. The I/O controller is all the Z80 shares with the V60, so it sees what it would.
-enum { EDGE_TICKS = 16 };
+// The TGP's part, the same way.
+static void runTgp(uint64_t* target) {
+	uint64_t const local = m1.tgpTotal * M1_TGP_UNITS;
+	if (*target < local + M1_TGP_UNITS) {
+		return;
+	}
+	int32_t const cycles = (int32_t) ((*target - local) / M1_TGP_UNITS);
+	int32_t ran = cycles;
+	if (!m1.tgpHalted && tgpPresent) {
+		running = RUN_TGP;
+		runCycles = cycles;
+		tgp.icount = cycles;
+		mb86233Run();
+		ran = runCycles - tgp.icount;
+		running = RUN_NONE;
+		model1Counts.tgpCycles += (uint64_t) ran;
+	} else {
+		model1Counts.tgpHalted += (uint64_t) ran;
+	}
+	m1.tgpTotal += (uint64_t) ran;
+	uint64_t const now = m1.tgpTotal * M1_TGP_UNITS;
+	if (now < *target) {
+		*target = now > m1.time ? now : m1.time;
+	}
+}
 
 static bool frameDone;
 
-// The next slice: the V60 runs it, then the events at its end.
-static void runSlice(void) {
-	int32_t slice = EDGE_TICKS - (int32_t) (m1.time % EDGE_TICKS);
-	if (m1.lineLeft < slice) {
-		slice = m1.lineLeft;
-	}
+static inline uint64_t earliest(uint64_t a, uint64_t b) {
+	return a < b ? a : b;
+}
+
+// The board's next event: the link's clock's next edge (every 80 units: it runs at 500 kHz), a line, a
+// bit time, a timer, or a sync due.
+static uint64_t nextEventAt(void) {
+	uint64_t at = (m1.time / M1_EDGE_UNITS + 1) * M1_EDGE_UNITS;
+	at = earliest(at, m1.lineAt);
+	at = earliest(at, m1.uartAt);
 	for (int i = 0; i < 2; i++) {
-		if (m1.timerPeriod[i] && m1.timerLeft[i] < slice) {
-			slice = (int32_t) (m1.timerLeft[i] > 0 ? m1.timerLeft[i] : 1);
+		if (m1.timerPeriod[i]) {
+			at = earliest(at, m1.timerAt[i]);
 		}
 	}
-	if (m1.uart.clockLeft < slice) {
-		slice = m1.uart.clockLeft > 0 ? m1.uart.clockLeft : 1;
-	}
-	if (!m1.stopped) {
-		v60Slice(slice);
-	}
-	m1.time += (uint64_t) slice;
+	at = earliest(at, m1.fifoIn.syncEmptyAt);
+	at = earliest(at, m1.fifoIn.syncFullAt);
+	at = earliest(at, m1.fifoOut.syncEmptyAt);
+	at = earliest(at, m1.fifoOut.syncFullAt);
+	at = earliest(at, m1.v60Halt.at);
+	at = earliest(at, m1.tgpHalt.at);
+	at = earliest(at, m1.irqSyncAt);
+	return at;
+}
+
+// What is due when a slice ends: the board's events (MAME's timers), then the syncs.
+static void runEvents(void) {
+	uint64_t const now = m1.time;
 	for (int i = 0; i < 2; i++) {
-		if (m1.timerPeriod[i] && (m1.timerLeft[i] -= slice) <= 0) {
+		if (m1.timerPeriod[i] && m1.timerAt[i] <= now) {
 			if (!(m1.irqMask & 1)) {
 				irqRaise(0);
 			}
-			m1.timerLeft[i] += (int64_t) 0x800 * m1.timerPeriod[i];
+			m1.timerAt[i] += (uint64_t) 0x800 * m1.timerPeriod[i] * M1_V60_UNITS;
 		}
 	}
-	if ((m1.uart.clockLeft -= slice) <= 0) {
-		m1.uart.clockLeft += 32 * m1.uart.factor;  // the link's clock is 500 kHz
+	if (m1.uartAt <= now) {
+		m1.uartAt += (uint64_t) M1_EDGE_UNITS * 2 * m1.uart.factor;  // a bit time: 1, 16 or 64 of the clock's
 		uartBit();
 	}
-	if ((m1.lineLeft -= slice) == 0) {
-		m1.lineLeft = M1_LINE_TICKS;
+	if (m1.lineAt <= now) {
+		m1.lineAt += M1_LINE_UNITS;
 		if (++m1.line == M1_LINES) {
 			m1.line = 0;
 			m1.frame++;
@@ -682,10 +1092,54 @@ static void runSlice(void) {
 			}
 		}
 	}
+	// The syncs, until none is due (a FIFO's check can ask for a halt, due at once).
+	for (bool again = true; again;) {
+		again = false;
+		if (m1.fifoIn.syncEmptyAt <= now) {
+			fifoSyncEmpty(&m1.fifoIn, &m1.tgpHalt);
+			again = true;
+		}
+		if (m1.fifoIn.syncFullAt <= now) {
+			fifoSyncFull(&m1.fifoIn, &m1.v60Halt);
+			again = true;
+		}
+		if (m1.fifoOut.syncEmptyAt <= now) {
+			fifoSyncEmpty(&m1.fifoOut, &m1.v60Halt);
+			again = true;
+		}
+		if (m1.fifoOut.syncFullAt <= now) {
+			fifoSyncFull(&m1.fifoOut, &m1.tgpHalt);
+			again = true;
+		}
+		if (m1.v60Halt.at <= now) {
+			m1.v60Halted = m1.v60Halt.state;
+			m1.v60Halt.at = NEVER_AT;
+			again = true;
+		}
+		if (m1.tgpHalt.at <= now) {
+			m1.tgpHalted = m1.tgpHalt.state;
+			m1.tgpHalt.at = NEVER_AT;
+			again = true;
+		}
+		if (m1.irqSyncAt <= now) {
+			m1.irqSyncAt = NEVER_AT;
+		}
+	}
 }
 
-void model1SyncTo(uint64_t ticks) {
-	while (m1.time <= ticks) {
+// The next slice: the V60, then the TGP, then what is due. (The I/O board's Z80 comes after them in
+// MAME's order; here it leads, and runs the slices up to each of its accesses the V60 can see.)
+static void runSlice(void) {
+	uint64_t target = nextEventAt();
+	headAt = target;
+	runV60(&target);
+	runTgp(&target);
+	m1.time = target;
+	runEvents();
+}
+
+void model1SyncTo(uint64_t time) {
+	while (m1.time <= time) {
 		runSlice();
 	}
 }

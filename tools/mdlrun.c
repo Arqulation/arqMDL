@@ -4,14 +4,14 @@
 
 // mdlrun runs a set without a frontend:
 //
-//   mdlrun [-f frames] [-t trace] [-tio trace] [-ts frame] [-mame285] [-q] set.zip
+//   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-mame285] [-q] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
 // prints a hash of the last frame's picture and of all the sound, and what the board did that isn't
 // emulated yet. -t writes a trace of the main processor from the start of frame -ts (0 by default),
 // one line per instruction, in the format tools/mametrace.lua has MAME write (tools/tracecmp.py
-// compares the two). -tio does the same for the I/O board's Z80. -mame285 has the board do what MAME
+// compares the two). -tio does the same for the I/O board's Z80, -ttgp for the TGP. -mame285 has the board do what MAME
 // 0.285 does where it differs from 0.289, for comparing with traces from 0.285.
 
 #include "mdl.h"
@@ -44,11 +44,12 @@ static uint32_t crc32(uint32_t crc, const void* data, size_t size) {
 }
 
 int main(int argc, char** argv) {
-	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ts frame] [-mame285] [-q] set.zip\n";
+	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-ts frame] [-mame285] [-q] set.zip\n";
 	long frames = 0, traceStart = 0;
 	const char* path = NULL;
 	const char* tracePath = NULL;
 	const char* ioTracePath = NULL;
+	const char* tgpTracePath = NULL;
 	bool quiet = false;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
@@ -57,6 +58,8 @@ int main(int argc, char** argv) {
 			tracePath = argv[++i];
 		} else if (!strcmp(argv[i], "-tio") && i + 1 < argc) {
 			ioTracePath = argv[++i];
+		} else if (!strcmp(argv[i], "-ttgp") && i + 1 < argc) {
+			tgpTracePath = argv[++i];
 		} else if (!strcmp(argv[i], "-ts") && i + 1 < argc) {
 			traceStart = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
@@ -76,8 +79,17 @@ int main(int argc, char** argv) {
 	}
 	FILE* trace = NULL;
 	FILE* ioTrace = NULL;
-	if ((tracePath && !(trace = fopen(tracePath, "w"))) || (ioTracePath && !(ioTrace = fopen(ioTracePath, "w")))) {
-		fprintf(stderr, "mdlrun: %s couldn't be written\n", trace || !tracePath ? ioTracePath : tracePath);
+	FILE* tgpTrace = NULL;
+	if (tracePath && !(trace = fopen(tracePath, "w"))) {
+		fprintf(stderr, "mdlrun: %s couldn't be written\n", tracePath);
+		return 1;
+	}
+	if (ioTracePath && !(ioTrace = fopen(ioTracePath, "w"))) {
+		fprintf(stderr, "mdlrun: %s couldn't be written\n", ioTracePath);
+		return 1;
+	}
+	if (tgpTracePath && !(tgpTrace = fopen(tgpTracePath, "w"))) {
+		fprintf(stderr, "mdlrun: %s couldn't be written\n", tgpTracePath);
 		return 1;
 	}
 	char problem[512];
@@ -103,6 +115,7 @@ int main(int argc, char** argv) {
 		if (f == traceStart) {
 			model1Trace(trace);
 			model1ioTrace(ioTrace);
+			model1TraceTgp(tgpTrace);
 		}
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
@@ -113,6 +126,8 @@ int main(int argc, char** argv) {
 		printf("V60: %llu instructions, at %08x; coprocessor FIFO: %llu empty reads, %llu full writes; %llu bytes "
 			"to the sound board\n", (unsigned long long) c->instructions, c->pc, (unsigned long long) c->fifoEmptyReads,
 			(unsigned long long) c->fifoFullWrites, (unsigned long long) c->soundBytes);
+		printf("TGP: %llu cycles run, %llu halted; V60 halted %llu ticks\n", (unsigned long long) c->tgpCycles,
+			(unsigned long long) c->tgpHalted, (unsigned long long) c->v60Halted);
 		printf("I/O board: %llu Z80 instructions\n", (unsigned long long) model1ioInstructions);
 		if (c->fatal) {
 			printf("V60 stopped: %s", c->fatalText);
@@ -120,6 +135,10 @@ int main(int argc, char** argv) {
 	}
 	model1Trace(NULL);
 	model1ioTrace(NULL);
+	model1TraceTgp(NULL);
+	if (tgpTrace) {
+		fclose(tgpTrace);
+	}
 	if (trace) {
 		fclose(trace);
 	}

@@ -34,6 +34,14 @@ target_compile_options(v60test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -f
 enable_testing()
 add_test(NAME v60test COMMAND v60test)
 
+# The Fujitsu MB86233, the geometry processor (the TGP): a port of MAME's (src/cpu/mb86233). mb86233test
+# runs it on its own, on small programs whose results were worked out from MAME's.
+add_executable(mb86233test tests/mb86233test.c)
+target_include_directories(mb86233test PRIVATE src/cpu/mb86233)
+target_link_libraries(mb86233test PRIVATE m)
+target_compile_options(mb86233test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+add_test(NAME mb86233test COMMAND mb86233test)
+
 # mdlrun runs a set without a frontend.
 add_executable(mdlrun tools/mdlrun.c)
 target_link_libraries(mdlrun PRIVATE arq_mdl)

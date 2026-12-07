@@ -50,15 +50,31 @@ does.
 - **The Z80 at power-on.** MAME starts it with AF 0x0040, IX and IY 0xffff and SP 0; Zilog's part
   starts with AF and SP 0xffff and the rest undefined, as ares has it, which the board follows (and
   `-mame285` doesn't). The I/O board's program sets them before it needs them.
-- **Timeslices.** MAME runs the V60 and the I/O board's Z80 in slices that end at every edge of the
-  serial link's 500 kHz clock (16 V60 clocks) and at each event, the V60 first. Its Z80 stops partway
-  through an instruction at a slice's end. The board gets the same order a cheaper way: the Z80 runs
-  whole instructions, and before each access to its I/O controller, the V60 runs to that access's
-  time. A real board has no slices; what the two processors see of each other within 16 clocks is
-  MAME's model.
+- **Timeslices.** MAME runs the V60, the TGP and the I/O board's Z80 in slices that end at every edge
+  of the serial link's 500 kHz clock (16 V60 clocks) and at each event, in that order. A processor
+  that ends short of the slice's end (its clock doesn't divide the time left) brings the end back for
+  those after it, and a sync (a FIFO read empty or written full, an interrupt or halt line changed)
+  ends the running processor's slice after its instruction. The board does the same, keeping time in
+  80 MHz units that all three clocks divide. MAME's Z80 stops partway through an instruction at a
+  slice's end; the board gets the same order a cheaper way: the Z80 runs whole instructions, and
+  before each access to its I/O controller, the board runs the slices up to that access's time. A
+  real board has no slices; what the processors see of each other within a slice is MAME's model.
+- **The FIFOs between the V60 and the TGP** are MAME's: a read of one empty stalls the reader (the
+  instruction is run again) and, if it is still empty when the board syncs, halts it until the other
+  side pushes; a halted processor's clock runs on. How long the real chips wait is open.
 - **The I/O board's analog inputs at rest** are worked out from MAME's input ports by
   `tools/mksets.py` (a pedal at the bottom of its range, a reversed one turned over), not yet
   checked against what MAME reads.
+
+## The TGP
+
+- **Timing.** Every instruction takes a cycle, and two when its ALU operation is a floating-point one:
+  MAME's assumption, which the traces match but no document backs.
+- **What isn't there**, as in MAME: fixed-point mode (Sega's programs switch to floating point first
+  and stay there), interrupts (the programs have a handler, at 0x004, that MAME never calls), and
+  the meaning of the clr1 and set instructions' bits.
+- **A float out of an integer's range** (or NaN) converts to 0x80000000, as MAME does on x86-64; what
+  the chip does is open.
 
 ## The sets
 

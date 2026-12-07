@@ -2,10 +2,10 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// Sega's Model 1 board: the V60 and what it sees (memory map, interrupts, the coprocessor's FIFOs and
-// RAM, the serial link to the sound board, the I/O board's shared RAM). The memory map, interrupts and
-// the coprocessor interface follow MAME 0.289's model1.cpp and model1_m.cpp (BSD-3-Clause, Olivier
-// Galibert); see LICENSES/BSD-3-Clause-MAME.txt.
+// Sega's Model 1 board: the V60 and what it sees (memory map, interrupts, the serial link to the sound
+// board, the I/O board's shared RAM), and the coprocessor, the TGP (an MB86233), with its FIFOs, its RAM
+// and its tables. The memory map, interrupts and the coprocessor's glue follow MAME 0.289's model1.cpp
+// and model1_m.cpp (BSD-3-Clause, Olivier Galibert); see LICENSES/BSD-3-Clause-MAME.txt.
 
 #ifndef ARQ_MDL_MODEL1_H
 #define ARQ_MDL_MODEL1_H
@@ -14,11 +14,18 @@
 #include <stdint.h>
 #include <stdio.h>
 
-// The board's timing: the V60 at 16 MHz, and a 656x424 field at a 16 MHz pixel clock, so one line is
-// 656 of the V60's clock ticks.
+// The board's timing: the V60 at 16 MHz, the TGP at 40 MHz (a cycle every three clocks), and a 656x424
+// field at a 16 MHz pixel clock, so one line is 656 of the V60's clock ticks. The board keeps time in
+// units of 80 MHz, which all its processors' clocks divide: a V60 tick is 5, a TGP cycle 6, and (on the
+// I/O board) a Z80 clock 20.
 enum {
 	M1_V60_CLOCK = 16000000,
+	M1_UNIT_HZ = 80000000,
+	M1_V60_UNITS = 5,
+	M1_TGP_UNITS = 6,
+	M1_EDGE_UNITS = 80,  // the serial link's 500 kHz clock changes every 80
 	M1_LINE_TICKS = 656,
+	M1_LINE_UNITS = M1_LINE_TICKS * M1_V60_UNITS,
 	M1_LINES = 424,
 	M1_VBLANK_LINE = 384,
 };
@@ -29,13 +36,14 @@ void model1Power(void);
 // Runs one field (424 lines).
 void model1RunFrame(void);
 
-// For the I/O board: runs the board's slices until the V60 has run past ticks (the I/O board's Z80's
-// clock, in the V60's ticks), before the Z80 makes an access the V60 can see at that time.
-void model1SyncTo(uint64_t ticks);
+// For the I/O board: runs the board's slices until it has run the one that holds time (in 80 MHz
+// units), before the Z80 makes an access the V60 can see at that time.
+void model1SyncTo(uint64_t time);
 
-// A trace of the V60, one line per instruction in the format tools/mametrace.lua writes from MAME, to
-// compare the two; NULL for none.
+// A trace of the V60, or of the TGP, one line per instruction in the format tools/mametrace.lua writes
+// from MAME, to compare the two; NULL for none.
 void model1Trace(FILE* file);
+void model1TraceTgp(FILE* file);
 
 // Where MAME 0.285 (the MAME installed here for traces) does other than the board does (where 0.289,
 // which the board follows, changed it, or where the board follows the hardware's documents over MAME),
@@ -48,6 +56,9 @@ struct Model1Counts {
 	uint32_t pc;              // the V60's at the end of the last field
 	uint64_t fifoEmptyReads;  // the V60 read the coprocessor's empty output FIFO
 	uint64_t fifoFullWrites;  // the V60 wrote its full input FIFO
+	uint64_t tgpCycles;       // the TGP's cycles run
+	uint64_t tgpHalted;       // and let pass while it was halted (waiting on a FIFO)
+	uint64_t v60Halted;       // the V60's ticks let pass while it was halted
 	uint64_t soundBytes;      // bytes sent to the sound board
 	uint64_t fatal;           // stops at an instruction the V60 doesn't have
 	char fatalText[160];

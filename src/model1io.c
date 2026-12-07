@@ -301,9 +301,10 @@ static void chipWrite(int offset, uint8_t data) {
 }
 
 // The main board runs on until the V60 has run the slice that holds this access, which is made at the
-// start of its bus cycle (Z80_STEP has counted the cycle's three clocks already).
+// start of its bus cycle (Z80_STEP has counted the cycle's three clocks already): MAME's Z80 makes it in
+// the first slice that runs that clock, the first that ends past it.
 static void sync(void) {
-	model1SyncTo((io.clock - 3) * M1IO_TICKS_PER_CLOCK);
+	model1SyncTo((io.clock - 2) * M1IO_UNITS_PER_CLOCK - 1);
 }
 
 // ---- The Z80's bus: the BIOS at 0x0000, RAM at 0x4000, the I/O controller at 0x8000, the converter at
@@ -390,7 +391,7 @@ bool model1ioRunning(void) {
 }
 
 uint64_t model1ioTime(void) {
-	return io.clock * M1IO_TICKS_PER_CLOCK;
+	return io.clock * M1IO_UNITS_PER_CLOCK;
 }
 
 void model1ioStep(void) {
