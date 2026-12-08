@@ -1307,12 +1307,23 @@ static void drawObjects(uint32_t* out) {
 
 // ---- The display list
 
-static void setCurrentRenderList(void) {
-	uint16_t* const ctl = R->listctl;
+// The list drawn: unless bit 2 has them swap every other field, bit 3 picks it, and the drawing copies
+// it to bit 6, which the V60 can read back.
+static void selectList(uint16_t* ctl) {
 	if (!(ctl[0] & 4)) {
 		ctl[0] = (uint16_t) ((ctl[0] & ~0x40) | (ctl[0] & 8 ? 0x40 : 0));
 	}
-	list = R->list[ctl[0] & 0x40 ? 1 : 0];
+}
+
+void model1VideoSelectList(uint16_t* listctl) {
+	if ((listctl[1] & 0x1f) == 0x1f) {
+		selectList(listctl);
+	}
+}
+
+static void setCurrentRenderList(void) {
+	selectList(R->listctl);
+	list = R->list[R->listctl[0] & 0x40 ? 1 : 0];
 }
 
 enum { BELOW_HUD, ABOVE_HUD };

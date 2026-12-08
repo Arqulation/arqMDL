@@ -37,6 +37,11 @@ void model1VideoPower(void);
 // Draws the field into out (496x384, XRGB8888), as MAME does when the vertical blank ends.
 void model1VideoRender(const struct Model1VideoRam* ram, uint32_t* out);
 
+// The one change the drawing makes to the board, to the list control register (which list it draws: MAME's
+// set_current_render_list), made as the field is drawn. With it made first, the drawing changes the
+// register no further, so it can be done from a copy of the board's memory, elsewhere.
+void model1VideoSelectList(uint16_t* listctl);
+
 // What the drawing met that it set aside, for the runner to report.
 struct Model1VideoCounts {
 	uint32_t quadsMost, pointsMost;  // the most a field held at once

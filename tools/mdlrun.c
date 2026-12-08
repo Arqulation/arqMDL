@@ -5,7 +5,8 @@
 // mdlrun runs a set without a frontend:
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
-//          [-wav file] [-statetest frame] [-input file] [-save file] set.zip
+//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-frameline lines] [-pictures]
+//          set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -23,6 +24,9 @@
 // frames are run powers the board on again, runs a few frames, loads the state and runs the same frames
 // again from it: the state saved again straight after the load, the picture and the sound from that
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't).
+// -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
+// field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
+// draw: 0 by default), or with it. -pictures prints a hash of every frame's picture, one after another.
 
 #include "mdl.h"
 #include "model1.h"
@@ -97,7 +101,8 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
-		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] set.zip\n";
+		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] "
+		"[-frameline lines] [-pictures] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -108,7 +113,8 @@ int main(int argc, char** argv) {
 	const char* shotPath = NULL;
 	const char* inputPath = NULL;
 	const char* savePath = NULL;
-	bool quiet = false;
+	bool quiet = false, drawThread = false, pictures = false;
+	long frameLines = -1;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
 			frames = strtol(argv[++i], NULL, 0);
@@ -134,6 +140,12 @@ int main(int argc, char** argv) {
 			stateFrame = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
 			quiet = true;
+		} else if (!strcmp(argv[i], "-drawthread")) {
+			drawThread = true;
+		} else if (!strcmp(argv[i], "-frameline") && i + 1 < argc) {
+			frameLines = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "-pictures")) {
+			pictures = true;
 		} else if (!strcmp(argv[i], "-mame285")) {
 			model1Mame285 = true;
 		} else if (argv[i][0] != '-' && !path) {
@@ -229,7 +241,10 @@ int main(int argc, char** argv) {
 			printf("save: %zu bytes read from %s\n", got, savePath);
 		}
 	}
-	uint32_t sound = 0, soundFromState = 0;
+	if (drawThread || frameLines >= 0) {
+		model1SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M1_DRAW_LINES : 0, drawThread);
+	}
+	uint32_t sound = 0, soundFromState = 0, everyPicture = 0;
 	uint8_t* state = NULL;
 	size_t stateSize = 0;
 	struct MdlPad padsAtState[MDL_PADS];
@@ -256,6 +271,9 @@ int main(int argc, char** argv) {
 		}
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
+		if (pictures) {
+			everyPicture = crc32(everyPicture, mdlVideo, sizeof(mdlVideo));
+		}
 		if (state) {
 			soundFromState = crc32(soundFromState, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		}
@@ -266,6 +284,9 @@ int main(int argc, char** argv) {
 	}
 	if (frames > 0) {
 		printf("%ld frames: picture %08x, sound %08x\n", frames, crc32(0, mdlVideo, sizeof(mdlVideo)), sound);
+		if (pictures) {
+			printf("every picture: %08x\n", everyPicture);
+		}
 		const struct Model1Counts* c = &model1Counts;
 		printf("V60: %llu instructions, at %08x; coprocessor FIFO: %llu empty reads, %llu full writes; %llu bytes "
 			"to the sound board\n", (unsigned long long) c->instructions, c->pc, (unsigned long long) c->fifoEmptyReads,

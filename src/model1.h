@@ -40,6 +40,16 @@ void model1Power(void);
 // Runs one field (424 lines).
 void model1RunFrame(void);
 
+// How frames end and where the field is drawn: a frame ends `lines` lines after its field is drawn (0, the
+// default: as it is drawn), and with `thread` the drawing is done on a thread of its own (where the
+// machine has a second core) while the board runs those lines, and is waited for at the frame's end. The
+// pictures and the sound are the same either way: where the frame ends moves only where the frontend's
+// input comes in (and where the last frame's sound stops). Set between frames.
+void model1SetDrawing(int lines, bool thread);
+// The lines past the draw for a drawing thread: half a field, time enough for the drawing, and well before
+// the next vertical blank (M1_VBLANK_LINE).
+enum { M1_DRAW_LINES = 212 };
+
 // Whether the board has stopped for good (the V60 met an instruction it doesn't have): frames then run
 // nothing.
 bool model1Stopped(void);

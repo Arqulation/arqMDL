@@ -12,6 +12,7 @@
 #include "model1io.h"
 #include "model1snd.h"
 #include "model1video.h"
+#include "mdlthread.h"
 
 #include "cpu/mb86233/mb86233.h"
 #include "cpu/v60/v60.h"
@@ -113,6 +114,33 @@ enum { PAGE_SHIFT = 16, PAGES = 1 << (24 - PAGE_SHIFT) };
 static uint8_t* readPage[PAGES];
 static uint8_t* writePage[PAGES];
 
+// The pages the drawing reads (model1VideoRam's), in the order of its copy: the two display lists, the tile
+// RAM, the characters, the palette and the shading tables. With the drawing on a thread of its own, a page
+// copied for it takes no write straight (no writePage) until one comes: that one marks the page for the
+// next copy (a bit of drawDirty, by its place here) and opens it again. guardOf is the place of a page
+// waiting so, or -1. Not state: the map, a load or a change of drawing marks them all.
+enum { DRAW_PAGES = 13 };
+static const uint8_t drawPages[DRAW_PAGES] = {0x60, 0x61, 0x70, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x90, 0x91};
+#define DRAW_ALL ((1u << DRAW_PAGES) - 1)
+static int8_t guardOf[PAGES];
+static uint32_t drawDirty = DRAW_ALL;
+
+static void drawPageOpen(uint32_t page) {
+	drawDirty |= 1u << guardOf[page];
+	guardOf[page] = -1;
+	writePage[page] = readPage[page];
+}
+
+// Every page open, and marked.
+static void drawPagesOpen(void) {
+	for (int i = 0; i < DRAW_PAGES; i++) {
+		if (guardOf[drawPages[i]] >= 0) {
+			drawPageOpen(drawPages[i]);
+		}
+	}
+	drawDirty = DRAW_ALL;
+}
+
 static const uint8_t* region(int r, uint32_t offset, uint32_t size) {
 	const struct MdlRegionData* d = &mdlGame.region[r];
 	return d->data && offset + size <= d->size ? d->data + offset : NULL;
@@ -140,6 +168,8 @@ static void mapBank(void) {
 static void mapMemory(void) {
 	memset(readPage, 0, sizeof(readPage));
 	memset(writePage, 0, sizeof(writePage));
+	memset(guardOf, -1, sizeof(guardOf));
+	drawDirty = DRAW_ALL;
 	mapRom(0x000000, 0x100000, region(MDL_REGION_MAINCPU, 0x000000, 0x100000));
 	mapBank();
 	mapRom(0x200000, 0x100000, region(MDL_REGION_MAINCPU, 0x200000, 0x100000));
@@ -176,6 +206,19 @@ static bool rareStale = true;
 // How far a halted TGP has yet to let its cycles pass, 0 for nowhere (tgpPass). Not state: frames end with
 // none.
 static uint64_t tgpPassTo;
+// How frames end (model1SetDrawing): frameLines lines after the field is drawn, which drawThreaded has
+// done on a thread of its own; fieldDrawn says one has been since the last frame ended. Not state: frames
+// end with none, and with the drawing done.
+static int frameLines;
+static bool drawThreaded;
+static bool fieldDrawn;
+
+// The drawing done, wherever it was.
+static void drawWait(void) {
+	if (drawThreaded) {
+		mdlThreadWait();
+	}
+}
 
 static inline void rareChanged(void) {
 	rareStale = true;
@@ -623,6 +666,9 @@ static inline void wr8(uint32_t a, uint8_t v) {
 	} else if (!readPage[a >> PAGE_SHIFT]) {
 		int const shift = (a & 1) * 8;
 		ioWrite16(a & ~1u, (uint16_t) (v << shift), (uint16_t) (0xff << shift));
+	} else if (guardOf[a >> PAGE_SHIFT] >= 0) {
+		drawPageOpen(a >> PAGE_SHIFT);
+		writePage[a >> PAGE_SHIFT][a & 0xffff] = v;
 	}
 }
 
@@ -941,9 +987,11 @@ void model1TraceTgp(FILE* file) {
 // ---- Running
 
 void model1Power(void) {
+	drawWait();
 	memset(&m1, 0, sizeof(m1));
 	memset(&model1Counts, 0, sizeof(model1Counts));
 	tgpPassTo = 0;
+	fieldDrawn = false;
 	// The battery-backed RAM starts all ones (MAME notes that at least one set depends on it), or as
 	// the set's own default.
 	const uint8_t* nvram = region(MDL_REGION_NVRAM, 0, sizeof(m1.ramA));
@@ -1156,9 +1204,35 @@ static uint64_t nextEventAt(void) {
 	return earliest(earliest(m1.edgeAt, m1.lineAt), rareEventAt());
 }
 
+// ---- The drawing, here or on a thread of its own
+
+// On its thread the drawing works from a copy of what it reads, made as the field is drawn (with the
+// list control register's change made first), while the board runs on: drawPages' pages in their order
+// (only those written since the last copy are copied again), and the list control register.
+static uint8_t drawCopy[DRAW_PAGES << PAGE_SHIFT];
+static uint16_t drawCopyCtl[2];
+static struct Model1VideoRam drawRam;
+
+static void drawJob(void) {
+	model1VideoRender(&drawRam, mdlVideo);
+}
+
+void model1SetDrawing(int lines, bool thread) {
+	drawWait();
+	drawPagesOpen();
+	frameLines = lines > 0 && lines < M1_LINES ? lines : 0;
+	if (thread) {
+		drawThreaded = mdlThreadStart();
+	} else {
+		mdlThreadStop();
+		drawThreaded = false;
+	}
+}
+
 static void renderField(void) {
+	model1VideoSelectList(m1.listctl);
 	const struct MdlRegionData* poly = &mdlGame.region[MDL_REGION_POLYGONS];
-	struct Model1VideoRam const ram = {
+	struct Model1VideoRam ram = {
 		.tile = m1.tile,
 		.chars = m1.chars,
 		.palette = m1.palette,
@@ -1169,7 +1243,33 @@ static void renderField(void) {
 		.polyRomSize = poly->data ? poly->size : 0,
 		.frame = m1.frame,
 	};
-	model1VideoRender(&ram, mdlVideo);
+	if (!drawThreaded) {
+		model1VideoRender(&ram, mdlVideo);
+		return;
+	}
+	_Static_assert(sizeof(m1.list) == 2 << PAGE_SHIFT && sizeof(m1.tile) == 1 << PAGE_SHIFT &&
+			sizeof(m1.chars) == 8 << PAGE_SHIFT && sizeof(m1.palette) == 1 << PAGE_SHIFT &&
+			sizeof(m1.colorXlat) == 1 << PAGE_SHIFT,
+		"drawPages: the drawing's memory, page by page");
+	for (int i = 0; i < DRAW_PAGES; i++) {
+		if (drawDirty >> i & 1) {
+			uint32_t const page = drawPages[i];
+			memcpy(drawCopy + (i << PAGE_SHIFT), readPage[page], 1 << PAGE_SHIFT);
+			writePage[page] = NULL;
+			guardOf[page] = (int8_t) i;
+		}
+	}
+	drawDirty = 0;
+	memcpy(drawCopyCtl, m1.listctl, sizeof(m1.listctl));
+	ram.list[0] = drawCopy;
+	ram.list[1] = drawCopy + (1 << PAGE_SHIFT);
+	ram.tile = drawCopy + (2 << PAGE_SHIFT);
+	ram.chars = drawCopy + (3 << PAGE_SHIFT);
+	ram.palette = drawCopy + (11 << PAGE_SHIFT);
+	ram.colorXlat = drawCopy + (12 << PAGE_SHIFT);
+	ram.listctl = drawCopyCtl;
+	drawRam = ram;
+	mdlThreadRun(drawJob);
 }
 
 // What is due when a slice ends: the board's events (MAME's timers), then the syncs. Each slice ends at an
@@ -1232,6 +1332,10 @@ static void runLine(void) {
 		renderField();
 		m1.frame++;
 		model1Counts.pc = PC;
+		fieldDrawn = true;
+	}
+	if (fieldDrawn && m1.line == frameLines) {
+		fieldDrawn = false;
 		frameDone = true;
 	}
 	if (m1.line == 0 && (mdlGame.set->features & MDL_TRACKER) && !model1Mame285) {
@@ -1405,6 +1509,7 @@ size_t model1StateSize(void) {
 }
 
 void model1StateSave(void* data) {
+	drawWait();
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
 	uint8_t* p = data;
@@ -1422,6 +1527,7 @@ void model1StateSave(void* data) {
 }
 
 bool model1StateLoad(const void* data, size_t size) {
+	drawWait();
 	uint32_t sizes[STATE_PARTS], saved[STATE_PARTS];
 	stateSizes(sizes);
 	if (size < model1StateSize()) {
@@ -1448,6 +1554,8 @@ bool model1StateLoad(const void* data, size_t size) {
 	runCycles = 0;
 	headAt = NEVER_AT;
 	tgpPassTo = 0;
+	fieldDrawn = false;
+	drawDirty = DRAW_ALL;
 	rareChanged();
 	return true;
 }
@@ -1486,8 +1594,10 @@ void model1RunFrame(void) {
 		model1Counts.fatal++;
 		running = RUN_NONE;
 		tgpCatchUp();
+		drawWait();
 		return;
 	}
 	runFrame();
+	drawWait();
 	tgpCatchUp();
 }

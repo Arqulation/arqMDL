@@ -34,6 +34,11 @@ folder. The content is the set's zip as it is: the core reads the zip itself (an
 the frontend must not unpack it. Save states work, and the frontend keeps what the boards keep with
 their power off (the battery-backed RAM and the I/O board's EEPROM) as the core's save RAM. There are no options yet.
 
+Where the machine has a second core, the core draws each field on a thread of its own while the boards
+run on for half a field, and its frames end there rather than as the field is drawn: the pictures and
+the sound are the same, and the frontend's input comes in half a field before the next vertical blank
+rather than a whole field before it. No frame is added to the lag.
+
 Each player's pad has the coin on Select and the start on Start, the set's buttons on B, A, Y, X, L,
 R, L2 and R2 in MAME's order (leaving out a trigger that has a pedal), a joystick on the d-pad, and an
 analog stick or a wheel on the left stick (or the d-pad, pushed all the way). A pedal is on a trigger,
@@ -62,6 +67,11 @@ that frame on.
 
 `-save file` keeps the battery-backed RAM and the EEPROM in a file: read before the first frame if it
 is there, written once the frames are run.
+
+`-drawthread` draws each field on a thread of its own, as the core does, and with it a frame ends half
+a field after its field is drawn; `-frameline lines` sets where a frame ends (lines after the draw, 0
+by default) with or without it, so that `-frameline 212` without the thread must give what
+`-drawthread` gives. `-pictures` also prints a hash of every frame's picture, one after another.
 
 `-statetest frame` saves a state before that frame, and once the frames are run powers the board on
 again, runs a few frames, loads the state and runs the same frames from it: it says whether the
