@@ -943,15 +943,28 @@ static uint32_t bam2DirectAddressDeferredIndexed(void)
 	return 6;
 }
 
+// An immediate where an address is read (LDPR's first operand, say) is its value, never a register:
+// MAME after 0.289 (its "stale m_amflag" fix) clears amflag here. 0.289 and earlier left amflag as the
+// last operand set it, so an immediate could be taken as a register's number, or index past the
+// registers; LDPR checked for one form of immediate itself (tools/v60fuzz.c drops such a test, as MAME
+// 0.285 does the old thing there).
+static void am2NotRegister(void)
+{
+	if (v60.amflag) {
+		V60_UB();
+	}
+	v60.amflag = 0;
+}
+
 static uint32_t am2Immediate(void)
 {
-	// ignore LDPR
+	am2NotRegister();
 	return am1Immediate();
 }
 
 static uint32_t am2ImmediateQuick(void)
 {
-	// ignore LDPR
+	am2NotRegister();
 	return am1ImmediateQuick();
 }
 
@@ -959,10 +972,15 @@ static uint32_t am2ImmediateQuick(void)
 // AM2 Tables (for ReadAMAddress)
 // ******************************
 
+// A reserved mode (MAME notes that a set of another board trips it). MAME leaves the operand as the last
+// one set it; past the registers, it is taken as an address here (MAME would index past them).
 static uint32_t am2Error1(void)
 {
-	// f1lap trips this, why?
 	V60_LOG("CPU - AM2 - 1 (PC=%06x)", PC);
+	V60_UB();  // the operand is what the last one left in amout: state no instruction set
+	if (v60.amflag && v60.amout >= V60_REGS) {
+		v60.amflag = 0;
+	}
 	return 0;
 }
 

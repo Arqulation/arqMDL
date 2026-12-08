@@ -236,9 +236,9 @@ static uint32_t opSCLFS(void)
 	F2LOADOPFLOAT(2);
 
 	if ((int16_t)v60.op1 < 0)
-		appf /= 1 << -(int16_t)v60.op1;
+		appf /= (int32_t)(1u << ((uint32_t)-(int16_t)v60.op1 & 31));
 	else
-		appf *= 1 << v60.op1;
+		appf *= (int32_t)(1u << (v60.op1 & 31));
 
 	appw = f2u(appf);
 	_OV = _CY = 0;

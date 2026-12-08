@@ -27,10 +27,10 @@
 	return v60.amlength1 + v60.amlength2 + 3;
 
 #define F7BCREATEBITMASK(x) \
-	x = ((1 << (x)) - 1)
+	x = ((1u << ((x) & 31)) - 1)
 
 #define F7CCREATEBITMASK(x) \
-	x = ((1 << (x)) - 1)
+	x = ((1u << ((x) & 31)) - 1)
 
 static void F7aDecodeOperands(am_func DecodeOp1, uint8_t dim1, am_func DecodeOp2, uint8_t dim2)
 {
@@ -242,12 +242,12 @@ static uint32_t opCMPSTRH(uint8_t bFill, uint8_t bStop)
 		if (v60.lenop1 < v60.lenop2)
 		{
 			for (i = v60.lenop1; i < v60.lenop2; i++)
-				V60_WRITE16(v60.op1 + i * 2,(uint16_t)R26);
+				V60_WRITE16(v60.op1 + (uint32_t)i * 2,(uint16_t)R26);
 		}
 		else if (v60.lenop2 < v60.lenop1)
 		{
 			for (i = v60.lenop2; i < v60.lenop1; i++)
-				V60_WRITE16(v60.op2 + i * 2,(uint16_t)R26);
+				V60_WRITE16(v60.op2 + (uint32_t)i * 2,(uint16_t)R26);
 		}
 	}
 
@@ -259,8 +259,8 @@ static uint32_t opCMPSTRH(uint8_t bFill, uint8_t bStop)
 
 	for (i = 0; i < dest; i++)
 	{
-		c1 = V60_READ16(v60.op1 + i * 2);
-		c2 = V60_READ16(v60.op2 + i * 2);
+		c1 = V60_READ16(v60.op1 + (uint32_t)i * 2);
+		c2 = V60_READ16(v60.op2 + (uint32_t)i * 2);
 
 		if (c1 > c2)
 		{
@@ -279,8 +279,8 @@ static uint32_t opCMPSTRH(uint8_t bFill, uint8_t bStop)
 			}
 	}
 
-	R28 = v60.lenop1 + i * 2;
-	R27 = v60.lenop2 + i * 2;
+	R28 = v60.lenop1 + (uint32_t)i * 2;
+	R27 = v60.lenop2 + (uint32_t)i * 2;
 
 	if (i == dest)
 	{
@@ -381,21 +381,21 @@ static uint32_t opMOVSTRUH(uint8_t bFill, uint8_t bStop) /* TRUSTED (0, 0) (1, 0
 
 	for (i = 0; i < dest; i++)
 	{
-		V60_WRITE16(v60.op2 + i * 2,(c1 = V60_READ16(v60.op1 + i * 2)));
+		V60_WRITE16(v60.op2 + (uint32_t)i * 2,(c1 = V60_READ16(v60.op1 + (uint32_t)i * 2)));
 
 		if (bStop && c1 == (uint16_t)R26)
 			break;
 	}
 
-	R28 = v60.op1 + i * 2;
-	R27 = v60.op2 + i * 2;
+	R28 = v60.op1 + (uint32_t)i * 2;
+	R27 = v60.op2 + (uint32_t)i * 2;
 
 	if (bFill && v60.lenop1 < v60.lenop2)
 	{
 		for (;i < v60.lenop2; i++)
-			V60_WRITE16(v60.op2 + i * 2,(uint16_t)R26);
+			V60_WRITE16(v60.op2 + (uint32_t)i * 2,(uint16_t)R26);
 
-		R27 = v60.op2 + i * 2;
+		R27 = v60.op2 + (uint32_t)i * 2;
 	}
 
 	F7AEND();
@@ -473,12 +473,12 @@ static uint32_t opSEARCHUH(uint8_t bSearch)
 
 	for (i = 0; i < v60.lenop1; i++)
 	{
-		appb = (V60_READ16(v60.op1 + i * 2) == (uint16_t)v60.op2);
+		appb = (V60_READ16(v60.op1 + (uint32_t)i * 2) == (uint16_t)v60.op2);
 		if ((bSearch && appb) || (!bSearch && !appb))
 			break;
 	}
 
-	R28 = v60.op1 + i * 2;
+	R28 = v60.op1 + (uint32_t)i * 2;
 	R27 = i;
 
 	if (i != v60.lenop1)
@@ -524,12 +524,12 @@ static uint32_t opSEARCHDH(uint8_t bSearch)
 
 	for (i = v60.lenop1 - 1; i >= 0; i--)
 	{
-		appb = (V60_READ16(v60.op1 + i * 2) == (uint16_t)v60.op2);
+		appb = (V60_READ16(v60.op1 + (uint32_t)i * 2) == (uint16_t)v60.op2);
 		if ((bSearch && appb) || (!bSearch && !appb))
 			break;
 	}
 
-	R28 = v60.op1 + i * 2;
+	R28 = v60.op1 + (uint32_t)i * 2;
 	R27 = i;
 
 	if ((uint32_t)i != v60.lenop1)
@@ -575,7 +575,7 @@ static uint32_t opEXTBFZ(void) /* TRUSTED */
 
 	F7BCREATEBITMASK(v60.lenop1);
 
-	v60.modwritevalw = (v60.op1 >> v60.bamoffset) & v60.lenop1;
+	v60.modwritevalw = (v60.op1 >> (v60.bamoffset & 31)) & v60.lenop1;
 
 	F7bWriteSecondOperand(2);
 
@@ -588,7 +588,7 @@ static uint32_t opEXTBFS(void) /* TRUSTED */
 
 	F7BCREATEBITMASK(v60.lenop1);
 
-	v60.modwritevalw = (v60.op1 >> v60.bamoffset) & v60.lenop1;
+	v60.modwritevalw = (v60.op1 >> (v60.bamoffset & 31)) & v60.lenop1;
 	if (v60.modwritevalw & ((v60.lenop1 + 1) >> 1))
 		v60.modwritevalw |= ~v60.lenop1;
 
@@ -606,8 +606,8 @@ static uint32_t opEXTBFL(void)
 	appw = v60.lenop1;
 	F7BCREATEBITMASK(v60.lenop1);
 
-	v60.modwritevalw = (v60.op1 >> v60.bamoffset) & v60.lenop1;
-	v60.modwritevalw <<= 32 - appw;
+	v60.modwritevalw = (v60.op1 >> (v60.bamoffset & 31)) & v60.lenop1;
+	v60.modwritevalw <<= (32 - appw) & 31;
 
 	F7bWriteSecondOperand(2);
 
@@ -685,7 +685,7 @@ static uint32_t opINSBFL(void)
 	uint32_t appw;
 	F7cDecodeOperands(ReadAM, 2,BitReadAMAddress, 11);
 
-	v60.op1 >>= (32 - v60.lenop1);
+	v60.op1 >>= ((32 - v60.lenop1) & 31);
 
 	F7CCREATEBITMASK(v60.lenop1);
 
@@ -806,8 +806,6 @@ static uint32_t opMOVBSU(void)
 	F7BEND();
 }
 
-// RADM 0x20f4b8 holds the time left
-
 static uint32_t opADDDC(void)
 {
 	uint8_t appb;
@@ -841,7 +839,7 @@ static uint32_t opADDDC(void)
 	if (appb != 0 || _CY)
 		_Z = 0;
 
-	appb = ((appb / 10) << 4) | (appb % 10);
+	appb = ((appb / 10) * 16) | (appb % 10);
 
 	F7CSTOREOP2BYTE();
 	F7CEND();
@@ -881,7 +879,7 @@ static uint32_t opSUBDC(void)
 	if (appb != 0 || _CY)
 		_Z = 0;
 
-	appb = ((appb / 10) << 4) | (appb % 10);
+	appb = ((appb / 10) * 16) | (appb % 10);
 
 	F7CSTOREOP2BYTE();
 	F7CEND();
@@ -921,7 +919,7 @@ static uint32_t opSUBRDC(void)
 	if (appb != 0 || _CY)
 		_Z = 0;
 
-	appb = ((appb / 10) << 4) | (appb % 10);
+	appb = ((appb / 10) * 16) | (appb % 10);
 
 	F7CSTOREOP2BYTE();
 	F7CEND();

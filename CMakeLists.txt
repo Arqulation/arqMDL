@@ -36,6 +36,16 @@ target_link_libraries(v60test PRIVATE m)
 target_compile_options(v60test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 enable_testing()
 add_test(NAME v60test COMMAND v60test)
+# v60fuzz makes random tests and runs them on it, for tools/v60fuzz.py to compare with MAME's V60;
+# v60fuzz-mame has MAME 0.285's few instructions where the port does otherwise (tools/v60fuzz-mame.inc).
+foreach(fuzz v60fuzz v60fuzz-mame)
+	add_executable(${fuzz} tools/v60fuzz.c)
+	target_include_directories(${fuzz} PRIVATE src/cpu/v60)
+	target_link_libraries(${fuzz} PRIVATE m)
+	target_compile_options(${fuzz} PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+	target_compile_definitions(${fuzz} PRIVATE NDEBUG)  # as MAME's builds: MAME's asserts are off
+endforeach()
+target_compile_definitions(v60fuzz-mame PRIVATE V60FUZZ_MAME)
 
 # The Fujitsu MB86233, the geometry processor (the TGP): a port of MAME's (src/cpu/mb86233). mb86233test
 # runs it on its own, on small programs whose results were worked out from MAME's.

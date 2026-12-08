@@ -24,6 +24,61 @@ does.
 - **The PSW's ASA bit on an exception:** set with `1u << 31` (MAME shifts a signed 1 into the sign
   bit). The same value.
 
+These give MAME's values, written so that they are defined in C (MAME's own code is undefined there,
+and gives these values only as its x86-64 build happens to):
+
+- **Shifts by 32 or more:** CLR1, SET1, NOT1 and TEST1 with a bit offset past 31, the bit-field
+  instructions' offsets and lengths, and SCLF shift by the count modulo 32, as x86 does. (The manual
+  has CLR1 and the others raise an Illegal Data Field exception for an offset outside 0-31; neither
+  raises it.)
+- **REM.W by -1:** the remainder is 0. MAME's `%` stops the host with a divide error for
+  0x80000000 % -1.
+- **A destination in a reserved addressing mode** (an immediate, or the mode MAME calls `am2Error1`).
+  The manual makes these modes reserved, but neither raises an exception for them.
+  - **An immediate:** the port takes it as an address, as MAME does since pull request 16010 (after
+    0.289). Before that, MAME kept the register flag the previous operand left, so the result could
+    go to a register.
+  - **`am2Error1`:** this mode leaves the operand as the last one set it. Where that operand is "a
+    register" past the 32, MAME indexes past its registers; the port takes it as an address instead.
+
+### The lockstep check against MAME
+
+`tools/v60fuzz.c`, `tools/v60fuzz.lua` and `tools/v60fuzz.py` run random programs on the port and on
+MAME 0.285's V60 (on a Model 1 board, through its debugger) and compare them after every instruction:
+the PC, the PSW, all 32 registers and the clocks, and at the end the bytes each wrote. A test is 64
+random bytes of code (or, with `-groups`, a random two-byte instruction first: floating point,
+strings, bit fields, decimal) in RAM filled with words from a fixed seed, a quarter of them addresses
+into it, with random registers and flags and interrupts off.
+
+Sixty seeds of 1,000 tests each were run: 101 to 140 plain, and 500 to 519 with `-groups`.
+
+- **What matched:** 509,000 instructions ran the same in both, 86,800 of them other than NOP (most
+  of a test's 64 bytes are NOPs past its last instruction). They cover 209 different instructions.
+- **What differed:** 331 tests went differently. Each one stops at an instruction where the port
+  follows the manual or MAME 0.285 has a bug:
+  - 305 at SHL or SHA, and 23 at MUL, where the port follows the manual (see above).
+  - 2 at SUBC: 0.285 adds the carry to the source first, cut to the operand's size, so its flags
+    are wrong when that wraps. 0.289 fixed this.
+  - 1 at an OR whose destination is an immediate, as the test's first instruction. 0.285 takes the
+    register flag left by an earlier test's last operand (the harness can't set it). With the flag
+    set, it indexes its registers with the immediate and crashes. MAME fixed this after 0.289
+    (pull request 16010).
+- **With MAME 0.285's MUL, SHL, SHA, ADDC and SUBC** built into the port instead
+  (`v60fuzz-mame`), 59,999 of the 60,000 tests ran the same. The one left is the OR.
+- **Where MAME stopped:** five tests, each at an opcode MAME doesn't have (reached after one of the
+  differences above) or at the OR's crash. Each was compared as far as MAME's trace went.
+
+What it can't check:
+
+- instructions MAME doesn't have (it stops);
+- what MAME's C leaves undefined (such tests are dropped);
+- state the debugger can't set, such as the register flag above;
+- interrupts and exceptions from the board, and I/O ports;
+- anything after a read outside the RAM;
+- the timing (both take 8 clocks an instruction).
+
+And it checks the port against MAME, not against the chip: where both are wrong it finds nothing.
+
 ### Not settled
 
 - **Timing.** Every instruction takes 8 clocks, MAME's average ("actual cycles / instruction is
@@ -36,8 +91,8 @@ does.
 - **DIV.W of 0x80000000 by -1** leaves the destination as it was with OV set, as MAME does. The
   manual's DIV page hasn't been checked for what the destination holds.
 - **The rest of MAME's V60** (strings, bit fields, decimal, floating point, the privileged
-  instructions) is ported as it is and not yet tested here. The lockstep check against MAME's V60
-  (`docs/ROADMAP.md`) will show only where the port and MAME differ, so the manual still decides.
+  instructions) is ported as it is: the lockstep check shows it does what MAME does, not what the chip
+  does. The manual still decides, and hasn't been read for these yet.
 
 ## The Model 1 board
 

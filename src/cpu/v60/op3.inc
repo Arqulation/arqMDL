@@ -467,7 +467,7 @@ static uint32_t opPOPM(void)
 			SP += 4;
 		}
 
-	if (v60.amout & (1 << 31))
+	if (v60.amout & (1u << 31))
 	{
 		v60WritePSW((v60ReadPSW() & 0xffff0000) | V60_READ16(SP));
 		SP += 4;
@@ -486,7 +486,7 @@ static uint32_t opPUSHM(void)
 	// Read the bit register list
 	v60.amlength1 = ReadAM();
 
-	if (v60.amout & (1 << 31))
+	if (v60.amout & (1u << 31))
 	{
 		SP -= 4;
 		V60_WRITE32(SP, v60ReadPSW());

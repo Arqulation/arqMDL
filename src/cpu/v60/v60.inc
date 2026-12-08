@@ -27,6 +27,8 @@
 //   V60_LOG(...)                 what MAME logs (printf's arguments); nothing without it
 //   V60_PIR                      the processor's ID register (0x6000, the V60's, without it)
 //   V60_HOOK()                   called before each instruction (a trace or a debugger)
+//   V60_UB()                     where what MAME does is undefined (tools/v60fuzz.c drops such a test)
+//   V60_EXTRA_OPS, V60_OP(op)    a file of instructions to put in the table instead of some (see below)
 // and gets v60Power, v60Run, v60SetIrq, v60SetNmi, v60Stall, v60ReadPSW and v60WritePSW.
 //
 // Timing: every instruction takes 8 clock ticks, MAME's average ("actual cycles / instruction is
@@ -52,6 +54,9 @@
 #endif
 #ifndef V60_PIR
 #define V60_PIR 0x00006000
+#endif
+#ifndef V60_UB
+#define V60_UB() ((void) 0)
 #endif
 
 #define OpRead8(a) V60_FETCH8(a)
@@ -98,6 +103,10 @@ static inline uint64_t mulu_32x32(uint32_t a, uint32_t b) {
 // divisor gives back the dividend's two words, so the operand is left as it was, as DIV.W leaves its
 // own (the manual's zero-divide exception isn't emulated, docs/OPEN-QUESTIONS.md).
 static inline int32_t div_64x32_rem(int64_t a, int32_t b, int32_t* remainder) {
+	// MAME's divide traps where the host's does: by zero, or a quotient past 32 bits.
+	if (b == 0 || (b == -1 ? a == INT64_MIN || -a != (int32_t) -a : a / b != (int32_t) (a / b))) {
+		V60_UB();
+	}
 	if (b == 0) {
 		*remainder = (int32_t) (uint32_t) ((uint64_t) a >> 32);
 		return (int32_t) (uint32_t) a;
@@ -111,6 +120,9 @@ static inline int32_t div_64x32_rem(int64_t a, int32_t b, int32_t* remainder) {
 }
 
 static inline uint32_t divu_64x32_rem(uint64_t a, uint32_t b, uint32_t* remainder) {
+	if (b == 0 || a / b > UINT32_MAX) {
+		V60_UB();  // MAME's divide traps here, as the host's does
+	}
 	if (b == 0) {
 		*remainder = (uint32_t) (a >> 32);
 		return (uint32_t) a;
@@ -343,6 +355,16 @@ static uint32_t opUNHANDLED(void) {
 	V60_FATAL("Unhandled OpCode found : %02x at %08x\n", OpRead16(PC), PC);
 	return 0;
 }
+
+// The instructions where the port and MAME 0.285 differ by design (docs/OPEN-QUESTIONS.md) can be
+// replaced, by the name V60_OP gives them, with what V60_EXTRA_OPS (a file) defines: tools/v60fuzz.c has
+// MAME's, to tell those differences from the others.
+#ifdef V60_EXTRA_OPS
+#include V60_EXTRA_OPS
+#endif
+#ifndef V60_OP
+#define V60_OP(op) op
+#endif
 
 // Opcode jump table
 #include "optable.inc"

@@ -484,10 +484,10 @@ static uint32_t opCLR1(void) /* TRUSTED */
 
 	F12LOADOP2WORD();
 
-	_CY = ((appw & (1 << v60.op1)) != 0);
+	_CY = ((appw & (1u << (v60.op1 & 31))) != 0);
 	_Z = !(_CY);
 
-	appw &= ~(1 << v60.op1);
+	appw &= ~(1u << (v60.op1 & 31));
 
 	F12STOREOP2WORD();
 	F12END();
@@ -737,7 +737,7 @@ static uint32_t opLDPR(void)
 	F12DecodeOperands(ReadAMAddress, 2,ReadAM, 2);
 	if (v60.op2 <= 28)
 	{
-		if (v60.flag1 &&(!(OpRead8(PC + 1)&0x80 && OpRead8(PC + 2) == 0xf4 ) ))
+		if (v60.flag1)  // an immediate leaves it clear (am2Immediate)
 			v60.reg[v60.op2 + 36] = v60.reg[v60.op1];
 		else
 			v60.reg[v60.op2 + 36] = v60.op1;
@@ -1042,7 +1042,7 @@ static uint32_t opMULUH(void)
 
 	F12LOADOP2HALF();
 
-	tmp = apph * (uint16_t)v60.op1;
+	tmp = (uint32_t)apph * (uint16_t)v60.op1;
 	apph = tmp;
 	_Z = (apph == 0);
 	_S = ((apph & 0x8000) != 0);
@@ -1152,13 +1152,13 @@ static uint32_t opNOT1(void) /* TRUSTED */
 
 	F12LOADOP2WORD();
 
-	_CY = ((appw & (1 << v60.op1)) != 0);
+	_CY = ((appw & (1u << (v60.op1 & 31))) != 0);
 	_Z = !(_CY);
 
 	if (_CY)
-		appw &= ~(1 << v60.op1);
+		appw &= ~(1u << (v60.op1 & 31));
 	else
-		appw |= (1 << v60.op1);
+		appw |= (1u << (v60.op1 & 31));
 
 	F12STOREOP2WORD();
 	F12END();
@@ -1266,7 +1266,14 @@ static uint32_t opREMW(void)
 	F12LOADOP2WORD();
 
 	_OV = 0;
-	if (v60.op1)
+	if (v60.op1 == 0xFFFFFFFF)
+	{
+		// The remainder is 0 (MAME's % traps on 0x80000000 % -1, as the host's divide does).
+		if (appw == 0x80000000)
+			V60_UB();
+		appw = 0;
+	}
+	else if (v60.op1)
 		appw = (int32_t)appw % (int32_t)v60.op1;
 	_Z = (appw == 0);
 	_S = ((appw & 0x80000000) != 0);
@@ -1584,10 +1591,10 @@ static uint32_t opSET1(void) /* TRUSTED */
 
 	F12LOADOP2WORD();
 
-	_CY = ((appw & (1 << v60.op1)) != 0);
+	_CY = ((appw & (1u << (v60.op1 & 31))) != 0);
 	_Z = !(_CY);
 
-	appw |= (1 << v60.op1);
+	appw |= (1u << (v60.op1 & 31));
 
 	F12STOREOP2WORD();
 	F12END();
@@ -1718,7 +1725,7 @@ static uint32_t opSETF(void)
 static uint32_t opSHAB(void)
 {
 	uint8_t appb;
-	int8_t count;
+	int count;  // -128 to 127 (an int, so that -(-128) is 128)
 
 	F12DecodeOperands(ReadAM, 0,ReadAMAddress, 0);
 
@@ -1772,7 +1779,7 @@ static uint32_t opSHAB(void)
 static uint32_t opSHAH(void)
 {
 	uint16_t apph;
-	int8_t count;
+	int count;  // -128 to 127 (an int, so that -(-128) is 128)
 
 	F12DecodeOperands(ReadAM, 0,ReadAMAddress, 1);
 
@@ -1826,7 +1833,7 @@ static uint32_t opSHAH(void)
 static uint32_t opSHAW(void)
 {
 	uint32_t appw;
-	int8_t count;
+	int count;  // -128 to 127 (an int, so that -(-128) is 128)
 
 	F12DecodeOperands(ReadAM, 0,ReadAMAddress, 2);
 
@@ -2044,7 +2051,7 @@ static uint32_t opTEST1(void)
 {
 	F12DecodeOperands(ReadAM, 2,ReadAM, 2);
 
-	_CY = ((v60.op2 & (1 << v60.op1)) != 0);
+	_CY = ((v60.op2 & (1u << (v60.op1 & 31))) != 0);
 	_Z = !(_CY);
 
 	F12END();

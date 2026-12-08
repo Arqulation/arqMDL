@@ -22,8 +22,8 @@ The hardware below is as MAME 0.289's drivers have it.
 
 Next, in this order:
 
-1. The V60 checked against MAME's own V60 in lockstep on random code (a test program only, never in
-   the core), each difference settled from the manual.
+1. Done: the V60 checked against MAME's own V60 in lockstep on random code (`tools/v60fuzz.*`, a
+   test program only), each difference settled (`docs/OPEN-QUESTIONS.md`).
 2. Done: the board's memory map, interrupts, timers and serial link, and the first kind of I/O board
    (its Z80, from Arqulators), traced against MAME 0.285 until a set waits for the geometry
    processor.
