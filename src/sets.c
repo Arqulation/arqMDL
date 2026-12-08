@@ -56,6 +56,7 @@ const struct MdlSet* mdlSetByName(const char* path) {
 const char* mdlBoardName(int board) {
 	switch (board) {
 	case MDL_MODEL1: return "Model 1";
+	case MDL_MODEL2O: return "Model 2";
 	default: return "an unknown board";
 	}
 }
@@ -262,6 +263,16 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 				break;
 			}
 			memset(region->data, s->flags, s->length);
+			continue;
+		}
+		if (s->op == MDL_STEP_COPY) {
+			struct MdlRegionData const* from = &g->region[s->name];
+			if (!region || !from->data || s->crc + s->length > from->size || s->offset + s->length > region->size) {
+				snprintf(g->problem, sizeof(g->problem), "the set's table copies outside a region");
+				missing = -1;
+				break;
+			}
+			memmove(region->data + s->offset, from->data + s->crc, s->length);
 			continue;
 		}
 		if (s->flags & MDL_ROM_NODUMP) {

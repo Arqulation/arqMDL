@@ -32,6 +32,24 @@ end
 format = format .. " %08X %08X %08X %d\\n"
 args = args .. ",ap,fp,sp,totalcycles"
 local cpu = "maincpu"
+-- Model 2's i960: "I", then IP, AC, PC (its process controls), its 32 registers and its cycles, as
+-- `mdlrun -t` writes them for a Model 2 set.
+local model2 = manager.machine.devices[":copro_tgp"] ~= nil
+if model2 then
+	format = "I %08X %08X %08X"
+	args = "ip,ac,pc,pfp,sp,rip"
+	for r = 3, 15 do
+		args = args .. ",r" .. r
+	end
+	for g = 0, 14 do
+		args = args .. ",g" .. g
+	end
+	args = args .. ",fp,totalcycles"
+	for r = 1, 32 do
+		format = format .. " %08X"
+	end
+	format = format .. " %d\\n"
+end
 local command = 'trace ' .. file .. ',maincpu,noloop,{tracelog "' .. format .. '",' .. args .. '}'
 if os.getenv("ARQ_TRACE_CPU") == "io" then
 	cpu = "ioboard:iocpu"
@@ -55,7 +73,7 @@ elseif os.getenv("ARQ_TRACE_CPU") == "snd" then
 	a = a .. ",sp"  -- MAME's name for A7 ("a7" would be read as a number)
 	command = 'trace ' .. file .. ',' .. cpu .. ',noloop,{tracelog "' .. f .. ' %d\\n",' .. a .. ',totalcycles}'
 elseif os.getenv("ARQ_TRACE_CPU") == "tgp" then
-	cpu = "tgp_copro"
+	cpu = model2 and "copro_tgp" or "tgp_copro"
 	debugger.visible_cpu = manager.machine.devices[":" .. cpu]
 	command = 'trace ' .. file .. ',' .. cpu .. ',noloop,{tracelog "G %04X %08X %08X %08X %08X %08X %04X %04X %04X '
 		.. '%04X %04X %04X %02X %02X %02X %d\\n",curpc,curflags,a,b,d,p,b0,b1,x0,x1,i0,i1,c0,c1,r,totalcycles}'

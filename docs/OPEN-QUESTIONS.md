@@ -353,6 +353,20 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
 - **Panning 3**, which the Z80 never writes, plays silence here; MAME moves the update's later
   samples up in its place. What bit 7 of the volume does isn't known (MAME's note).
 
+## The original Model 2 board
+
+- **A cycle after a wait on the TGP.** When the i960 reads the TGP's empty output FIFO it is halted
+  until the TGP writes one. In MAME 0.285 it runs again a cycle earlier than in this port's copy of
+  MAME's scheduler: by MAME's own clocks, its next instruction starts
+  before the TGP's write that releases it, so MAME's time slice ended there, before the write. No event
+  this port knows of falls there: not the main board's, nor the YM3438's timers or synced writes, nor
+  the sound, I/O or drive boards' processors' clocks. The hardware has no slices: the i960 runs again
+  when the word is there. Until the slice is found, traces are compared without the clocks after the
+  first such wait (`tools/tracecmp.py -l`).
+- **A stick at rest.** MAME reads a stick whose default is an end of its range as resting in the
+  middle of it (one set's brake: 0x80, not its default of 0x00); the sets follow MAME
+  (`tools/mksets.py`). The cabinet's own rest is open.
+
 ## The TGP
 
 - **Timing.** Every instruction takes a cycle, and two when its ALU operation is a floating-point one:

@@ -5,6 +5,7 @@
 #include "mdl.h"
 
 #include "model1.h"
+#include "model2.h"
 #include "model1io.h"
 #include "model1snd.h"
 
@@ -40,17 +41,21 @@ static bool model1(void) {
 	return mdlGame.set && mdlGame.set->board == MDL_MODEL1;
 }
 
+static bool model2(void) {
+	return mdlGame.set && mdlGame.set->board == MDL_MODEL2O;
+}
+
 // ---- What is kept with the power off
 
 static uint8_t saveData[M1_NVRAM_BYTES];
 static bool saveIn;  // saveData goes into the board before the next frame
 
 size_t mdlSaveSize(void) {
-	return model1() ? sizeof(saveData) : 0;
+	return model1() ? sizeof(saveData) : model2() ? M2_NVRAM_BYTES : 0;
 }
 
 uint8_t* mdlSaveData(void) {
-	return model1() ? saveData : NULL;
+	return model1() || model2() ? saveData : NULL;
 }
 
 // ---- Controls
@@ -249,6 +254,10 @@ void mdlPower(void) {
 	if (model1()) {
 		model1Power();
 		saveIn = true;
+	} else if (model2()) {
+		model2Power();
+		model2NvramSave(saveData);
+		saveIn = true;
 	}
 }
 
@@ -263,6 +272,15 @@ void mdlRunFrame(void) {
 		model1RunFrame();
 		model1NvramSave(saveData);
 		sound = model1sndRunning() && !model1Stopped();
+	} else if (model2()) {
+		if (saveIn) {
+			model2NvramLoad(saveData);
+			saveIn = false;
+		}
+		applyPads();
+		model2RunFrame();
+		model2NvramSave(saveData);
+		sound = model1sndRunning() && !model2Stopped();
 	}
 	state.frames++;
 	if (sound) {

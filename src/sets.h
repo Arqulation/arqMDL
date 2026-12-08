@@ -14,6 +14,7 @@
 
 enum MdlBoard {
 	MDL_MODEL1 = 1,
+	MDL_MODEL2O,  // the original Model 2 board
 };
 
 // What a set's board has beside the board itself.
@@ -29,6 +30,7 @@ enum {
 enum MdlStepOp {
 	MDL_STEP_REGION,  // a region of `length` bytes, filled with `flags`
 	MDL_STEP_LOAD,    // a file into the last region made
+	MDL_STEP_COPY,    // `length` bytes of region `name` from `crc` to `offset` in the last region made
 	MDL_STEP_ZIP,     // the files after it are a board's own (its I/O board's BIOS): looked for in that
 	                  // board's zip too, mdlDeviceZips[region], whose name's CRC-32 is `name`
 };

@@ -31,6 +31,7 @@
 
 #include "mdl.h"
 #include "model1.h"
+#include "model2.h"
 #include "model1io.h"
 #include "model1snd.h"
 #include "model1video.h"
@@ -269,8 +270,10 @@ int main(int argc, char** argv) {
 		}
 		if (f == traceStart) {
 			model1Trace(trace);
+			model2Trace(trace);
 			model1ioTrace(ioTrace);
 			model1TraceTgp(tgpTrace);
+			model2TraceTgp(tgpTrace);
 			model1sndTrace(sndTrace);
 		}
 		mdlRunFrame();
@@ -291,7 +294,23 @@ int main(int argc, char** argv) {
 		if (pictures) {
 			printf("every picture: %08x\n", everyPicture);
 		}
+		if (model2Active) {
+			const struct Model2Counts* c = &model2Counts;
+			printf("i960: at %08x; TGP FIFO: %llu empty reads, %llu full writes; %llu bytes to the sound board, %llu "
+				"words to the geometrizer; %llu unmapped accesses (last %08x)\n", c->pc,
+				(unsigned long long) c->fifoEmptyReads, (unsigned long long) c->fifoFullWrites,
+				(unsigned long long) c->soundBytes, (unsigned long long) c->geoWords, (unsigned long long) c->unmapped,
+				c->unmappedAt);
+			printf("TGP: %llu cycles run, %llu halted; i960 halted %llu cycles\n", (unsigned long long) c->tgpCycles,
+				(unsigned long long) c->tgpHalted, (unsigned long long) c->i960Halted);
+			printf("I/O board: %llu Z80 instructions\n", (unsigned long long) model1ioInstructions);
+			printf("sound board: %llu 68000 instructions\n", (unsigned long long) model1sndInstructions);
+			if (c->fatal || *c->fatalText) {
+				printf("i960 stopped: %s\n", c->fatalText);
+			}
+		}
 		const struct Model1Counts* c = &model1Counts;
+		if (!model2Active) {
 		printf("V60: %llu instructions, at %08x; coprocessor FIFO: %llu empty reads, %llu full writes; %llu bytes "
 			"to the sound board\n", (unsigned long long) c->instructions, c->pc, (unsigned long long) c->fifoEmptyReads,
 			(unsigned long long) c->fifoFullWrites, (unsigned long long) c->soundBytes);
@@ -306,14 +325,17 @@ int main(int argc, char** argv) {
 		if (c->fatal) {
 			printf("V60 stopped: %s", c->fatalText);
 		}
+		}
 		if (shotPath && !writeShot(shotPath)) {
 			fprintf(stderr, "mdlrun: %s couldn't be written\n", shotPath);
 			return 1;
 		}
 	}
 	model1Trace(NULL);
+	model2Trace(NULL);
 	model1ioTrace(NULL);
 	model1TraceTgp(NULL);
+	model2TraceTgp(NULL);
 	model1sndTrace(NULL);
 	if (savePath && mdlSaveSize()) {
 		FILE* f = fopen(savePath, "wb");

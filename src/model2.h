@@ -1,0 +1,65 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// The original Model 2 board: its i960, its memory map, interrupts and timers, the TGP (an MB86234) with
+// its FIFOs, and Model 1's I/O and sound boards, which it carries. No picture yet: the geometrizer and the
+// polygons come next (docs/ROADMAP.md).
+
+#ifndef ARQ_MDL_MODEL2_H
+#define ARQ_MDL_MODEL2_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+enum {
+	M2_UNIT_HZ = 400000000,  // the board's time: every clock on it is a whole number of these
+	M2_I960_UNITS = 16,      // 25 MHz
+	M2_SUB_UNITS = 5,        // Model 1's I/O and sound boards count in 80 MHz units
+	M2_FINE_PER_UNIT = 25000000,  // the TGP's cycle in 1/M2_FINE_PER_UNIT of a unit (100 as)
+	M2_TGP_FINE = 599999988,      // 50 MHz / 3 as MAME's scheduler has it: 59,999,998,800 as
+	M2_EDGE_UNITS = 400,          // the serial link's 500 kHz clock changes every microsecond
+	M2_LINE_TICKS = 656,
+	M2_LINE_UNITS = M2_LINE_TICKS * 25,  // 16 MHz pixels
+	M2_LINES = 424,
+	M2_VBLANK_LINE = 384,
+};
+
+void model2Power(void);
+void model2RunFrame(void);
+bool model2Stopped(void);
+
+// For Model 1's I/O and sound boards, in their 80 MHz units (model1.c sends theirs here).
+void model2SyncTo(uint64_t time);
+void model2SyncEvents(uint64_t time);
+void model2Rxd(int state);
+
+enum { M2_NVRAM_BYTES = 0x4000 + 128 };
+void model2NvramSave(uint8_t* data);
+void model2NvramLoad(const uint8_t* data);
+
+void model2Trace(FILE* file);
+void model2TraceTgp(FILE* file);
+
+// The board running now (set by model2Power, cleared by model1Power).
+extern bool model2Active;
+
+struct Model2Counts {
+	uint64_t instructions;
+	uint32_t pc;               // the i960's at the end of the last field
+	uint64_t fifoEmptyReads;   // the i960 read the TGP's empty output FIFO
+	uint64_t fifoFullWrites;   // the i960 wrote its full input FIFO
+	uint64_t tgpCycles;        // the TGP's cycles run
+	uint64_t tgpHalted;        // and let pass while it was halted
+	uint64_t i960Halted;       // the i960's cycles let pass while it was halted
+	uint64_t soundBytes;       // bytes the i960 wrote to the link
+	uint64_t geoWords;         // words the i960 gave the geometrizer
+	uint64_t unmapped;         // accesses to nothing
+	uint32_t unmappedAt;       // the last of them
+	uint64_t fatal;
+	char fatalText[160];
+};
+extern struct Model2Counts model2Counts;
+
+#endif

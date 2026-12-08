@@ -10,7 +10,8 @@
 # Each "T" line is the V60's PC, PSW, R0 to R31 and clocks so far before an instruction; each "Z" line
 # the I/O board's Z80's PC, AF, BC, DE, HL, IX, IY, SP and clocks so far; each "G" line the TGP's PC, ST,
 # A, B, D, P, B0, B1, X0, X1, I0, I1, C0, C1, R and cycles so far; each "S" line the sound board's 68000's
-# PC, SR, D0 to D7, A0 to A7 and clocks so far. The PC, the V60's PSW, the 68000's SR and the clocks
+# PC, SR, D0 to D7, A0 to A7 and clocks so far; each "I" line Model 2's i960's IP, AC, PC (its process
+# controls), its 32 registers and cycles so far. The PC, the V60's PSW, the 68000's SR and the clocks
 # must agree from the first line (the clocks where both traces have them). A register is only compared
 # once both traces have held the same value in it (so what each processor held at reset, which the
 # program then sets, doesn't count). -a aligns the traces first, by skipping the lines of one until one
@@ -27,7 +28,9 @@ V60 = (["PC", "PSW"] + ["R%d" % r for r in range(29)] + ["AP", "FP", "SP", "cloc
 Z80 = (["PC", "AF", "BC", "DE", "HL", "IX", "IY", "SP", "clock"], (0, 8))
 TGP = (["PC", "ST", "A", "B", "D", "P", "B0", "B1", "X0", "X1", "I0", "I1", "C0", "C1", "R", "clock"], (0, 15))
 M68K = (["PC", "SR"] + ["D%d" % r for r in range(8)] + ["A%d" % r for r in range(8)] + ["clock"], (0, 1, 18))
-KINDS = ("T ", "Z ", "G ", "S ")
+I960 = (["IP", "AC", "PC", "PFP", "SP", "RIP"] + ["R%d" % r for r in range(3, 16)] + ["G%d" % r for r in range(15)] + ["FP", "clock"],
+	(0, 1, 2, 35))
+KINDS = ("T ", "Z ", "G ", "S ", "I ")
 
 
 def mame_lines(path):
@@ -89,6 +92,8 @@ def main():
 		NAMES, strict = TGP
 	elif any(line.startswith("S ") for line in first):
 		NAMES, strict = M68K
+	elif any(line.startswith("I ") for line in first):
+		NAMES, strict = I960
 	def lines(ours):
 		got = our_lines(args[1]) if ours else mame_lines(args[0])
 		if no_ov and NAMES is V60[0]:

@@ -29,9 +29,11 @@ import re
 import sys
 import zlib
 
-# The drivers read, with the board each one's sets run on.
+# The drivers read, with the board each one's sets run on and the MAME classes (a pattern) of the sets
+# taken from it.
 DRIVERS = [
-	("src/mame/sega/model1.cpp", "MDL_MODEL1"),
+	("src/mame/sega/model1.cpp", "MDL_MODEL1", r"\w+"),
+	("src/mame/sega/model2.cpp", "MDL_MODEL2O", r"model2o(_\w+)?_state"),
 ]
 
 # Header files whose #define'd region names the drivers use.
@@ -71,7 +73,8 @@ CONTROLS = [
 	(r"IPT_PEDAL2", "MDL_CTL_PEDAL2"),
 ]
 ANALOG_CONTROLS = ("MDL_CTL_STICK_X", "MDL_CTL_STICK_Y", "MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2")
-IGNORED = ("IPT_UNUSED", "IPT_UNKNOWN", "PORT_DIPNAME", "PORT_DIPUNUSED_DIPLOC", "PORT_DIPUNUSED", "PORT_SERVICE_DIPLOC")
+# IPT_CUSTOM: bits a set's driver works out (Model 2's gearbox, from its gear buttons), left for later.
+IGNORED = ("IPT_UNUSED", "IPT_UNKNOWN", "IPT_CUSTOM", "PORT_DIPNAME", "PORT_DIPUNUSED_DIPLOC", "PORT_DIPUNUSED", "PORT_SERVICE_DIPLOC")
 
 
 def fail(message):
@@ -230,7 +233,7 @@ class Driver:
 		self.games = []
 		for m in re.finditer(r"^GAMEL?\s*\((.*)\)\s*$", self.text, re.M):
 			a = split_args(m.group(1))
-			self.games.append({"name": a[1], "parent": a[2], "machine": a[3], "input": a[4], "flags": a[10]})
+			self.games.append({"name": a[1], "parent": a[2], "machine": a[3], "input": a[4], "class": a[5], "flags": a[10]})
 
 	def config_text(self, name, seen=None):
 		# A machine configuration with the configurations it starts from.
@@ -300,6 +303,14 @@ class Driver:
 				port[-1][4] = number(args[1], self.defines)
 		return ports
 
+	@staticmethod
+	def stick_rest(kind, v, low, high):
+		# MAME scales a stick whose default is an end of its range over the whole range (its "single
+		# scale"), so that it rests in the middle of it, not at its default.
+		if kind not in PEDALS and v in (low, high):
+			return (low + high + 1) // 2
+		return v
+
 	def resting(self, ports, tag):
 		# What a port reads with nothing pressed or moved, as MAME reads it.
 		if tag not in ports:
@@ -311,7 +322,7 @@ class Driver:
 				full = mask >> shift
 				low = 0 if low is None else low
 				high = full if high is None else high
-				v = low if kind in PEDALS else default >> shift
+				v = low if kind in PEDALS else self.stick_rest(kind, default >> shift, low, high)
 				# MAME reverses an axis about its default: one that rests at an end of its range (a
 				# pedal) rests at the other end, and one that rests between them (a stick) stays put.
 				if reverse and (kind in PEDALS or v in (low, high)):
@@ -371,7 +382,8 @@ class Driver:
 					if not name and ctl in ("MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2"):
 						name = tag.capitalize()
 					controls.append((ctl, player, number_, i, 0, 0, 0 if low is None else low, full if high is None else high,
-						default >> shift, reverse, name))
+						self.stick_rest(kind, default >> shift, 0 if low is None else low, full if high is None else high),
+						reverse, name))
 				else:
 					for b in range(8):
 						if mask >> b & 1:
@@ -417,9 +429,10 @@ class Driver:
 		out = []
 		last = None
 		region = None
+		bios = {}
 
 		def walk(text):
-			nonlocal last, region
+			nonlocal last, region, bios
 			for name, args in calls(text):
 				if args is None:
 					if name in self.macros:
@@ -447,6 +460,29 @@ class Driver:
 					if last is None:
 						fail(game + ": ROM_RELOAD with no ROM before it")
 					out.append(("MDL_STEP_LOAD", regions.index(region), last[0], last[1], number(args[0], self.defines), number(args[1], self.defines), last[3], last[4], last[5] + ["MDL_ROM_RELOAD"]))
+				elif name == "ROM_COPY":
+					# A part of a region copied into the region being made.
+					source = string(args[0], self.defines)
+					if region is None or source not in regions:
+						fail(game + ": ROM_COPY from a region not made yet")
+					out.append(("MDL_STEP_COPY", regions.index(region), regions.index(source), number(args[1], self.defines),
+						number(args[2], self.defines), number(args[3], self.defines), 0, 0, []))
+				elif name == "ROM_DEFAULT_BIOS":
+					bios["default"] = string(args[0], self.defines)
+				elif name == "ROM_SYSTEM_BIOS":
+					bios[number(args[0], self.defines)] = string(args[1], self.defines)
+				elif name == "ROMX_LOAD":
+					# Only the default BIOS's files (a drive board's ROM, in Model 2's sets).
+					m = re.search(r"ROM_BIOS\(\s*(\d+)\s*\)", args[4])
+					if m and bios.get(int(m.group(1))) != bios.get("default", bios.get(0)):
+						continue
+					group, skip, swap = 1, 0, False
+					if "ROM_GROUPWORD" in args[4] or "ROM_SKIP" in args[4] or "ROM_REVERSE" in args[4]:
+						fail(game + ": a ROMX_LOAD with flags mksets.py doesn't read")
+					crc, nodump, bad = hashes(args[3])
+					flags = (["MDL_ROM_NODUMP"] if nodump else []) + (["MDL_ROM_BADDUMP"] if bad else [])
+					last = (string(args[0], self.defines), crc or 0, number(args[2], self.defines), group, skip, flags)
+					out.append(("MDL_STEP_LOAD", regions.index(region), last[0], last[1], number(args[1], self.defines), last[2], group, skip, flags))
 				elif name in ("ROM_START", "ROM_END"):
 					pass
 				else:
@@ -512,9 +548,11 @@ def main():
 	sets = []
 	steps = []
 	controls = []
-	for path, board in DRIVERS:
+	for path, board, classes in DRIVERS:
 		d = Driver(root, path, board, defines)
 		for g in d.games:
+			if not re.fullmatch(classes, g["class"]):
+				continue
 			first = len(steps)
 			steps += d.steps(g["name"], regions)
 			device = d.device(g)
@@ -542,7 +580,7 @@ def main():
 		hashes_seen[s["hash"]] = True
 
 	w = sys.stdout.write
-	w("// Made by tools/mksets.py from MAME 0.289's ROM lists (%s); don't edit it by hand.\n" % ", ".join(p for p, _ in DRIVERS))
+	w("// Made by tools/mksets.py from MAME 0.289's ROM lists (%s); don't edit it by hand.\n" % ", ".join(p for p, _, _ in DRIVERS))
 	w("// Sets and files are known by the CRC-32 of their names, not by the names.\n\n")
 	w("enum MdlRegion {\n")
 	for i, r in enumerate(regions):
@@ -563,6 +601,8 @@ def main():
 		op, region, name, crc, offset, length, group, skip, extra = s
 		if op == "MDL_STEP_ZIP":
 			w("\t{ %s, %d, 0x%08x, 0, 0, 0, 0, 0, 0 },\n" % (op, region, zlib.crc32(name.lower().encode())))
+		elif op == "MDL_STEP_COPY":
+			w("\t{ %s, %d, %d, 0x%x, 0x%x, 0x%x, 0, 0, 0 },\n" % (op, region, name, crc, offset, length))
 		elif op == "MDL_STEP_REGION":
 			w("\t{ %s, %d, 0, 0, 0, 0x%x, 0, 0, 0x%02x },\n" % (op, region, length, extra))
 		else:

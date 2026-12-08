@@ -67,9 +67,12 @@ Next, in this order (the original board and 2A first):
    Intel's manual (`tests/i960test.c`) and checked against MAME's own i960 in lockstep on random code
    on an original Model 2 board (`tools/i960fuzz.*`, a test program only), each difference settled
    (`docs/OPEN-QUESTIONS.md`).
-2. The original board's memory map, interrupts and timers, the i960's FIFOs to the MB86234 (the
-   MB86233 port's other variant in MAME), Model 1's sound and I/O boards, traced against MAME 0.285
-   until a set waits for its geometry.
+2. In progress: the original board's memory map, interrupts and timers, the i960's FIFOs to the
+   MB86234 (the MB86233 port's other variant in MAME), Model 1's sound and I/O boards, traced against
+   MAME 0.285 until a set waits for its geometry (`src/model2.c`). The i960 agrees with MAME, clocks
+   included, for the first frames of the original board's sets; later, after a wait on the TGP, it
+   is a cycle late (`docs/OPEN-QUESTIONS.md`), and without the clocks it agrees for as long as traced.
+   The geometrizer only takes its words so far.
 3. The textured polygons (MAME 0.289's `model2_v.cpp` and `model2rd.ipp`) over the tile layers Model 1
    already draws.
 4. 2A-CRX: its 68000 and SCSP sound board and the 315-5649 I/O chip; the 315-5881 and 315-5838

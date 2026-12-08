@@ -18,7 +18,7 @@ add_subdirectory(arqulators)
 # The machine: a set's loading (src/sets.c, with the table tools/mksets.py makes in src/sets.inc) and
 # the boards. miniz reads the zips (Arqulators builds it with libchdr); the I/O board's and the digital
 # sound board's Z80s, the sound board's 68000 and its YM3438 are Arqulators' (cpu/z80, cpu/m68k, snd/opn).
-add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model1io.c src/model1video.c src/model1snd.c
+add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model1snd.c
 	src/dsb.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
 # The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
 set_source_files_properties(src/model1video.c PROPERTIES COMPILE_OPTIONS -fwrapv)

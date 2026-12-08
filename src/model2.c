@@ -1,0 +1,1517 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * The memory map, interrupts, timers and coprocessor interface follow MAME 0.289's model2.cpp and
+ * m2comm.cpp (BSD-3-Clause, copyright R. Belmont, Olivier Galibert, ElSemi, Angelo Salese and others),
+ * the FIFOs its gen_fifo.cpp (copyright Olivier Galibert) and the scheduling its emu/schedule.cpp
+ * (copyright Aaron Giles); see LICENSES/BSD-3-Clause-MAME.txt. */
+
+// The original Model 2 board, run as MAME 0.289 runs it, so that a trace of it can be compared with
+// MAME's instruction for instruction (tools/tracecmp.py). Where Sega's board is known to do otherwise
+// (docs/OPEN-QUESTIONS.md), that is noted where it falls.
+//
+// It is Model 1's board in its parts and its schedule (model1.c): the main processor (here the i960) and
+// the TGP (here an MB86234, a 50 MHz MB86233) take a slice in turn up to the board's next event, the I/O
+// board's Z80 and the sound board's 68000 (both Model 1's) lead them an instruction at a time, and the
+// FIFOs between the main processor and the TGP stall and halt each side as MAME's do.
+
+#include "model2.h"
+#include "i8251.h"
+#include "inline.h"
+#include "model1io.h"
+#include "model1snd.h"
+
+#include "cpu/i960/i960.h"
+#include "cpu/mb86233/mb86233.h"
+#include "mdl.h"
+
+#include <setjmp.h>
+#include <string.h>
+
+struct Model2Counts model2Counts;
+bool model2Active;
+
+#define NEVER_AT UINT64_MAX
+
+// A change to a processor's halt line, made when the board next syncs (MAME's synced input line).
+struct HaltLine {
+	uint64_t at;
+	bool state;
+};
+
+// One of the 8-word FIFOs between the i960 and the TGP (MAME's generic_fifo_u32_device, as model2.cpp
+// sets them up): as Model 1's, but half as deep.
+enum { FIFO_DEPTH = 8 };
+struct Fifo {
+	uint32_t data[FIFO_DEPTH];
+	uint32_t extra[FIFO_DEPTH];  // pushed while it was full
+	uint8_t head, count, extraCount;
+	bool emptyTriggered, fullTriggered;
+	uint64_t syncEmptyAt, syncFullAt;
+};
+
+// The i960's interrupt lines' changes waiting for a sync: each the line (bits 1-2) and its state (bit 0).
+enum { IRQ_QUEUE = 64 };
+
+// The board's state: no pointers, so that a save state is a copy of it.
+static struct {
+	struct I960 cpu;
+
+	uint8_t workRam[0x100000];   // 0x500000
+	uint8_t lowRam[0x20000];     // 0x200000 (the original board's own)
+	uint8_t bufferRam[0x20000];  // 0x900000: the geometrizer's buffer, which the TGP sees too
+	uint8_t backup[0x10000];     // 0x1d00000 (0x4000 used), battery-backed
+	uint8_t tile[0x10000];       // 0x1000000: the System 24 tile layers' RAM
+	uint8_t chars[0x80000];      // 0x1080000: their characters
+	uint8_t palette[0x10000];    // 0x1800000 (0x4000 used)
+	uint8_t colorXlat[0x10000];  // 0x1810000 (0xc000 used)
+	uint8_t luma[0x8000];        // 0x12800000, a byte in each word
+	uint8_t texture[2][0x200000];  // 0x12000000 and 0x12400000
+	uint8_t frameBuffer[2][0x80000];  // 0x11600000 and 0x11680000
+	uint8_t dpram[0x800];        // 0x1c00000: the RAM shared with the I/O board
+	uint8_t comm[0x4000];        // 0x1a00000: the link board's shared RAM (no link board behind it)
+	uint8_t commCn, commFg;
+	uint32_t cpuCtl[0x38 / 4];   // 0xe00000: the bus's wait states (kept, not acted on, as in MAME)
+	uint32_t zclip;
+	uint16_t xhout, xvout;       // the tile chip's sync registers
+	uint8_t renderTest, renderMode, renderUnk;
+	uint32_t videoControl;
+
+	// The geometrizer's side, as far as MAME's model2.cpp has it: where the i960's words go in the buffer
+	// and its program's upload.
+	uint32_t geoWriteStart, geoReadStart, geoCtl, geoCnt;
+
+	// The TGP: its program (uploaded by the i960), its two banks of RAM, the bank of the buffer or data
+	// ROM its external bus sees, its lookups in the table ROM, and the FIFOs, i960 to TGP (in) and back.
+	struct MB86233 tgp;
+	uint32_t tgpProgram[0x1000];
+	uint32_t tgpRam[0x400];
+	uint32_t tgpBank;
+	uint32_t sincosBase, invBase, isqrtBase, atanBase[4];
+	uint32_t coproCtl, coproCnt;
+	struct Fifo fifoIn, fifoOut;
+
+	// Interrupts: those requested and those enabled (a write to the enables takes 80 ns: MAME's
+	// irq_mask_delayed_update), and the four timers, which count down at 25 MHz.
+	uint32_t intReq, intEna, intEnaNext;
+	uint64_t intEnaAt;
+	uint32_t timerVal[4], timerOrig[4];
+	uint64_t timerStart[4], timerAt[4];
+	bool timerRun[4];
+
+	struct I8251 uart;
+
+	// Time, in M2_UNIT_HZ units: as model1.c keeps it.
+	uint64_t time, cpuAt;
+	bool eventsWaiting;
+	uint64_t i960Total, tgpTotal;
+	uint64_t tgpResetAt;  // tgpTotal at the TGP's last reset, which MAME's count of its cycles starts from
+	bool i960Halted, tgpHalted, tgpResetDue;
+	struct HaltLine i960Halt, tgpHalt;
+	uint64_t irqSyncAt;
+	uint8_t irqQueue[IRQ_QUEUE], irqQueued;
+	uint64_t lineAt, edgeAt;
+	int line;
+	uint64_t frame, frameNum;
+	bool blankEnds;
+	bool stopped;
+} m2;
+
+#define i960 (m2.cpu)
+#define tgp (m2.tgp)
+
+// ---- What is read from the set at power-on (not state)
+
+static const uint8_t* mainRom;      // 2 MB
+static const uint8_t* mainData;     // 32 MB
+static uint32_t mainDataSize;
+static const uint8_t* coproData;
+static uint32_t coproDataWords;
+static uint32_t tgpTables[0x10000];
+
+static inline uint32_t le32(const uint8_t* p) {
+	uint32_t v;
+	memcpy(&v, p, 4);
+	return v;
+}
+
+// ---- The memory map: 64 KB pages over the i960's 4 GB, as model1.c's over the V60's 16 MB. A page that
+// is memory points at it (reads, writes or both); the others go to the board's registers.
+
+enum { PAGE_SHIFT = 16, PAGES = 1 << (32 - PAGE_SHIFT) };
+static const uint8_t* readPage[PAGES];
+static uint8_t* writePage[PAGES];
+static uint8_t burstPage[PAGES];  // MAME's BURST flag: a load of several words goes from word to word
+
+static void mapRead(uint32_t at, uint32_t size, const uint8_t* data) {
+	for (uint32_t p = 0; p < size >> PAGE_SHIFT; p++) {
+		readPage[(at >> PAGE_SHIFT) + p] = data + ((size_t) p << PAGE_SHIFT);
+		burstPage[(at >> PAGE_SHIFT) + p] = 1;
+	}
+}
+
+static void mapRam(uint32_t at, uint32_t size, uint8_t* data) {
+	mapRead(at, size, data);
+	for (uint32_t p = 0; p < size >> PAGE_SHIFT; p++) {
+		writePage[(at >> PAGE_SHIFT) + p] = data + ((size_t) p << PAGE_SHIFT);
+	}
+}
+
+static void mapMemory(void) {
+	memset(readPage, 0, sizeof(readPage));
+	memset(writePage, 0, sizeof(writePage));
+	memset(burstPage, 0, sizeof(burstPage));
+	mapRead(0x000000, 0x200000, mainRom);  // writes go nowhere (MAME's nopw)
+	mapRam(0x200000, 0x20000, m2.lowRam);
+	mapRead(0x220000, 0x20000, mainRom + 0x20000);
+	mapRam(0x500000, 0x100000, m2.workRam);
+	for (uint32_t m = 0; m < 0x80000; m += 0x20000) {
+		mapRam(0x900000 + m, 0x20000, m2.bufferRam);
+	}
+	for (uint32_t m = 0; m < 4; m++) {
+		uint32_t const mirror = (m & 1 ? 0x10000 : 0) | (m & 2 ? 0x100000 : 0);
+		mapRam(0x1000000 + mirror, 0x10000, m2.tile);
+	}
+	mapRam(0x1080000, 0x80000, m2.chars);
+	mapRam(0x1180000, 0x80000, m2.chars);
+	// Partly used pages: read straight (the unused part stays 0, as nothing writes it), written through
+	// the registers.
+	mapRead(0x1800000, 0x10000, m2.palette);
+	mapRead(0x1810000, 0x10000, m2.colorXlat);
+	mapRead(0x1d00000, 0x10000, m2.backup);
+	mapRead(0x2000000, 0x2000000, mainData);
+	mapRead(0x6000000, 0x1000000, mainData + 0x1000000);
+	mapRam(0x11600000, 0x80000, m2.frameBuffer[0]);
+	mapRam(0x11680000, 0x80000, m2.frameBuffer[1]);
+	for (int t = 0; t < 2; t++) {
+		// Read as RAM; a write puts its low half in half of a word (MAME's tex0_w and tex1_w).
+		mapRead(0x12000000 + 0x400000 * (uint32_t) t, 0x200000, m2.texture[t]);
+		mapRead(0x12200000 + 0x400000 * (uint32_t) t, 0x200000, m2.texture[t]);
+	}
+	// What MAME's map leaves without BURST in pages that are otherwise registers: these are FIFOs or
+	// registers, so a load of several words reads the same address again (burstAt).
+	burstPage[0x1800000 >> PAGE_SHIFT] = burstPage[0x1810000 >> PAGE_SHIFT] = 1;
+	burstPage[0x1d00000 >> PAGE_SHIFT] = 1;
+	burstPage[0x1a00000 >> PAGE_SHIFT] = burstPage[0x1a10000 >> PAGE_SHIFT] = 1;
+	burstPage[0x12800000 >> PAGE_SHIFT] = burstPage[0x12810000 >> PAGE_SHIFT] = 1;
+}
+
+// Within a page, MAME's BURST flag is per range.
+static bool burstAt(uint32_t a) {
+	if (!burstPage[a >> PAGE_SHIFT]) {
+		switch (a >> PAGE_SHIFT) {
+		case 0x80:
+			return a >= 0x804000;  // the geometrizer's program port, not its registers
+		case 0x88:
+			return a < 0x884000;   // the function port, not the FIFO
+		case 0x101:
+		case 0x111:
+			return false;
+		case 0x102:
+		case 0x112:
+			return a < 0x1020004;  // ABSEL
+		}
+		return false;
+	}
+	switch (a >> PAGE_SHIFT) {
+	case 0x181:
+		return a < 0x181c000;  // not the z-clip register
+	case 0x1a0:
+	case 0x1a1:
+		return (a & 0xffff) < 0x4000;  // not the link board's registers
+	}
+	return true;
+}
+
+// ---- The board's time (model1.c's, in M2_UNIT_HZ units)
+
+enum { RUN_NONE, RUN_I960, RUN_TGP };
+static int running;
+static int32_t runCycles;
+static uint64_t headAt;
+static uint64_t rareAt;
+static bool rareStale = true;
+static uint64_t tgpPassTo;
+
+static inline void rareChanged(void) {
+	rareStale = true;
+}
+
+// The TGP's time after n cycles, in units, rounded down (n cycles are 24n units less 12n/25,000,000).
+static inline uint64_t tgpUnits(uint64_t n) {
+	return 24 * n - (12 * n + M2_FINE_PER_UNIT - 1) / M2_FINE_PER_UNIT;
+}
+
+static inline int64_t tgpFineTo(uint64_t time, uint64_t n) {
+	return ((int64_t) time - (int64_t) (24 * n)) * M2_FINE_PER_UNIT + (int64_t) (12 * n);
+}
+
+static uint64_t nowAt(void) {
+	switch (running) {
+	case RUN_I960:
+		return (m2.i960Total + (uint64_t) (int64_t) (runCycles - i960.icount)) * M2_I960_UNITS;
+	case RUN_TGP:
+		return tgpUnits(m2.tgpTotal + (uint64_t) (int64_t) (runCycles - tgp.icount));
+	}
+	return m2.time;
+}
+
+static uint64_t syncNow(void) {
+	uint64_t const now = nowAt();
+	if (now < headAt) {
+		headAt = now;
+		switch (running) {
+		case RUN_I960:
+			runCycles -= i960.icount;
+			i960.icount = 0;
+			break;
+		case RUN_TGP:
+			runCycles -= tgp.icount;
+			tgp.icount = 0;
+			break;
+		}
+	}
+	return now;
+}
+
+static void haltLine(struct HaltLine* line, bool state) {
+	if (line->at == NEVER_AT) {
+		line->at = syncNow();
+		rareChanged();
+	}
+	line->state = state;
+}
+
+// ---- The FIFOs (model1.c's)
+
+static void i960StallNow(void);
+static inline void mb86233Stall(void);
+
+static void fifoReset(struct Fifo* f) {
+	memset(f, 0, sizeof(*f));
+	f->syncEmptyAt = f->syncFullAt = NEVER_AT;
+	rareChanged();
+}
+
+static uint32_t fifoPop(struct Fifo* f, bool readerIsI960, struct HaltLine* writer) {
+	if (!f->count) {
+		f->syncEmptyAt = syncNow();
+		rareChanged();
+		if (readerIsI960) {
+			model2Counts.fifoEmptyReads++;
+			i960StallNow();
+		} else {
+			mb86233Stall();
+		}
+		return 0;
+	}
+	uint32_t const v = f->data[f->head];
+	f->head = (f->head + 1) % FIFO_DEPTH;
+	f->count--;
+	if (f->extraCount) {
+		f->data[(f->head + f->count) % FIFO_DEPTH] = f->extra[0];
+		f->count++;
+		f->extraCount--;
+		memmove(f->extra, f->extra + 1, f->extraCount * sizeof(*f->extra));
+		if (!f->extraCount && f->fullTriggered) {
+			f->fullTriggered = false;
+			haltLine(writer, false);
+		}
+	}
+	return v;
+}
+
+static void fifoPush(struct Fifo* f, uint32_t v, bool writerIsI960, struct HaltLine* reader) {
+	if (f->extraCount || f->count == FIFO_DEPTH) {
+		if (writerIsI960) {
+			model2Counts.fifoFullWrites++;
+		}
+		if (f->extraCount < FIFO_DEPTH) {
+			f->extra[f->extraCount++] = v;
+		}
+		if (f->extraCount == 1) {
+			f->syncFullAt = syncNow();
+			rareChanged();
+		}
+		return;
+	}
+	f->data[(f->head + f->count) % FIFO_DEPTH] = v;
+	f->count++;
+	if (f->emptyTriggered) {
+		f->emptyTriggered = false;
+		haltLine(reader, false);
+	}
+}
+
+static void fifoSyncEmpty(struct Fifo* f, struct HaltLine* reader) {
+	f->syncEmptyAt = NEVER_AT;
+	rareChanged();
+	if (!f->count && !f->emptyTriggered) {
+		f->emptyTriggered = true;
+		haltLine(reader, true);
+	}
+}
+
+static void fifoSyncFull(struct Fifo* f, struct HaltLine* writer) {
+	f->syncFullAt = NEVER_AT;
+	rareChanged();
+	while (f->extraCount && f->count < FIFO_DEPTH) {
+		f->data[(f->head + f->count) % FIFO_DEPTH] = f->extra[0];
+		f->count++;
+		f->extraCount--;
+		memmove(f->extra, f->extra + 1, f->extraCount * sizeof(*f->extra));
+	}
+	if (f->extraCount && !f->fullTriggered) {
+		f->fullTriggered = true;
+		haltLine(writer, true);
+	}
+}
+
+// ---- Interrupts (MAME's irq_update, irq_ack_w, irq_enable_w): bit 0 the vertical blank, 2 to 5 the
+// timers, 10 the link. The i960's line 0 is bit 0, line 1 bit 1, line 2 bits 2 to 9, line 3 bits 10 and
+// 11. Each line is set on every update, changed or not, and each setting waits for the sync it asks for,
+// as MAME's set_input_line queues them (model1.c's irqLine).
+
+static void i960SetInput(int irqline, int state);
+
+static void irqLine(int line, int state) {
+	uint8_t const event = (uint8_t) (line << 1 | state);
+	if (running == RUN_I960 || m2.irqQueued) {
+		if (m2.irqQueued < IRQ_QUEUE) {
+			m2.irqQueue[m2.irqQueued++] = event;
+		}
+	} else {
+		i960SetInput(line, state);
+	}
+	if (m2.irqSyncAt == NEVER_AT) {
+		m2.irqSyncAt = syncNow();
+		rareChanged();
+	}
+}
+
+static void irqUpdate(void) {
+	irqLine(0, (m2.intReq & 0x001) != 0);
+	irqLine(1, (m2.intReq & 0x002) != 0);
+	irqLine(2, (m2.intReq & 0x3fc) != 0);
+	irqLine(3, (m2.intReq & 0xc00) != 0);
+}
+
+static void irqRequest(uint32_t bit) {
+	if (m2.intEna & bit) {
+		m2.intReq |= bit;
+		irqUpdate();
+	}
+}
+
+// ---- The serial link to Model 1's sound board (MAME's i8251 and sound_ready_w)
+
+static void soundReady(void) {
+	if (i8251TxReady(&m2.uart) || i8251RxReady(&m2.uart)) {
+		irqRequest(1u << 10);
+	}
+}
+
+static void uartReadyLine(int state) {
+	(void) state;
+	soundReady();
+}
+
+static void uartTxd(int state) {
+	model1sndRxd(state);
+}
+
+void model2Rxd(int state) {
+	i8251WriteRxd(&m2.uart, state);
+}
+
+// ---- The timers (MAME's timers_r, timers_w, model2_timer_cb): a write starts a count down from the value
+// written, at 25 MHz, which ends (once) with an interrupt, if enabled then, and a value of 0xfffff.
+
+static uint32_t timerRead(int i) {
+	if (m2.timerRun[i]) {
+		uint64_t const elapsed = nowAt() - m2.timerStart[i];
+		m2.timerVal[i] = m2.timerOrig[i] - (uint32_t) (elapsed / M2_I960_UNITS);
+	}
+	return m2.timerVal[i];
+}
+
+static void timerWrite(int i, uint32_t data, uint32_t mask) {
+	m2.timerVal[i] = (m2.timerVal[i] & ~mask) | (data & mask);
+	m2.timerOrig[i] = m2.timerVal[i];
+	m2.timerStart[i] = nowAt();
+	m2.timerAt[i] = m2.timerStart[i] + (uint64_t) m2.timerOrig[i] * M2_I960_UNITS;
+	m2.timerRun[i] = true;
+	rareChanged();
+}
+
+// ---- The TGP's side (MAME's copro_* for model2_tgp_state)
+
+static inline void tgpHaltNow(bool state) {
+	haltLine(&m2.tgpHalt, state);
+}
+
+// The i960 starts an upload of the TGP's program (bit 31 set, the TGP halted) or ends it (bit 31 clear:
+// the TGP let go and reset), when only bit 31 changes.
+static void coproCtlWrite(uint32_t data, uint32_t mask) {
+	if ((data ^ m2.coproCtl) == 0x80000000) {
+		if (data & 0x80000000) {
+			m2.coproCnt = 0;
+			tgpHaltNow(true);
+		} else {
+			tgpHaltNow(false);
+			m2.tgpResetDue = true;
+		}
+	}
+	m2.coproCtl = (m2.coproCtl & ~mask) | (data & mask);
+}
+
+static void coproFifoWrite(uint32_t data) {
+	if (m2.coproCtl & 0x80000000) {
+		m2.tgpProgram[m2.coproCnt & 0xfff] = data;
+		m2.coproCnt++;
+	} else {
+		fifoPush(&m2.fifoIn, data, true, &m2.tgpHalt);
+	}
+}
+
+static uint32_t sincosRead(uint32_t offset) {
+	uint32_t const ang = m2.sincosBase + offset * 0x4000;
+	uint32_t index = ang & 0x3fff;
+	if (ang & 0x4000) {
+		int const i = 0x4000 - (int) index;
+		index = i < 0x3fff ? (uint32_t) i : 0x3fff;
+	}
+	uint32_t result = tgpTables[index];
+	if (ang & 0x8000) {
+		result ^= 0x80000000;
+	}
+	return result;
+}
+
+static uint32_t invRead(uint32_t offset) {
+	uint32_t const index = ((m2.invBase >> 9) & 0x3ffe) | (offset & 1);
+	uint32_t result = tgpTables[index | 0x8000];
+	uint8_t const bexp = (uint8_t) (m2.invBase >> 23);
+	uint8_t const exp = (uint8_t) ((result >> 23) + (0x7f - bexp));
+	result = (result & 0x007fffff) | (uint32_t) exp << 23;
+	if ((m2.invBase & 0x80000000) && offset) {
+		result |= 0x80000000;
+	}
+	return result;
+}
+
+static uint32_t isqrtRead(uint32_t offset) {
+	uint32_t const index = 0x2000 ^ (((m2.isqrtBase >> 10) & 0x3ffe) | (offset & 1));
+	uint32_t result = tgpTables[index | 0xc000];
+	uint8_t const bexp = (uint8_t) ((m2.isqrtBase >> 24) & 0x7f);
+	uint8_t const exp = (uint8_t) ((result >> 23) + (0x3f - bexp));
+	result = (result & 0x807fffff) | (uint32_t) exp << 23;
+	if (!(offset & 1)) {
+		result &= 0x7fffffff;
+	}
+	return result;
+}
+
+static uint32_t atanRead(void) {
+	uint8_t const ie = (uint8_t) (0x88 - (m2.atanBase[3] >> 23));
+	bool const s0 = m2.atanBase[0] & 0x80000000;
+	bool const s1 = m2.atanBase[1] & 0x80000000;
+	bool const s2 = (m2.atanBase[0] & 0x7fffffff) <= (m2.atanBase[1] & 0x7fffffff);
+	uint32_t const im = m2.atanBase[3] & 0x7fffff;
+	uint32_t index = ie <= 0x17 ? (im | 0x800000) >> ie : 0;
+	if (index == 0x4000) {
+		index = 0x3fff;
+	}
+	uint32_t result = tgpTables[(index | 0x4000) & 0xffff];
+	if (s0 ^ s1 ^ s2) {
+		result >>= 16;
+	}
+	if (s2) {
+		result += 0x4000;
+	}
+	if ((s0 && !s2) || (s1 && s2)) {
+		result += 0x8000;
+	}
+	return result & 0xffff;
+}
+
+// Its external bus: the bank of the buffer RAM or the data ROM while one is selected, otherwise the
+// lookups. (MAME puts the bank in a view over the whole bus, set after the lookups in its map.)
+static uint32_t tgpIoRead(uint16_t a) {
+	if (m2.tgpBank & 0xc00000) {
+		uint32_t adr = (m2.tgpBank & 0xff0000) | a;
+		if (adr & 0x800000) {
+			return coproData ? le32(coproData + 4 * (adr & (coproDataWords - 1))) : 0;
+		}
+		if (adr & 0x400000) {
+			return le32(m2.bufferRam + 4 * (adr & 0x7fff));
+		}
+		return 0;
+	}
+	switch (a) {
+	case 0x20:
+	case 0x21:
+	case 0x22:
+	case 0x23:
+		return sincosRead(a - 0x20u);
+	case 0x24:
+	case 0x25:
+	case 0x26:
+	case 0x27:
+		return atanRead();
+	case 0x28:
+	case 0x29:
+		return invRead(a - 0x28u);
+	case 0x2a:
+	case 0x2b:
+		return isqrtRead(a - 0x2au);
+	}
+	return 0;
+}
+
+static void tgpIoWrite(uint16_t a, uint32_t v) {
+	if (m2.tgpBank & 0xc00000) {
+		uint32_t const adr = (m2.tgpBank & 0xff0000) | a;
+		if (adr & 0x400000) {
+			memcpy(m2.bufferRam + 4 * (adr & 0x7fff), &v, 4);
+		}
+		return;
+	}
+	if (a >= 0x20 && a < 0x24) {
+		m2.sincosBase = v;
+	} else if (a >= 0x24 && a < 0x28) {
+		m2.atanBase[a - 0x24] = v;
+		tgp.gpio[0] = (m2.atanBase[0] & 0x7fffffff) <= (m2.atanBase[1] & 0x7fffffff);
+	} else if (a >= 0x28 && a < 0x2a) {
+		m2.invBase = v;
+	} else if (a >= 0x2a && a < 0x2c) {
+		m2.isqrtBase = v;
+	}
+}
+
+static uint32_t tgpRfRead(int r) {
+	if (r == 1) {
+		return fifoPop(&m2.fifoIn, false, &m2.i960Halt);
+	}
+	return 0;
+}
+
+static void tgpRfWrite(int r, uint32_t v) {
+	if (r == 2) {
+		fifoPush(&m2.fifoOut, v, false, &m2.i960Halt);
+	} else if (r == 3) {
+		m2.tgpBank = v;
+	}
+}
+
+static FILE* tgpTraceFile;
+static void tgpTraceLine(void);
+
+#define MB86233_FETCH(a) ((a) < 0x1000 ? m2.tgpProgram[(a)] : 0u)
+#define MB86233_PROGRAM(a) ((a) < 0x1000 ? m2.tgpProgram[(a)] : 0u)
+#define MB86233_DATA_READ(a) ((a) < 0x100 || ((a) >= 0x200 && (a) < 0x400) ? m2.tgpRam[(a)] : 0u)
+#define MB86233_DATA_WRITE(a, v) \
+	do { \
+		if ((a) < 0x100 || ((a) >= 0x200 && (a) < 0x400)) \
+			m2.tgpRam[(a)] = (v); \
+	} while (0)
+#define MB86233_IO_READ(a) tgpIoRead(a)
+#define MB86233_IO_WRITE(a, v) tgpIoWrite((a), (v))
+#define MB86233_RF_READ(a) tgpRfRead(a)
+#define MB86233_RF_WRITE(a, v) tgpRfWrite((a), (v))
+#define MB86233_HOOK() \
+	do { \
+		if (tgpTraceFile) \
+			tgpTraceLine(); \
+	} while (0)
+
+#include "cpu/mb86233/mb86233.inc"
+
+static void tgpTraceLine(void) {
+	fprintf(tgpTraceFile, "G %04X %08X %08X %08X %08X %08X %04X %04X %04X %04X %04X %04X %02X %02X %02X %llu\n",
+		tgp.pc, tgp.st, tgp.a, tgp.b, tgp.d, tgp.p, tgp.b0, tgp.b1, tgp.x0, tgp.x1, tgp.i0, tgp.i1, tgp.c0, tgp.c1,
+		tgp.r, (unsigned long long) (m2.tgpTotal - m2.tgpResetAt + (uint64_t) (int64_t) (runCycles - tgp.icount)));
+}
+
+void model2TraceTgp(FILE* file) {
+	tgpTraceFile = file;
+}
+
+// ---- The geometrizer's ports (MAME's geo_r, geo_w, geo_prg_w, geo_ctl1_w): what the i960 gives it
+// goes into the buffer RAM, which it reads at the vertical blank (not yet: docs/ROADMAP.md).
+
+static void pushGeo(uint32_t data) {
+	memcpy(m2.bufferRam + ((m2.geoWriteStart & ~3u) & 0x1ffff), &data, 4);
+	m2.geoWriteStart += 4;
+	model2Counts.geoWords++;
+}
+
+static void geoWrite(uint32_t address, uint32_t data) {
+	if (address < 0x1000) {
+		if (data & 0x80000000) {
+			pushGeo((data & 0x800fffff) | ((address >> 4) & 0x3f) << 23);
+		} else if ((address & 0xf) == 0) {
+			uint32_t r = (data & 0x000fffff) | ((address >> 4) & 0x3f) << 23;
+			if (((address >> 4) & 0xc0) && ((address >> 4) & 0x3f) == 1) {
+				r |= ((address >> 10) & 3) << 29;
+			}
+			pushGeo(r);
+		} else {
+			pushGeo(data);
+		}
+	} else if (address == 0x1008) {
+		m2.geoWriteStart = data & 0xfffff;
+	} else if (address == 0x3008) {
+		m2.geoReadStart = data & 0xfffff;
+	} else {
+		snprintf(model2Counts.fatalText, sizeof(model2Counts.fatalText), "geo_w: %08X = %08X", address, data);
+	}
+}
+
+// ---- The board's registers: 32-bit words, with the lanes an access uses in mask.
+
+static uint32_t unmappedRead(uint32_t a) {
+	model2Counts.unmapped++;
+	model2Counts.unmappedAt = a;
+	return 0;
+}
+
+static uint32_t regRead(uint32_t a, uint32_t mask) {
+	switch (a >> PAGE_SHIFT) {
+	case 0x80:
+		if (a < 0x804000) {
+			if ((a & 0x3fff) == 0x2008) {
+				return m2.geoWriteStart;
+			}
+			if ((a & 0x3fff) == 0x3008) {
+				return m2.geoReadStart;
+			}
+			return 0;
+		}
+		if (a < 0x808000) {
+			return 0xffffffff;
+		}
+		break;
+	case 0x88:
+		if (a >= 0x884000 && a < 0x888000) {
+			return fifoPop(&m2.fifoOut, true, &m2.tgpHalt);
+		}
+		break;
+	case 0x98:
+		switch (a & 0xffff) {
+		case 0x0:
+			return m2.coproCtl;
+		case 0x4:
+			return m2.fifoOut.count ? 0 : 1;
+		case 0xc: {
+			uint32_t const f = m2.renderMode ? (uint32_t) (m2.frameNum & 1) << 2 : (uint32_t) (m2.frameNum & 2) << 1;
+			return f | (m2.videoControl & 3);
+		}
+		case 0x30:
+		case 0x34:
+		case 0x38:
+		case 0x3c: {
+			static const uint8_t id[16] = {0, 'T', 'A', 'H', 0, 'A', 'K', 'O', 0, 'Z', 'A', 'K', 0, 'M', 'T', 'K'};
+			uint32_t const o = a & 0xc;
+			return id[o] | (uint32_t) id[o + 1] << 8 | (uint32_t) id[o + 2] << 16 | (uint32_t) id[o + 3] << 24;
+		}
+		}
+		break;
+	case 0xe0:
+		if ((a & 0xffff) < 0x38) {
+			return m2.cpuCtl[(a & 0xffff) >> 2];
+		}
+		break;
+	case 0xe8:
+		if ((a & 0xffff) == 0) {
+			return m2.intReq;
+		}
+		if ((a & 0xffff) == 4) {
+			return m2.intEna;
+		}
+		break;
+	case 0xf0:
+		if ((a & 0xffff) < 0x10) {
+			return timerRead((a >> 2) & 3);
+		}
+		break;
+	case 0x1a0:
+	case 0x1a1:
+		if ((a & 0xffff) == 0x4000) {
+			// cn at byte 0, fg at byte 2: m_fg | (~m_zfg << 7) | 0x7e, with zfg 0
+			return (uint32_t) (m2.commCn | 0xfe) | (uint32_t) (m2.commFg | 0x80 | 0x7e) << 16;
+		}
+		if ((a & 0xffff) < 0x4000) {
+			return le32(m2.comm + (a & 0x3ffc));
+		}
+		break;
+	case 0x1c0:
+		if ((a & 0xffff) < 0x1000) {
+			uint32_t const o = (a & 0xfff) >> 1;
+			return m2.dpram[o & 0x7fe] | (uint32_t) m2.dpram[(o & 0x7fe) | 1] << 16;
+		}
+		break;
+	case 0x1c8:
+		if ((a & 0xffff) == 0) {
+			uint32_t r = 0;
+			if (mask & 0xff) {
+				r |= i8251Read(&m2.uart, 0);
+			}
+			if (mask & 0xff0000) {
+				r |= (uint32_t) i8251Read(&m2.uart, 1) << 16;
+			}
+			return r;
+		}
+		break;
+	case 0x1080:
+		if (a < 0x10800004) {
+			return 0;  // the polygon count's other address (MAME's nopr)
+		}
+		break;
+	case 0x1280:
+	case 0x1281:
+		return m2.luma[(a >> 2) & 0x7fff];
+	}
+	if (a >= 0x10000000 && a < 0x10200000) {
+		return (uint32_t) m2.renderUnk << 14 | (uint32_t) m2.renderMode << 2 | m2.renderTest;
+	}
+	if (a >= 0x10400000 && a < 0x10600000) {
+		return 0;  // the polygons drawn: none yet
+	}
+	return unmappedRead(a);
+}
+
+static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
+	switch (a >> PAGE_SHIFT) {
+	case 0x00:
+	case 0x01:
+	case 0x02:
+	case 0x03:
+	case 0x04:
+	case 0x05:
+	case 0x06:
+	case 0x07:
+	case 0x08:
+	case 0x09:
+	case 0x0a:
+	case 0x0b:
+	case 0x0c:
+	case 0x0d:
+	case 0x0e:
+	case 0x0f:
+	case 0x10:
+	case 0x11:
+	case 0x12:
+	case 0x13:
+	case 0x14:
+	case 0x15:
+	case 0x16:
+	case 0x17:
+	case 0x18:
+	case 0x19:
+	case 0x1a:
+	case 0x1b:
+	case 0x1c:
+	case 0x1d:
+	case 0x1e:
+	case 0x1f:
+	case 0x22:
+	case 0x23:
+		return;  // the ROM
+	case 0x80:
+		if (a < 0x804000) {
+			geoWrite(a & 0x3ffc, data);
+		} else if (a < 0x808000) {
+			if (m2.geoCtl & 0x80000000) {
+				m2.geoCnt++;
+			} else {
+				pushGeo(data);
+			}
+		}
+		return;
+	case 0x88:
+		if (a < 0x884000) {
+			uint32_t const d = (data & 0x800fffff) | ((a >> 4) & 0xff) << 23;
+			fifoPush(&m2.fifoIn, d, true, &m2.tgpHalt);
+		} else if (a < 0x888000) {
+			coproFifoWrite(data);
+		}
+		return;
+	case 0x98:
+		switch (a & 0xffff) {
+		case 0x0:
+			coproCtlWrite(data, mask);
+			return;
+		case 0x8:
+			if ((data ^ m2.geoCtl) == 0x80000000 && (data & 0x80000000)) {
+				m2.geoCnt = 0;
+			}
+			m2.geoCtl = data;
+			return;
+		case 0xc:
+			m2.videoControl = (m2.videoControl & ~mask) | (data & mask);
+			return;
+		}
+		break;
+	case 0xe0:
+		if ((a & 0xffff) < 0x38) {
+			uint32_t* r = &m2.cpuCtl[(a & 0xffff) >> 2];
+			*r = (*r & ~mask) | (data & mask);
+			return;
+		}
+		break;
+	case 0xe8:
+		if ((a & 0xffff) == 0) {
+			m2.intReq &= data;
+			irqUpdate();
+			return;
+		}
+		if ((a & 0xffff) == 4) {
+			m2.intEnaNext = (m2.intEna & ~mask) | (data & mask);
+			m2.intEnaAt = nowAt() + 80 * (M2_UNIT_HZ / 1000000000);
+			rareChanged();
+			return;
+		}
+		break;
+	case 0xf0:
+		if ((a & 0xffff) < 0x10) {
+			timerWrite((a >> 2) & 3, data, mask);
+			return;
+		}
+		break;
+	case 0x102:
+	case 0x112:
+		if ((a & 0xffff) < 4) {
+			return;  // ABSEL
+		}
+		break;
+	case 0x104:
+	case 0x114:
+		if ((a & 0xffff) < 2) {
+			m2.xhout = (uint16_t) ((m2.xhout & ~mask) | (data & mask));
+			return;
+		}
+		break;
+	case 0x106:
+	case 0x116:
+		if ((a & 0xffff) < 2) {
+			m2.xvout = (uint16_t) ((m2.xvout & ~mask) | (data & mask));
+			return;
+		}
+		break;
+	case 0x107:
+	case 0x117:
+		if ((a & 0xffff) < 4) {
+			return;
+		}
+		break;
+	case 0x180:
+		if ((a & 0xffff) < 0x4000) {
+			uint32_t v = le32(m2.palette + (a & 0x3ffc));
+			v = (v & ~mask) | (data & mask);
+			memcpy(m2.palette + (a & 0x3ffc), &v, 4);
+			return;
+		}
+		break;
+	case 0x181:
+		if ((a & 0xffff) < 0xc000) {
+			uint32_t v = le32(m2.colorXlat + (a & 0xfffc));
+			v = (v & ~mask) | (data & mask);
+			memcpy(m2.colorXlat + (a & 0xfffc), &v, 4);
+			return;
+		}
+		if ((a & 0xffff) == 0xc000) {
+			m2.zclip = data;
+			return;
+		}
+		break;
+	case 0x1a0:
+	case 0x1a1:
+		if ((a & 0xffff) < 0x4000) {
+			for (int b = 0; b < 4; b++) {
+				if (mask >> (8 * b) & 0xff) {
+					m2.comm[(a & 0x3ffc) + (uint32_t) b] = (uint8_t) (data >> (8 * b));
+				}
+			}
+			return;
+		}
+		if ((a & 0xffff) == 0x4000) {
+			if (mask & 0xff) {
+				m2.commCn = data & 1;  // (a write of 0 resets the board: its registers are 0 already)
+			}
+			if (mask & 0xff0000) {
+				m2.commFg = (data >> 16) & 1;
+			}
+			return;
+		}
+		break;
+	case 0x1c0:
+		if ((a & 0xffff) < 0x1000) {
+			uint32_t const o = ((a & 0xfff) >> 1) & 0x7fe;
+			if (mask & 0xff) {
+				m2.dpram[o] = (uint8_t) data;
+			}
+			if (mask & 0xff0000) {
+				m2.dpram[o | 1] = (uint8_t) (data >> 16);
+			}
+			return;
+		}
+		break;
+	case 0x1c8:
+		if ((a & 0xffff) == 0) {
+			if (mask & 0xff) {
+				model2Counts.soundBytes++;
+				i8251Write(&m2.uart, 0, (uint8_t) data);
+			}
+			if (mask & 0xff0000) {
+				i8251Write(&m2.uart, 1, (uint8_t) (data >> 16));
+			}
+			return;
+		}
+		break;
+	case 0x1d0:
+		if ((a & 0xffff) < 0x4000) {
+			uint32_t v = le32(m2.backup + (a & 0x3ffc));
+			v = (v & ~mask) | (data & mask);
+			memcpy(m2.backup + (a & 0x3ffc), &v, 4);
+			return;
+		}
+		break;
+	case 0x1280:
+	case 0x1281:
+		if (mask & 0xff) {
+			m2.luma[(a >> 2) & 0x7fff] = (uint8_t) data;
+		}
+		return;
+	}
+	if (a >= 0x10000000 && a < 0x10200000) {
+		m2.renderTest = data & 1;
+		m2.renderMode = (data >> 2) & 1;
+		m2.renderUnk = (data >> 14) & 1;
+		return;
+	}
+	if (a >= 0x12000000 && a < 0x12800000) {
+		// Texture RAM: a word's low half goes to half of the word at half the offset.
+		int const t = (a >> 22) & 1;
+		uint32_t const offset = (a & 0x1fffff) >> 2;
+		uint8_t* w = m2.texture[t] + 4 * (offset >> 1) + 2 * (offset & 1);
+		w[0] = (uint8_t) data;
+		w[1] = (uint8_t) (data >> 8);
+		return;
+	}
+	model2Counts.unmapped++;
+	model2Counts.unmappedAt = a;
+}
+
+// ---- The i960's bus
+
+static inline uint8_t rd8(uint32_t a) {
+	const uint8_t* p = readPage[a >> PAGE_SHIFT];
+	if (p) {
+		return p[a & 0xffff];
+	}
+	return (uint8_t) (regRead(a & ~3u, 0xffu << (8 * (a & 3))) >> (8 * (a & 3)));
+}
+
+static inline uint16_t rd16(uint32_t a) {
+	const uint8_t* p = readPage[a >> PAGE_SHIFT];
+	if (p) {
+		uint16_t v;
+		memcpy(&v, p + (a & 0xffff), 2);
+		return v;
+	}
+	return (uint16_t) (regRead(a & ~3u, 0xffffu << (8 * (a & 2))) >> (8 * (a & 2)));
+}
+
+static inline uint32_t rd32(uint32_t a) {
+	const uint8_t* p = readPage[a >> PAGE_SHIFT];
+	if (p) {
+		return le32(p + (a & 0xffff));
+	}
+	return regRead(a, 0xffffffff);
+}
+
+static inline void wr8(uint32_t a, uint8_t v) {
+	uint8_t* p = writePage[a >> PAGE_SHIFT];
+	if (p) {
+		p[a & 0xffff] = v;
+		return;
+	}
+	regWrite(a & ~3u, (uint32_t) v << (8 * (a & 3)), 0xffu << (8 * (a & 3)));
+}
+
+static inline void wr16(uint32_t a, uint16_t v) {
+	uint8_t* p = writePage[a >> PAGE_SHIFT];
+	if (p) {
+		memcpy(p + (a & 0xffff), &v, 2);
+		return;
+	}
+	regWrite(a & ~3u, (uint32_t) v << (8 * (a & 2)), 0xffffu << (8 * (a & 2)));
+}
+
+static inline void wr32(uint32_t a, uint32_t v) {
+	uint8_t* p = writePage[a >> PAGE_SHIFT];
+	if (p) {
+		memcpy(p + (a & 0xffff), &v, 4);
+		return;
+	}
+	regWrite(a, v, 0xffffffff);
+}
+
+// An instruction MAME's i960 doesn't have stops the board for good, as in model1.c.
+#if defined(__GNUC__) && !defined(__clang__)
+static void* fatalJump[5];
+#define FATAL_SET() __builtin_setjmp(fatalJump)
+#define FATAL_JUMP() __builtin_longjmp(fatalJump, 1)
+#else
+static jmp_buf fatalJump;
+#define FATAL_SET() setjmp(fatalJump)
+#define FATAL_JUMP() longjmp(fatalJump, 1)
+#endif
+
+#if defined(__GNUC__)
+__attribute__((noinline, cold, noreturn))
+#endif
+static void fatalStop(void) {
+	FATAL_JUMP();
+}
+
+static FILE* traceFile;
+static void traceLine(void);
+
+#define I960_FETCH(a) rd32(a)
+#define I960_READ8(a) rd8(a)
+#define I960_READ16(a) rd16(a)
+#define I960_READ32(a) rd32(a)
+#define I960_WRITE8(a, v) wr8((a), (uint8_t) (v))
+#define I960_WRITE16(a, v) wr16((a), (uint16_t) (v))
+#define I960_WRITE32(a, v) wr32((a), (uint32_t) (v))
+#define I960_BURST(a) burstAt(a)
+#define I960_FATAL(...) \
+	(snprintf(model2Counts.fatalText, sizeof(model2Counts.fatalText), __VA_ARGS__), fatalStop())
+#define I960_HOOK() \
+	do { \
+		if (traceFile) \
+			traceLine(); \
+	} while (0)
+
+#include "cpu/i960/i960.inc"
+
+// A read of the TGP's empty output FIFO: the i960's instruction is run again once it has something.
+static void i960StallNow(void) {
+	i960Stall();
+}
+
+// One line per instruction: "I", IP, AC, PC, r0 to r15 and g0 to g15, and the i960's cycles so far, as
+// tools/mametrace.lua has MAME write them.
+static void traceLine(void) {
+	fprintf(traceFile, "I %08X %08X %08X", i960.IP, i960.AC, i960.PC);
+	for (int r = 0; r < 32; r++) {
+		fprintf(traceFile, " %08X", i960.r[r]);
+	}
+	fprintf(traceFile, " %llu\n", (unsigned long long) (m2.i960Total + (uint64_t) (int64_t) (runCycles - i960.icount)));
+}
+
+void model2Trace(FILE* file) {
+	traceFile = file;
+}
+
+// ---- Power-on (MAME's device and machine resets, in its order)
+
+void model2Power(void) {
+	model2Active = true;
+	memset(&m2, 0, sizeof(m2));
+	memset(&model2Counts, 0, sizeof(model2Counts));
+	tgpPassTo = 0;
+	const struct MdlRegionData* rom = &mdlGame.region[MDL_REGION_MAINCPU];
+	const struct MdlRegionData* data = &mdlGame.region[MDL_REGION_MAIN_DATA];
+	const struct MdlRegionData* cdata = &mdlGame.region[MDL_REGION_COPRO_DATA];
+	const struct MdlRegionData* tables = &mdlGame.region[MDL_REGION_COPRO_TGP_TABLES];
+	static uint8_t emptyRom[0x200000];
+	static uint8_t emptyData[0x2000000];
+	mainRom = rom->data && rom->size >= 0x200000 ? rom->data : emptyRom;
+	mainData = data->data && data->size >= 0x2000000 ? data->data : emptyData;
+	mainDataSize = 0x2000000;
+	coproData = NULL;
+	coproDataWords = 0;
+	if (cdata->data && cdata->size >= 4 && !(cdata->size & (cdata->size - 1))) {
+		coproData = cdata->data;
+		coproDataWords = cdata->size / 4;
+	}
+	memset(tgpTables, 0, sizeof(tgpTables));
+	for (uint32_t i = 0; tables->data && i < 0x10000 && i * 4 + 4 <= tables->size; i++) {
+		tgpTables[i] = le32(tables->data + i * 4);
+	}
+	// The battery-backed RAM starts all ones (MAME's NVRAM_DEFAULT_ALL_1).
+	memset(m2.backup, 0xff, 0x4000);
+	mapMemory();
+	// The i960 reads its start from the ROM.
+	running = RUN_NONE;
+	runCycles = 0;
+	i960Reset();
+	mb86233Power();
+	m2.i960Halt.at = m2.tgpHalt.at = m2.irqSyncAt = NEVER_AT;
+	m2.intEnaAt = NEVER_AT;
+	for (int i = 0; i < 4; i++) {
+		m2.timerVal[i] = 0xfffff;
+		m2.timerAt[i] = NEVER_AT;
+	}
+	// The screen, as Model 1's (the same raw timing in MAME).
+	m2.line = M2_VBLANK_LINE;
+	m2.lineAt = M2_LINE_UNITS;
+	m2.edgeAt = M2_EDGE_UNITS;
+	rareChanged();
+	// The I/O board, of either kind, with the cabinet's controls at rest.
+	struct Model1IoInputs* in = &model1ioInputs;
+	memcpy(in->digital, mdlGame.set->digital, sizeof(in->digital));
+	memcpy(in->analog, mdlGame.set->analog, sizeof(in->analog));
+	in->buttons = 0x0f;
+	memset(in->dsw, 0xff, sizeof(in->dsw));
+	const struct MdlRegionData* bios = &mdlGame.region[MDL_REGION_IOBOARD_IOCPU];
+	const struct MdlRegionData* eeprom = &mdlGame.region[MDL_REGION_IOBOARD_EEPROM];
+	model1ioInstructions = 0;
+	model1ioPower(mdlGame.set->features & MDL_IO2, false, bios->data, bios->size, eeprom->data, eeprom->size, m2.dpram);
+	// The link: the sound board (made first), then the main board's end of it.
+	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReadyLine, uartReadyLine};
+	i8251Power(&m2.uart, 0);
+	model1sndPower();
+	i8251Reset(&m2.uart);
+	// The board's own reset: the link's CTS low, the buffer RAM filled, the FIFOs emptied, the lines set,
+	// and the TGP halted until it has a program.
+	i8251WriteCts(&m2.uart, 0);
+	for (uint32_t i = 0; i < sizeof(m2.bufferRam); i += 4) {
+		uint32_t const v = 0x07800f0f;
+		memcpy(m2.bufferRam + i, &v, 4);
+	}
+	fifoReset(&m2.fifoIn);
+	fifoReset(&m2.fifoOut);
+	irqUpdate();
+	m2.tgpHalted = true;
+}
+
+// ---- Running
+
+static OUT_OF_LINE int32_t i960RunCycles(int32_t cycles) {
+	running = RUN_I960;
+	runCycles = cycles;
+	i960.icount = 0;
+	i960Run(cycles);
+	running = RUN_NONE;
+	return runCycles - i960.icount;
+}
+
+static uint64_t runI960(uint64_t target) {
+	uint64_t const local = m2.i960Total * M2_I960_UNITS;
+	if (target < local + M2_I960_UNITS) {
+		return target;
+	}
+	int32_t const cycles = (int32_t) ((target - local) / M2_I960_UNITS);
+	int32_t ran = cycles;
+	if (!m2.i960Halted && !m2.stopped) {
+		ran = i960RunCycles(cycles);
+	} else if (m2.i960Halted) {
+		model2Counts.i960Halted += (uint64_t) ran;
+	}
+	m2.i960Total += (uint64_t) ran;
+	uint64_t const now = m2.i960Total * M2_I960_UNITS;
+	if (now < target) {
+		return now > m2.time ? now : m2.time;
+	}
+	return target;
+}
+
+static OUT_OF_LINE int32_t tgpRunCycles(int32_t cycles) {
+	running = RUN_TGP;
+	runCycles = cycles;
+	tgp.icount = cycles;
+	mb86233Run();
+	running = RUN_NONE;
+	return runCycles - tgp.icount;
+}
+
+static void tgpPass(uint64_t target) {
+	int64_t const left = tgpFineTo(target, m2.tgpTotal);
+	if (left >= M2_TGP_FINE) {
+		uint64_t const n = (uint64_t) left / M2_TGP_FINE;
+		model2Counts.tgpHalted += n;
+		m2.tgpTotal += n;
+	}
+}
+
+static inline void tgpCatchUp(void) {
+	if (tgpPassTo) {
+		tgpPass(tgpPassTo);
+		tgpPassTo = 0;
+	}
+}
+
+static uint64_t runTgp(uint64_t target) {
+	tgpCatchUp();
+	int64_t const left = tgpFineTo(target, m2.tgpTotal);
+	if (left < M2_TGP_FINE) {
+		return target;
+	}
+	int32_t const cycles = (int32_t) ((uint64_t) left / M2_TGP_FINE);
+	int32_t ran = cycles;
+	if (!m2.tgpHalted) {
+		ran = tgpRunCycles(cycles);
+		model2Counts.tgpCycles += (uint64_t) ran;
+	} else {
+		model2Counts.tgpHalted += (uint64_t) ran;
+	}
+	m2.tgpTotal += (uint64_t) ran;
+	if (left - (int64_t) ran * M2_TGP_FINE > 0) {
+		uint64_t const now = tgpUnits(m2.tgpTotal);
+		return now > m2.time ? now : m2.time;
+	}
+	return target;
+}
+
+static bool frameDone;
+
+static inline uint64_t earliest(uint64_t a, uint64_t b) {
+	return a < b ? a : b;
+}
+
+static uint64_t rareEventAt(void) {
+	if (rareStale) {
+		uint64_t at = NEVER_AT;
+		for (int i = 0; i < 4; i++) {
+			if (m2.timerRun[i]) {
+				at = earliest(at, m2.timerAt[i]);
+			}
+		}
+		at = earliest(at, m2.intEnaAt);
+		at = earliest(at, m2.fifoIn.syncEmptyAt);
+		at = earliest(at, m2.fifoIn.syncFullAt);
+		at = earliest(at, m2.fifoOut.syncEmptyAt);
+		at = earliest(at, m2.fifoOut.syncFullAt);
+		at = earliest(at, m2.i960Halt.at);
+		at = earliest(at, m2.tgpHalt.at);
+		at = earliest(at, m2.irqSyncAt);
+		rareAt = at;
+		rareStale = false;
+	}
+	return rareAt;
+}
+
+static uint64_t nextEventAt(void) {
+	return earliest(earliest(m2.edgeAt, m2.lineAt), rareEventAt());
+}
+
+static void runTimers(uint64_t now) {
+	for (int i = 0; i < 4; i++) {
+		if (m2.timerRun[i] && m2.timerAt[i] <= now) {
+			m2.timerRun[i] = false;
+			m2.timerAt[i] = NEVER_AT;
+			m2.timerVal[i] = 0xfffff;
+			rareChanged();
+			irqRequest(1u << (i + 2));
+		}
+	}
+	if (m2.intEnaAt <= now) {
+		m2.intEnaAt = NEVER_AT;
+		rareChanged();
+		m2.intEna = m2.intEnaNext;
+		soundReady();
+	}
+}
+
+// A line's end: the vertical blank begins at M2_VBLANK_LINE with its interrupt, and its end is where
+// the field would be drawn.
+static void runLine(void) {
+	m2.lineAt += M2_LINE_UNITS;
+	if (++m2.line == M2_LINES) {
+		m2.line = 0;
+	}
+	if (m2.line == 0 && m2.blankEnds) {
+		m2.blankEnds = false;
+		m2.frame++;
+		model2Counts.pc = i960.IP;
+		frameDone = true;
+	}
+	if (m2.line == M2_VBLANK_LINE) {
+		m2.blankEnds = true;
+		m2.frameNum = m2.frame;
+		irqRequest(1);
+	}
+}
+
+static void runSyncs(uint64_t now) {
+	for (bool again = true; again;) {
+		again = false;
+		if (m2.fifoIn.syncEmptyAt <= now) {
+			fifoSyncEmpty(&m2.fifoIn, &m2.tgpHalt);
+			again = true;
+		}
+		if (m2.fifoIn.syncFullAt <= now) {
+			fifoSyncFull(&m2.fifoIn, &m2.i960Halt);
+			again = true;
+		}
+		if (m2.fifoOut.syncEmptyAt <= now) {
+			fifoSyncEmpty(&m2.fifoOut, &m2.i960Halt);
+			again = true;
+		}
+		if (m2.fifoOut.syncFullAt <= now) {
+			fifoSyncFull(&m2.fifoOut, &m2.tgpHalt);
+			again = true;
+		}
+		if (m2.i960Halt.at <= now) {
+			m2.i960Halted = m2.i960Halt.state;
+			m2.i960Halt.at = NEVER_AT;
+			rareChanged();
+			again = true;
+		}
+		if (m2.tgpHalt.at <= now) {
+			m2.tgpHalted = m2.tgpHalt.state;
+			m2.tgpHalt.at = NEVER_AT;
+			rareChanged();
+			if (m2.tgpResetDue) {
+				// MAME's pulse of the reset line, made with the halt's release.
+				m2.tgpResetDue = false;
+				tgpCatchUp();
+				m2.tgpResetAt = m2.tgpTotal;
+				mb86233Power();
+			}
+			again = true;
+		}
+		if (m2.irqSyncAt <= now) {
+			m2.irqSyncAt = NEVER_AT;
+			rareChanged();
+			for (int i = 0; i < m2.irqQueued; i++) {
+				i960SetInput(m2.irqQueue[i] >> 1, m2.irqQueue[i] & 1);
+			}
+			m2.irqQueued = 0;
+		}
+	}
+}
+
+static OUT_OF_LINE void runEvents(void) {
+	uint64_t const now = m2.time;
+	if (rareEventAt() <= now) {
+		runTimers(now);
+	}
+	if (m2.edgeAt <= now) {
+		int const level = (int) ((m2.edgeAt / M2_EDGE_UNITS) & 1);
+		m2.edgeAt += M2_EDGE_UNITS;
+		model1sndEdge(level);
+		i8251Txc(&m2.uart, level);
+		i8251Rxc(&m2.uart, level);
+	}
+	if (m2.lineAt <= now) {
+		runLine();
+	}
+	if (rareEventAt() <= now) {
+		runSyncs(now);
+	}
+}
+
+static void runSliceCpus(void) {
+	uint64_t const end = nextEventAt();
+	headAt = end;
+	uint64_t target;
+	if (m2.i960Halted && !m2.tgpHalted) {
+		target = runI960(runTgp(end));
+	} else {
+		target = runI960(end);
+		if (target == end && headAt == end && m2.tgpHalted && nextEventAt() == end) {
+			tgpPassTo = end;
+			m2.cpuAt = end;
+			m2.eventsWaiting = true;
+			return;
+		}
+		target = runTgp(target);
+	}
+	if (target < end && headAt == end && nextEventAt() == end && m2.i960Total * M2_I960_UNITS + M2_I960_UNITS > end &&
+		tgpFineTo(end, m2.tgpTotal) < M2_TGP_FINE) {
+		target = end;
+	}
+	m2.cpuAt = target;
+	m2.eventsWaiting = true;
+}
+
+static void runSliceEvents(void) {
+	m2.time = m2.cpuAt;
+	m2.eventsWaiting = false;
+	runEvents();
+}
+
+void model2SyncTo(uint64_t time) {
+	time *= M2_SUB_UNITS;
+	while (m2.cpuAt <= time) {
+		if (!m2.eventsWaiting) {
+			runSliceCpus();
+		} else if (model1sndRunning() && model1sndTime() * M2_SUB_UNITS < m2.cpuAt) {
+			model1sndStep();
+		} else {
+			runSliceEvents();
+		}
+	}
+}
+
+void model2SyncEvents(uint64_t time) {
+	time *= M2_SUB_UNITS;
+	for (;;) {
+		if (m2.eventsWaiting) {
+			if (m2.cpuAt > time) {
+				return;
+			}
+			runSliceEvents();
+		} else {
+			if (nextEventAt() > time) {
+				return;
+			}
+			runSliceCpus();
+		}
+	}
+}
+
+static OUT_OF_LINE void runFrame(void) {
+	while (!frameDone) {
+		bool const io = model1ioRunning(), snd = model1sndRunning();
+		if (io && (!snd || model1ioTime() <= model1sndTime())) {
+			model2SyncTo(model1ioTime());
+			if (!frameDone) {
+				model1ioStep();
+			}
+		} else if (snd) {
+			model1sndStep();
+		} else if (m2.eventsWaiting) {
+			runSliceEvents();
+		} else {
+			runSliceCpus();
+		}
+	}
+}
+
+void model2RunFrame(void) {
+	if (m2.stopped) {
+		return;
+	}
+	frameDone = false;
+	if (FATAL_SET()) {
+		m2.stopped = true;
+		model2Counts.fatal++;
+		running = RUN_NONE;
+		tgpCatchUp();
+		return;
+	}
+	runFrame();
+	tgpCatchUp();
+}
+
+bool model2Stopped(void) {
+	return m2.stopped;
+}
+
+// ---- What is kept with the power off: the backup RAM, then the I/O board's EEPROM.
+
+void model2NvramSave(uint8_t* data) {
+	memcpy(data, m2.backup, 0x4000);
+	model1ioEepromSave(data + 0x4000);
+}
+
+void model2NvramLoad(const uint8_t* data) {
+	memcpy(m2.backup, data, 0x4000);
+	model1ioEepromLoad(data + 0x4000);
+}

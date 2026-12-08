@@ -12,6 +12,7 @@
 #include "model1io.h"
 #include "model1snd.h"
 #include "model1video.h"
+#include "model2.h"
 #include "mdlthread.h"
 
 #include "cpu/mb86233/mb86233.h"
@@ -435,6 +436,10 @@ static void uartTxd(int state) {
 }
 
 void model1Rxd(int state) {
+	if (model2Active) {
+		model2Rxd(state);
+		return;
+	}
 	i8251WriteRxd(&m1.uart, state);
 }
 
@@ -987,6 +992,7 @@ void model1TraceTgp(FILE* file) {
 // ---- Running
 
 void model1Power(void) {
+	model2Active = false;
 	drawWait();
 	memset(&m1, 0, sizeof(m1));
 	memset(&model1Counts, 0, sizeof(model1Counts));
@@ -1449,6 +1455,10 @@ static void runSliceEvents(void) {
 }
 
 void model1SyncTo(uint64_t time) {
+	if (model2Active) {
+		model2SyncTo(time);
+		return;
+	}
 	while (m1.cpuAt <= time) {
 		if (!m1.eventsWaiting) {
 			runSliceCpus();
@@ -1461,6 +1471,10 @@ void model1SyncTo(uint64_t time) {
 }
 
 void model1SyncEvents(uint64_t time) {
+	if (model2Active) {
+		model2SyncEvents(time);
+		return;
+	}
 	for (;;) {
 		if (m1.eventsWaiting) {
 			if (m1.cpuAt > time) {
