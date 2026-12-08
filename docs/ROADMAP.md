@@ -42,7 +42,9 @@ Next, in this order:
 8. Speed: the board at full speed on the slowest handhelds (Cortex-A55 and A510 cores), with
    headroom for the frontend. Profile first, then make the hot paths faster with every set's
    picture and sound unchanged wherever that can be had; any change that costs accuracy is written
-   down in `docs/OPEN-QUESTIONS.md`. Timed on one core of each test machine.
+   down in `docs/OPEN-QUESTIONS.md`. Timed on the test machines through arqlab. Model 1 so far, in a
+   game on an RK3566 (Cortex-A55): 0.91-1.00x real time on one core, and 1.26-1.41x on two with the
+   field drawn and the sound chips run on threads of their own, every set's picture and sound unchanged.
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
 
@@ -75,8 +77,8 @@ the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or 
 
 Estimates from the clock rates, not measured yet:
 
-- Model 1 should run on a Pi 5 and on RK3566 handhelds with interpreters; the TGP may want a
-  recompiler on the RK3566.
+- Model 1 (measured, step 8): interpreters run it at full speed on an RK3566 handheld's A55 cores,
+  using two of them; no recompiler is needed.
 - Model 2's original board and 2A as interpreters look right for the Pi 5 and tight on the RK3566;
   2B and 2C need their recompilers on both. Textured polygons are drawn on the GPU.
 - Model 3 needs the PowerPC recompiler everywhere. Steps 1.0 and 1.5 look possible on the Pi 5;
