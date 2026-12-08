@@ -39,7 +39,7 @@ R, L2 and R2 in MAME's order (leaving out a trigger that has a pedal), a joystic
 analog stick or a wheel on the left stick (or the d-pad, pushed all the way). A pedal is on a trigger,
 the accelerator or throttle on R2 and a brake on L2, analog where the pad's triggers are. The first
 pad has the test switch on R3 and the service coin on L3. The frontend shows each set's names for its
-buttons (MAME's).
+buttons (MAME's). The one set with a headset has its look on the first pad's right stick.
 
 ## Running without a frontend
 
@@ -57,7 +57,8 @@ differs (`docs/OPEN-QUESTIONS.md`), for comparing with it only.
 
 `-input file` plays the pads from a file, a line for each change: the frame, the pad (0 or 1), its
 buttons in hex as libretro numbers them (bit 0 B, 2 Select, 3 Start, 4 to 7 the d-pad, 8 A ...), then
-optionally the left stick's x and y and the triggers' L2 and R2, each held from that frame on.
+optionally the left stick's x and y, the triggers' L2 and R2 and the right stick's x and y, each held from
+that frame on.
 
 `-save file` keeps the battery-backed RAM and the EEPROM in a file: read before the first frame if it
 is there, written once the frames are run.

@@ -125,6 +125,12 @@ static void bindControls(void) {
 		*b = (struct MdlBinding) {pad < MDL_PADS ? (uint8_t) pad : MDL_UNBOUND, fixed[c[i].kind].id,
 			c[i].name ? c[i].name : fixed[c[i].kind].name};
 	}
+	// The headset's look, which MAME has as two analog controls of its own (not the I/O board's), on the
+	// first pad's right stick.
+	if ((set->features & MDL_TRACKER) && mdlBindingCount + 2 <= MDL_BINDINGS_MAX) {
+		mdlBindings[mdlBindingCount++] = (struct MdlBinding) {0, MDL_PAD_RSTICK_X, "Look Left/Right"};
+		mdlBindings[mdlBindingCount++] = (struct MdlBinding) {0, MDL_PAD_RSTICK_Y, "Look Up/Down"};
+	}
 }
 
 // An analog control's value for a stick's axis (-32768 to 32767) or a trigger (0 to 32767), as MAME
@@ -140,6 +146,10 @@ static uint8_t analogValue(const struct MdlControl* c, int32_t v) {
 	}
 	return (uint8_t) (v < 0 ? center - ((center - low) * -v + 16384) / 32768 : center + ((high - center) * v + 16383) / 32767);
 }
+
+// The headset's look, each axis 0x00 to 0xff and 0x80 ahead, as MAME's stick controls for it (left and up
+// low).
+static const struct MdlControl headsetAxis = {.kind = MDL_CTL_STICK_X, .low = 0x00, .high = 0xff, .center = 0x80};
 
 // Where an analog control's value goes.
 static uint8_t* analogInput(struct Model1IoInputs* in, uint8_t input) {
@@ -158,12 +168,19 @@ static void applyPads(void) {
 			in->throttle = c[i].center;
 		}
 	}
+	model1Headset[0] = model1Headset[1] = headsetAxis.center;
 	for (unsigned i = 0; i < mdlBindingCount; i++) {
 		struct MdlBinding const* b = &mdlBindings[i];
 		if (b->pad == MDL_UNBOUND) {
 			continue;
 		}
 		struct MdlPad const* pad = &mdlPads[b->pad];
+		if (b->id == MDL_PAD_RSTICK_X || b->id == MDL_PAD_RSTICK_Y) {
+			// The headset's (after the set's controls: no entry in c).
+			bool const x = b->id == MDL_PAD_RSTICK_X;
+			model1Headset[x ? 0 : 1] = analogValue(&headsetAxis, x ? pad->rx : pad->ry);
+			continue;
+		}
 		int32_t v;
 		switch (b->id) {
 		case MDL_PAD_STICK_X:

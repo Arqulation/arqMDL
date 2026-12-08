@@ -21,6 +21,7 @@
 
 struct Model1Counts model1Counts;
 bool model1Mame285;
+uint8_t model1Headset[2] = {0x80, 0x80};
 
 #define NEVER_AT UINT64_MAX
 
@@ -951,10 +952,10 @@ void model1Power(void) {
 	model1ioInstructions = 0;
 	model1ioPower(mdlGame.set->features & MDL_IO2, mdlGame.set->features & MDL_R360, bios->data, bios->size, eeprom->data,
 		eeprom->size, m1.dpram);
-	// The one set with a tracker board for its headset (by its name), which isn't emulated: MAME 0.289
-	// puts a pose in the shared RAM at reset, the camera looking ahead (12868 a quarter turn), as the
-	// tracker would; 0.285 doesn't.
-	if (mdlGame.set->name == 0x5c6c3da3 && !model1Mame285) {
+	// The one set with a tracker board for its headset, which isn't emulated: MAME 0.289 puts a pose in
+	// the shared RAM at reset, the camera looking ahead (12868 a quarter turn), as the tracker would;
+	// 0.285 doesn't. The look then goes in each field (headsetLook).
+	if ((mdlGame.set->features & MDL_TRACKER) && !model1Mame285) {
 		static const int16_t pose[6] = {0, 0, 0, 12868, 25736, 12868};
 		for (int i = 0; i < 6; i++) {
 			m1.dpram[0x80 + i * 2] = (uint8_t) pose[i];
@@ -970,6 +971,18 @@ void model1Power(void) {
 	i8251WriteCts(&m1.uart, 0);
 	// The digital sound board, where there is one (made last).
 	dsbPower();
+}
+
+// The headset's look (model1.h) into the shared RAM, at the start of each field, over the pose's yaw and
+// pitch (the words at 0x86 and 0x8a): as MAME's pull request 17027 has it, up to about 35 degrees each
+// way of ahead (the set turns 25736 units through 180 degrees); centred, the pose put there at reset.
+static void headsetLook(void) {
+	int const yaw = 12868 + ((int) model1Headset[0] - 0x80) * 5000 / 128;
+	int const pitch = 12868 + ((int) model1Headset[1] - 0x80) * 5000 / 128;
+	m1.dpram[0x86] = (uint8_t) yaw;
+	m1.dpram[0x87] = (uint8_t) (yaw >> 8);
+	m1.dpram[0x8a] = (uint8_t) pitch;
+	m1.dpram[0x8b] = (uint8_t) (pitch >> 8);
 }
 
 // The V60's part of a slice: to the target, or (halted) letting the time pass. An instruction it doesn't
@@ -1109,6 +1122,9 @@ static void runEvents(void) {
 			m1.frame++;
 			model1Counts.pc = PC;
 			frameDone = true;
+		}
+		if (m1.line == 0 && (mdlGame.set->features & MDL_TRACKER) && !model1Mame285) {
+			headsetLook();
 		}
 		if (m1.line == M1_VBLANK_LINE) {
 			m1.blankEnds = true;

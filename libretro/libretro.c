@@ -34,6 +34,9 @@ static void describeControls(void) {
 		if (b->id == MDL_PAD_STICK_X || b->id == MDL_PAD_STICK_Y) {
 			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,
 				b->id == MDL_PAD_STICK_X ? RETRO_DEVICE_ID_ANALOG_X : RETRO_DEVICE_ID_ANALOG_Y, b->name};
+		} else if (b->id == MDL_PAD_RSTICK_X || b->id == MDL_PAD_RSTICK_Y) {
+			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT,
+				b->id == MDL_PAD_RSTICK_X ? RETRO_DEVICE_ID_ANALOG_X : RETRO_DEVICE_ID_ANALOG_Y, b->name};
 		} else {
 			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_JOYPAD, 0, b->id, b->name};
 		}
@@ -58,6 +61,8 @@ static void readPads(void) {
 		pad->y = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
 		pad->l2 = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_L2);
 		pad->r2 = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2);
+		pad->rx = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
+		pad->ry = input_state_cb(p, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
 	}
 }
 

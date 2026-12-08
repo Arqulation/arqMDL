@@ -16,10 +16,10 @@
 // -shot saves the last frame's picture as a PNG, -wav all the sound as a WAV file. -mame285 has the board do what MAME 0.285 does where it differs from 0.289,
 // for comparing with traces from 0.285. -input plays the pads from a file, a line per change: the frame,
 // the pad (0 or 1), its buttons in hex (bit 0 B, 2 Select, 3 Start, 4 Up ... as libretro numbers them)
-// and optionally its left stick's x and y and its triggers' L2 and R2, held from that frame on (as
-// retrorun's --input, with the triggers). -save keeps what the boards keep with their power off (their
-// battery-backed RAM and EEPROM) in a file: read before the first frame if it is there, written once the
-// frames are run. -statetest saves a state before the frame given, and once the
+// and optionally its left stick's x and y, its triggers' L2 and R2 and its right stick's x and y, held
+// from that frame on (as retrorun's --input, with the triggers and the right stick). -save keeps what
+// the boards keep with their power off (their battery-backed RAM and EEPROM) in a file: read before the
+// first frame if it is there, written once the frames are run. -statetest saves a state before the frame given, and once the
 // frames are run powers the board on again, runs a few frames, loads the state and runs the same frames
 // again from it: the state saved again straight after the load, the picture and the sound from that
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't).
@@ -188,10 +188,12 @@ int main(int argc, char** argv) {
 		char line[256];
 		while (fgets(line, sizeof(line), f) && eventCount < EVENTS_MAX) {
 			unsigned buttons;
-			int x = 0, y = 0, l2 = 0, r2 = 0;
-			if (sscanf(line, "%ld %d %x %d %d %d %d", &events[eventCount].frame, &events[eventCount].pad, &buttons, &x, &y, &l2, &r2) >= 3 &&
+			int x = 0, y = 0, l2 = 0, r2 = 0, rx = 0, ry = 0;
+			if (sscanf(line, "%ld %d %x %d %d %d %d %d %d", &events[eventCount].frame, &events[eventCount].pad, &buttons, &x, &y, &l2, &r2,
+					&rx, &ry) >= 3 &&
 				events[eventCount].pad >= 0 && events[eventCount].pad < MDL_PADS) {
-				events[eventCount].state = (struct MdlPad) {(uint16_t) buttons, (int16_t) x, (int16_t) y, (int16_t) l2, (int16_t) r2};
+				events[eventCount].state = (struct MdlPad) {(uint16_t) buttons, (int16_t) x, (int16_t) y, (int16_t) l2, (int16_t) r2,
+					(int16_t) rx, (int16_t) ry};
 				eventCount++;
 			}
 		}

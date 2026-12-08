@@ -77,6 +77,12 @@ void model1TraceTgp(FILE* file);
 // does what 0.285 does, so that traces can be compared: only for that.
 extern bool model1Mame285;
 
+// The headset's look, for the one set with a tracker board (MDL_TRACKER): its yaw and its pitch, 0x00 to
+// 0xff, 0x80 looking ahead. The tracker isn't run: at the start of each field the look goes into the RAM
+// the main board shares with the I/O board, where the tracker's pose would be, as MAME's pull request
+// 17027 has it (not with -mame285).
+extern uint8_t model1Headset[2];
+
 // What the board has done that it doesn't emulate yet, for the runner to report.
 struct Model1Counts {
 	uint64_t instructions;

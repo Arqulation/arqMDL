@@ -32,18 +32,20 @@ extern struct MdlGame mdlGame;
 
 // The players' pads, as the frontend reads them before each frame: libretro's RetroPad, its buttons as
 // bits numbered as libretro numbers them (MDL_PAD_B is RETRO_DEVICE_ID_JOYPAD_B), its left stick (-32768
-// to 32767, left and up negative) and its analog triggers (0 to 32767). Left at zero, the cabinet's
-// controls rest as MAME's do.
+// to 32767, left and up negative), its analog triggers (0 to 32767) and its right stick (as the left).
+// Left at zero, the cabinet's controls rest as MAME's do.
 enum {
 	MDL_PAD_B, MDL_PAD_Y, MDL_PAD_SELECT, MDL_PAD_START, MDL_PAD_UP, MDL_PAD_DOWN, MDL_PAD_LEFT, MDL_PAD_RIGHT,
 	MDL_PAD_A, MDL_PAD_X, MDL_PAD_L, MDL_PAD_R, MDL_PAD_L2, MDL_PAD_R2, MDL_PAD_L3, MDL_PAD_R3,
-	MDL_PAD_STICK_X, MDL_PAD_STICK_Y,  // in a binding: the left stick's axes
+	MDL_PAD_STICK_X, MDL_PAD_STICK_Y,    // in a binding: the left stick's axes
+	MDL_PAD_RSTICK_X, MDL_PAD_RSTICK_Y,  // and the right stick's
 };
 enum { MDL_PADS = 2, MDL_BINDINGS_MAX = 32 };
 struct MdlPad {
 	uint16_t buttons;
 	int16_t x, y;
 	int16_t l2, r2;
+	int16_t rx, ry;
 };
 extern struct MdlPad mdlPads[MDL_PADS];
 
@@ -52,8 +54,10 @@ extern struct MdlPad mdlPads[MDL_PADS];
 // a name for the frontend to show. A player's pad has the coin on Select, the start on Start, the
 // buttons on B, A, Y, X, L, R, L2 and R2 in MAME's order (less a trigger a pedal has), a joystick on
 // the d-pad, an analog stick or a wheel on the left stick (or the d-pad, all the way), and the first
-// pad the test switch on R3 and the service coin on L3.
-// One for each of the set's controls, in mdlControls' order; pad MDL_UNBOUND for one with no room.
+// pad the test switch on R3 and the service coin on L3. The set with a headset has its look on the first
+// pad's right stick.
+// One for each of the set's controls, in mdlControls' order, then for a set with a headset its look's
+// two axes (MDL_PAD_RSTICK_X and _Y); pad MDL_UNBOUND for one with no room.
 struct MdlBinding {
 	uint8_t pad, id;
 	const char* name;

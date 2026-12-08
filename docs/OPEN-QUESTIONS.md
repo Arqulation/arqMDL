@@ -171,8 +171,9 @@ And it checks the port against MAME, not against the chip: where both are wrong 
   or the I/O board's, so nothing the board runs could see it run. What MAME does instead is put a
   pose in the RAM the main board shares with the I/O board at reset (the camera looking ahead),
   where the tracker's position would be; the board does the same (0.285 doesn't, nor `-mame285`).
-  How the real tracker reaches the board, and what it reports, is open; MAME marks the set not
-  working.
+  The headset's look is on the first pad's right stick, as MAME's pull request 17027 has it (see
+  "MAME after 0.289"). How the real tracker reaches the board, and what it reports, is open; MAME
+  marks the set not working.
 
 ## The second I/O board
 
@@ -357,6 +358,12 @@ MAME has had no release since 0.289 (July 2026). These are its changes since the
   with nothing more clipped.
 - **The MPEG decoder's joint-stereo bands** (commit f43983b62): arqMDL already decoded them as
   ISO 11172-3 has them. See "The digital sound board".
+- **The headset's look** (pull request 17027, not merged yet), for 5c6c3da3. MAME has two analog
+  controls, yaw and pitch, each 0x00 to 0xff and 0x80 looking ahead. At the start of each field
+  (scanline 0) it writes them into the shared RAM's words at 0x86 and 0x8a, over the pose put there at
+  reset: 12868 + (value - 0x80) × 5000 / 128, up to about 35 degrees each way. arqMDL does the same
+  from the first pad's right stick (left and up low, as MAME's stick controls), and not with
+  `-mame285`. Centred, the words are the reset pose's.
 
 **Not ported.** Each set ran 3,000 fields of a scripted game to check whether it does what these
 change.
@@ -378,10 +385,8 @@ change.
 
 **Open pull requests:**
 
-- **17027** hooks up one set's headset (5c6c3da3). Each field, it writes a yaw and a pitch from two
-  analog controls into the shared RAM where the tracker's pose goes (the words at 0x86 and 0x8a),
-  in place of the fixed pose MAME writes at reset. It also notes that the set's first MultiPCM ROM
-  is all zeros, most likely a bad dump.
+- **17027** hooks up one set's headset (5c6c3da3): ported (see above). It also notes that the set's
+  first MultiPCM ROM is all zeros, most likely a bad dump.
 - **17083** emulates the R360 tower's own board (837-7337) for one set (7604f009), in place of
   MAME's table of replies. That board has two Z80s, a V9958 for the attendant's monitor, and the
   servo drives. It needs a kanji ROM that the set's zip doesn't have.
