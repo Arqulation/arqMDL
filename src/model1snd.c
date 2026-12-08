@@ -173,6 +173,9 @@ static inline uint16_t romWord(uint32_t a) {
 	return a + 1 < romSize ? (uint16_t) (rom[a] << 8 | rom[a + 1]) : 0;
 }
 
+// Below it, a word of the program is the ROM's (busRead's first case, inside the ROM): set with the ROM.
+static uint32_t fetchLimit;
+
 static uint16_t busRead(unsigned upper, unsigned lower, uint32_t a) {
 	(void) upper;
 	if (a < 0x40000) {
@@ -254,6 +257,8 @@ static void busWrite(unsigned upper, unsigned lower, uint32_t a, uint16_t data) 
 #define M68K_IDLE(clocks) (snd.clock += (clocks))
 #define M68K_WAIT(clocks) (snd.clock += (clocks))
 #define M68K_READ(upper, lower, address, data) busRead((upper), (lower), (address))
+// The program's words straight from the ROM, which busRead would give (the rest through it).
+#define M68K_FETCH(address) ((address) < fetchLimit ? (uint16_t) (rom[(address)] << 8 | rom[(address) + 1]) : busRead(1, 1, (address)))
 #define M68K_WRITE(upper, lower, address, data) busWrite((upper), (lower), (address), (data))
 #define M68K_LOCKABLE true
 // An autovectored interrupt's acknowledge cycle: 44 clocks for the interrupt in all, the User's Manual's.
@@ -308,6 +313,7 @@ bool model1sndPower(void) {
 	const struct MdlRegionData* p2 = &mdlGame.region[MDL_REGION_M1AUDIO_PCM2];
 	rom = program->data;
 	romSize = program->data ? program->size : 0;
+	fetchLimit = romSize < 2 ? 0 : romSize - 1 < 0x40000 ? romSize - 1 : 0x40000;
 	pcmRom[0] = p1->data;
 	pcmRomSize[0] = p1->data ? p1->size : 0;
 	pcmRom[1] = p2->data;

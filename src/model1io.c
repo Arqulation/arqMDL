@@ -529,14 +529,19 @@ enum {
 };
 #define CTC_NEVER UINT64_MAX
 
-// The channels' first zero, which the Z80 checks before each instruction: worked out again after any
-// channel's changes (ctcZeros). Not state.
+// The first zero of a channel that interrupts, which the Z80 checks before each instruction: worked out
+// again after any channel's changes (ctcZeros). A channel that doesn't interrupt (the SIO's clocks, at
+// zero every few microseconds) is brought up to where the others were run (ctcRanTo) only when it is read
+// or written: its zeros change nothing else. Not state.
 static uint64_t ctcFirstZero = CTC_NEVER;
+static uint64_t ctcRanTo;
 
 static void ctcZeros(void) {
 	uint64_t at = CTC_NEVER;
 	for (int i = 0; i < 4; i++) {
-		at = io.ctc.ch[i].zeroAt < at ? io.ctc.ch[i].zeroAt : at;
+		if ((io.ctc.ch[i].mode & CTC_INTERRUPT) && io.ctc.ch[i].zeroAt < at) {
+			at = io.ctc.ch[i].zeroAt;
+		}
 	}
 	ctcFirstZero = at;
 }
@@ -557,12 +562,14 @@ static void ctcRunDue(uint64_t clock) {
 }
 
 static inline void ctcRun(uint64_t clock) {
+	ctcRanTo = clock;
 	if (clock >= ctcFirstZero) {
 		ctcRunDue(clock);
 	}
 }
 
 static uint8_t ctcRead(int i) {
+	ctcRunDue(ctcRanTo);
 	// The count left, as MAME works it out from its timer.
 	uint64_t const now = io.clock;
 	if (io.ctc.ch[i].zeroAt == CTC_NEVER || io.ctc.ch[i].waiting) {
@@ -585,7 +592,8 @@ static void ctcWrite(int i, uint8_t data) {
 
 static void ctcWriteChannel(int i, uint8_t data) {
 	uint64_t const now = io.clock - IO_WRITE_LEAD;
-	ctcRun(now);
+	ctcRanTo = now;
+	ctcRunDue(now);
 	if (io.ctc.ch[i].constantNext) {
 		io.ctc.ch[i].tconst = data ? data : 0x100;
 		io.ctc.ch[i].constantNext = false;
