@@ -9,6 +9,7 @@
 #include "dsb.h"
 
 #include "i8251.h"
+#include "inline.h"
 #include "mdl.h"
 #include "model1.h"
 #include "mpeg.h"
@@ -260,11 +261,9 @@ bool dsbPresent(void) {
 }
 
 // Whole instructions, each one that starts before time (MAME's Z80 stops within one at a slice's end; the
-// board's only link to the rest is its i8251, whose clock is the slice's end).
-void dsbRunTo(uint64_t time) {
-	if (!present) {
-		return;
-	}
+// board's only link to the rest is its i8251, whose clock is the slice's end). Out of line: dsbRunTo comes
+// at every edge of the link's clock, and without the board does nothing.
+static OUT_OF_LINE void runTo(uint64_t time) {
 	while (now() < time) {
 		// The i8251's RxRDY is its interrupt line, seen at an instruction's start.
 		if (dsb.irq && z80.iff1 && !z80.ei) {
@@ -276,12 +275,18 @@ void dsbRunTo(uint64_t time) {
 	soundTo(time);
 }
 
+void dsbRunTo(uint64_t time) {
+	if (present) {
+		runTo(time);
+	}
+}
+
 void dsbEdge(int level) {
 	if (!present) {
 		return;
 	}
-	i8251WriteRxc(&dsb.uart, level);
-	i8251WriteTxc(&dsb.uart, level);
+	i8251Rxc(&dsb.uart, level);
+	i8251Txc(&dsb.uart, level);
 }
 
 void dsbRxd(int state) {

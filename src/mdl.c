@@ -256,7 +256,7 @@ void mdlRunFrame(void) {
 		applyPads();
 		model1RunFrame();
 		model1NvramSave(saveData);
-		sound = model1sndRunning();
+		sound = model1sndRunning() && !model1Stopped();
 	}
 	state.frames++;
 	if (sound) {

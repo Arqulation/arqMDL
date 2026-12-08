@@ -26,6 +26,8 @@
 
 #include "model1video.h"
 
+#include "inline.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,31 +191,107 @@ static inline uint16_t charWord(uint32_t i) {
 
 #define ALLOW_ALL UINT64_MAX
 
+// The tiles of each map's rows that are in its second drawing (bit 15 of their words), a bit a column: a
+// row's are made when a field first reads it (rowPriAt has the field they were made in).
+static uint64_t rowPri[4][64];
+static uint32_t rowPriAt[4][64];
+static uint32_t fieldsDrawn;
+
+static inline uint64_t rowPriority(int map, int r) {
+	if (rowPriAt[map][r] != fieldsDrawn) {
+		uint32_t const base = (uint32_t) map * 0x1000 + (uint32_t) r * 64;
+		uint64_t pri = 0;
+		for (int c = 0; c < 64; c++) {
+			pri |= (uint64_t) (tileWord(base + (uint32_t) c) >> 15) << c;
+		}
+		rowPri[map][r] = pri;
+		rowPriAt[map][r] = fieldsDrawn;
+	}
+	return rowPri[map][r];
+}
+
+static inline int lowestBit(uint64_t v) {
+#if defined(__GNUC__)
+	return __builtin_ctzll(v);
+#else
+	int n = 0;
+	for (; !(v & 1); v >>= 1) {
+		n++;
+	}
+	return n;
+#endif
+}
+
 // One line of a map, at the screen's x0 to x1 (not included), its source line sy and the screen's x
 // plus xoff its column (both wrapping at 512). allow has a bit for each 8-pixel block of the screen
 // (62 of them) that the window mask gives to this map (all of them in the special modes). In the
 // normal mode a pixel is drawn where its block is allowed and either opaque is asked for or the pixel
 // isn't pen 0 and its tile is in this drawing (tpri); in the special modes (MAME's tilemap draw), where
 // its tile is in this drawing and either opaque is asked for or it isn't pen 0. A tile's row at a time.
-static void tileSpan(uint32_t* row, int map, int sy, int xoff, int x0, int x1, int tpri, bool opaque,
-	uint64_t allow, bool special) {
+// (Made in four kinds below, for the modes and opaque or not: each a loop of its own.)
+static ALWAYS_INLINE void tileSpan(uint32_t* row, int map, int sy, int xoff, int x0, int x1, int tpri,
+	bool opaque, uint64_t allow, bool special) {
+	if (x0 >= x1) {
+		return;
+	}
 	uint32_t const base = (uint32_t) map * 0x1000 + (uint32_t) (sy >> 3) * 64;
 	uint32_t const fine = (uint32_t) (sy & 7) * 2;
 	bool const anyTile = opaque && !special;  // every tile is drawn, whichever drawing it is in
-	int x = x0;
-	while (x < x1) {
-		int const sx = (x + xoff) & 511;
-		int run = 8 - (sx & 7);
+	// Where every block from x0 to x1 is allowed (always in the special modes), no pixel needs the test.
+	int const lo = x0 >> 3, hi = (x1 - 1) >> 3;
+	uint64_t const span = (UINT64_MAX >> (63 - hi)) & ~(((uint64_t) 1 << lo) - 1);
+	bool const every = (allow & span) == span;
+	// The tiles from x0 to x1 (at most 63, so no column twice), a bit each from the first, at column c0
+	// with its first sub pixels left of x0; then only those in this drawing.
+	int const sx0 = (x0 + xoff) & 511;
+	int const c0 = sx0 >> 3, sub = sx0 & 7;
+	int const tiles = ((x1 - x0 - 1 + sub) >> 3) + 1;
+	uint64_t want = UINT64_MAX;
+	if (!anyTile) {
+		uint64_t const pri = rowPriority(map, sy >> 3);
+		want = tpri ? pri : ~pri;
+		if (c0) {
+			want = want >> c0 | want << (64 - c0);
+		}
+	}
+	want &= tiles >= 64 ? UINT64_MAX : ((uint64_t) 1 << tiles) - 1;
+	while (want) {
+		int const k = lowestBit(want);
+		want &= want - 1;
+		int const shift = k ? 0 : sub;
+		int const x = x0 - sub + 8 * k + shift;
+		int run = 8 - shift;
 		if (run > x1 - x) {
 			run = x1 - x;
 		}
-		uint16_t const val = tileWord(base + (uint32_t) (sx >> 3));
-		if (anyTile || (val >> 15) == tpri) {
-			uint32_t const w = (uint32_t) (val & 0x3fff) * 16 + fine;
-			uint32_t bits = (uint32_t) charWord(w) << 16 | charWord(w + 1);
-			if (bits || opaque) {
-				const uint32_t* const pal = pens + ((val >> 7) & 0xff) * 16;
-				bits <<= 4 * (sx & 7);
+		// Where some blocks aren't allowed: the one or two this tile's pixels fall in.
+		bool tileEvery = every;
+		if (!every) {
+			uint64_t const first = allow >> (x >> 3) & 1, last = allow >> ((x + run - 1) >> 3) & 1;
+			if (!(first | last)) {
+				continue;
+			}
+			tileEvery = first & last;
+		}
+		uint16_t const val = tileWord(base + (uint32_t) ((c0 + k) & 63));
+		uint32_t const w = (uint32_t) (val & 0x3fff) * 16 + fine;
+		uint32_t bits = (uint32_t) charWord(w) << 16 | charWord(w + 1);
+		if (bits || opaque) {
+			const uint32_t* const pal = pens + ((val >> 7) & 0xff) * 16;
+			bits <<= 4 * shift;
+			uint32_t* const p = row + x;
+			if (tileEvery && opaque) {
+				for (int n = 0; n < run; n++, bits <<= 4) {
+					p[n] = pal[bits >> 28];
+				}
+			} else if (tileEvery) {
+				for (int n = 0; n < run; n++, bits <<= 4) {
+					uint32_t const pen = bits >> 28;
+					if (pen) {
+						p[n] = pal[pen];
+					}
+				}
+			} else {
 				for (int i = x; i < x + run; i++, bits <<= 4) {
 					uint32_t const pen = bits >> 28;
 					if ((pen || opaque) && (allow >> (i >> 3) & 1)) {
@@ -222,25 +300,50 @@ static void tileSpan(uint32_t* row, int map, int sy, int xoff, int x0, int x1, i
 				}
 			}
 		}
-		x += run;
 	}
 }
 
-// The blocks of a line the window mask gives to the even map of a pair (win false) or the odd one.
+static OUT_OF_LINE void spanNormal(uint32_t* row, int map, int sy, int xoff, int tpri, uint64_t allow) {
+	tileSpan(row, map, sy, xoff, 0, WIDTH, tpri, false, allow, false);
+}
+
+static OUT_OF_LINE void spanNormalOpaque(uint32_t* row, int map, int sy, int xoff, int tpri, uint64_t allow) {
+	tileSpan(row, map, sy, xoff, 0, WIDTH, tpri, true, allow, false);
+}
+
+static OUT_OF_LINE void spanSpecial(uint32_t* row, int map, int sy, int xoff, int x0, int x1, int tpri) {
+	tileSpan(row, map, sy, xoff, x0, x1, tpri, false, ALLOW_ALL, true);
+}
+
+static OUT_OF_LINE void spanSpecialOpaque(uint32_t* row, int map, int sy, int xoff, int x0, int x1, int tpri) {
+	tileSpan(row, map, sy, xoff, x0, x1, tpri, true, ALLOW_ALL, true);
+}
+
+// A line of the special modes.
+static inline void specialSpan(uint32_t* row, int map, int sy, int xoff, int x0, int x1, int tpri, bool opaque) {
+	if (opaque) {
+		spanSpecialOpaque(row, map, sy, xoff, x0, x1, tpri);
+	} else {
+		spanSpecial(row, map, sy, xoff, x0, x1, tpri);
+	}
+}
+
+static inline uint16_t reverse16(uint16_t v) {
+	v = (uint16_t) ((v >> 1 & 0x5555) | (v & 0x5555) << 1);
+	v = (uint16_t) ((v >> 2 & 0x3333) | (v & 0x3333) << 2);
+	v = (uint16_t) ((v >> 4 & 0x0f0f) | (v & 0x0f0f) << 4);
+	return (uint16_t) (v >> 8 | v << 8);
+}
+
+// The blocks of a line the window mask gives to the even map of a pair (win false) or the odd one: each
+// word of the mask has the first of its 16 blocks in its top bit, set for the odd map.
 static uint64_t windowBlocks(uint32_t maskBase, int y, bool win) {
 	uint64_t allow = 0;
 	for (int i = 0; i < 4; i++) {
-		uint16_t m = tileWord(maskBase + (uint32_t) y * 4 + (uint32_t) i);
-		if (win) {
-			m = (uint16_t) ~m;
-		}
-		for (int b = 0; b < 16 && i * 16 + b < WIDTH / 8; b++) {
-			if (!(m & (0x8000 >> b))) {
-				allow |= (uint64_t) 1 << (i * 16 + b);
-			}
-		}
+		uint16_t const m = tileWord(maskBase + (uint32_t) y * 4 + (uint32_t) i);
+		allow |= (uint64_t) reverse16(win ? m : (uint16_t) ~m) << (i * 16);
 	}
-	return allow;
+	return allow & (((uint64_t) 1 << (WIDTH / 8)) - 1);
 }
 
 // MAME's segas24_tile_device::draw_common for layer (0 to 7: the map's number times two, plus which
@@ -275,7 +378,7 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 				for (int y = 0; y < HEIGHT; y++) {
 					int const l1 = y >= v ? l ^ 1 : l;
 					int const h = tileWord(hscrtb + y) & 0x1ff;
-					tileSpan(out + y * WIDTH, l1, (y + sy0) & 511, -h, 0, WIDTH, tpri, opaque, ALLOW_ALL, true);
+					specialSpan(out + y * WIDTH, l1, (y + sy0) & 511, -h, 0, WIDTH, tpri, opaque);
 				}
 			} else {
 				for (int y = 0; y < HEIGHT; y++) {
@@ -283,8 +386,8 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 					int const h = hs & 0x1ff;
 					int const l1 = hs & 0x200 ? layer : layer ^ 1;
 					int const split = h < WIDTH ? h : WIDTH;
-					tileSpan(out + y * WIDTH, l1, (y + sy0) & 511, -h, 0, split, tpri, opaque, ALLOW_ALL, true);
-					tileSpan(out + y * WIDTH, l1 ^ 1, (y + sy0) & 511, -h, split, WIDTH, tpri, opaque, ALLOW_ALL, true);
+					specialSpan(out + y * WIDTH, l1, (y + sy0) & 511, -h, 0, split, tpri, opaque);
+					specialSpan(out + y * WIDTH, l1 ^ 1, (y + sy0) & 511, -h, split, WIDTH, tpri, opaque);
 				}
 			}
 		} else {
@@ -293,14 +396,14 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 				int const v = (-vscr) & 0x1ff;
 				int const l = (-vscr) & 0x200 ? layer : layer ^ 1;
 				for (int y = 0; y < HEIGHT; y++) {
-					tileSpan(out + y * WIDTH, y < v ? l : l ^ 1, (y + sy0) & 511, -h, 0, WIDTH, tpri, opaque, ALLOW_ALL, true);
+					specialSpan(out + y * WIDTH, y < v ? l : l ^ 1, (y + sy0) & 511, -h, 0, WIDTH, tpri, opaque);
 				}
 			} else {
 				int const l = hscr & 0x200 ? layer : layer ^ 1;
 				int const split = h < WIDTH ? h : WIDTH;
 				for (int y = 0; y < HEIGHT; y++) {
-					tileSpan(out + y * WIDTH, l, (y + sy0) & 511, -h, 0, split, tpri, opaque, ALLOW_ALL, true);
-					tileSpan(out + y * WIDTH, l ^ 1, (y + sy0) & 511, -h, split, WIDTH, tpri, opaque, ALLOW_ALL, true);
+					specialSpan(out + y * WIDTH, l, (y + sy0) & 511, -h, 0, split, tpri, opaque);
+					specialSpan(out + y * WIDTH, l ^ 1, (y + sy0) & 511, -h, split, WIDTH, tpri, opaque);
 				}
 			}
 		}
@@ -317,7 +420,11 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 		if (allow) {
 			// With bit 15 of the scroll, each line has its own (the vertical scroll still counts lines).
 			int const xoff = (-(hscr & 0x8000 ? tileWord(hscrtb + y) : hscr)) & 0x1ff;
-			tileSpan(out + y * WIDTH, layer, (sy0 + y) & 511, xoff, 0, WIDTH, tpri, opaque, allow, false);
+			if (opaque) {
+				spanNormalOpaque(out + y * WIDTH, layer, (sy0 + y) & 511, xoff, tpri, allow);
+			} else {
+				spanNormal(out + y * WIDTH, layer, (sy0 + y) & 511, xoff, tpri, allow);
+			}
 		}
 	}
 }
@@ -844,7 +951,7 @@ static int skipDirect(int listOffset) {
 
 // ---- Drawing the quads
 
-static void drawHline(uint32_t* out, int x1, int x2, int y, int32_t color) {
+static ALWAYS_INLINE void drawHline(uint32_t* out, int x1, int x2, int y, int32_t color) {
 	uint32_t* const base = out + y * WIDTH;
 	uint32_t const c = (uint32_t) color & 0xffffff;
 	if (color & MOIRE) {
@@ -1364,6 +1471,11 @@ static uint32_t hudSnapshot[WIDTH * HEIGHT];
 
 void model1VideoRender(const struct Model1VideoRam* ram, uint32_t* out) {
 	R = ram;
+	if (++fieldsDrawn == 0) {
+		// (Every 2^32 fields: no row's tiles were made in field 0.)
+		memset(rowPriAt, 0, sizeof(rowPriAt));
+		fieldsDrawn = 1;
+	}
 	makePens();
 	view.ayyc = (float) cos(view.ayy);
 	view.ayys = (float) sin(view.ayy);

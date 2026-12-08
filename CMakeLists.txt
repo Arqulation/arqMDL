@@ -25,8 +25,9 @@ set_source_files_properties(src/model1video.c PROPERTIES COMPILE_OPTIONS -fwrapv
 target_include_directories(arq_mdl PUBLIC src
 	PRIVATE arqulators/common arqulators/deps/libchdr/deps/miniz-3.1.1)
 target_link_libraries(arq_mdl PUBLIC miniz m PRIVATE arqulators-z80 arqulators-m68k arqulators-opn)
-# -ffp-contract=off keeps the V60's floating point the same on x86-64 and AArch64 (src/cpu/v60/v60.inc).
-target_compile_options(arq_mdl PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+# -ffp-contract=off keeps the V60's floating point the same on x86-64 and AArch64 (src/cpu/v60/v60.inc),
+# and with it -O3 and link-time optimization (below) give the same results as -O2, faster.
+target_compile_options(arq_mdl PRIVATE -O3 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 
 # The NEC V60, Model 1's main processor: a port of MAME's (src/cpu/v60), built with the board's bus.
 # v60test runs it on its own, on programs written from NEC's manual.
@@ -72,4 +73,16 @@ if(ARQ_MDL_APP)
 	arqulators_app(arq_mdl-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
 		LIBS arq_mdl arqulators-libretro)
+endif()
+
+# Link-time optimization for the machine and what runs it: the boards call each other's small functions
+# (a processor's time, a sync) on every instruction, across files.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT ARQ_MDL_IPO OUTPUT ARQ_MDL_IPO_WHY LANGUAGES C)
+if(ARQ_MDL_IPO)
+	foreach(target arq_mdl mdlrun arq_mdl_libretro arq_mdl-app)
+		if(TARGET ${target})
+			set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+		endif()
+	endforeach()
 endif()

@@ -142,8 +142,8 @@ void model1sndEdge(int level) {
 	if (!running) {
 		return;
 	}
-	i8251WriteTxc(&snd.uart, level);
-	i8251WriteRxc(&snd.uart, level);
+	i8251Txc(&snd.uart, level);
+	i8251Rxc(&snd.uart, level);
 }
 
 void model1sndRxd(int state) {

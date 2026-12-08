@@ -77,6 +77,39 @@ void i8251WriteDsr(struct I8251* u, int state);
 void i8251WriteRxc(struct I8251* u, int state);
 void i8251WriteTxc(struct I8251* u, int state);
 
+// The clock lines, with their commonest edges handled here and the rest by i8251WriteRxc and
+// i8251WriteTxc (the same in all). The link's clocks change a million times a second, and most edges
+// change nothing but the line's level: RxC falling, or rising while the receiver isn't enabled, or waits
+// on an idle line with its register all ones (I8251_RX_BUSY is a character under way); TxC rising, or
+// falling short of a bit's last clock.
+enum { I8251_RX_BUSY = 0x06 };
+
+static inline void i8251Rxc(struct I8251* u, int state) {
+	state = state ? 1 : 0;
+	if (!state || u->rxc ||
+		(!u->syncByteCount &&
+			(!(u->command & 4) || (!(u->rcvFlags & I8251_RX_BUSY) && u->rxd && u->rcvRegister == 0xffff)))) {
+		u->rxc = (uint8_t) state;
+		return;
+	}
+	i8251WriteRxc(u, state);
+}
+
+static inline void i8251Txc(struct I8251* u, int state) {
+	state = state ? 1 : 0;
+	if (u->txc == state) {
+		return;
+	}
+	if (state || u->txcCount + 1 != u->baudFactor) {
+		u->txc = (uint8_t) state;
+		if (!state) {
+			u->txcCount++;
+		}
+		return;
+	}
+	i8251WriteTxc(u, state);
+}
+
 // The RxRDY and TxRDY outputs.
 bool i8251RxReady(const struct I8251* u);
 bool i8251TxReady(const struct I8251* u);

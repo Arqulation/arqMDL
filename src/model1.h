@@ -40,6 +40,10 @@ void model1Power(void);
 // Runs one field (424 lines).
 void model1RunFrame(void);
 
+// Whether the board has stopped for good (the V60 met an instruction it doesn't have): frames then run
+// nothing.
+bool model1Stopped(void);
+
 // For the I/O board: runs the board's slices until the V60 has run the one that holds time (in 80 MHz
 // units), before the Z80 makes an access the V60 can see at that time.
 void model1SyncTo(uint64_t time);

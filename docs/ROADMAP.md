@@ -39,6 +39,10 @@ Next, in this order:
    checked by running on from a loaded state (`mdlrun -statetest`) for every set; the controls,
    each set's from MAME's input ports, on the RetroPad; the battery-backed RAM and the EEPROM kept
    between sessions. No options yet: Model 1 has none a player needs (its DIP switches are unused).
+8. Speed: the board at full speed on the slowest handhelds (Cortex-A55 and A510 cores), with
+   headroom for the frontend. Profile first, then make the hot paths faster with every set's
+   picture and sound unchanged wherever that can be had; any change that costs accuracy is written
+   down in `docs/OPEN-QUESTIONS.md`. Timed on one core of each test machine.
 
 ## Model 2 (90 sets, 36 parents; MAME marks 62 not working)
 

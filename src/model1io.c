@@ -529,8 +529,20 @@ enum {
 };
 #define CTC_NEVER UINT64_MAX
 
+// The channels' first zero, which the Z80 checks before each instruction: worked out again after any
+// channel's changes (ctcZeros). Not state.
+static uint64_t ctcFirstZero = CTC_NEVER;
+
+static void ctcZeros(void) {
+	uint64_t at = CTC_NEVER;
+	for (int i = 0; i < 4; i++) {
+		at = io.ctc.ch[i].zeroAt < at ? io.ctc.ch[i].zeroAt : at;
+	}
+	ctcFirstZero = at;
+}
+
 // The channels' zeros up to clock: the interrupts they ask for.
-static void ctcRun(uint64_t clock) {
+static void ctcRunDue(uint64_t clock) {
 	for (int i = 0; i < 4; i++) {
 		struct CtcChannel* c = &io.ctc.ch[i];
 		while (c->zeroAt <= clock) {
@@ -540,6 +552,13 @@ static void ctcRun(uint64_t clock) {
 			c->down = (uint8_t) c->tconst;
 			c->zeroAt += c->period;
 		}
+	}
+	ctcZeros();
+}
+
+static inline void ctcRun(uint64_t clock) {
+	if (clock >= ctcFirstZero) {
+		ctcRunDue(clock);
 	}
 }
 
@@ -557,7 +576,14 @@ static uint8_t ctcRead(int i) {
 // already), where MAME's trace puts a timer started by it.
 enum { IO_WRITE_LEAD = 4 };
 
+static void ctcWriteChannel(int i, uint8_t data);
+
 static void ctcWrite(int i, uint8_t data) {
+	ctcWriteChannel(i, data);
+	ctcZeros();
+}
+
+static void ctcWriteChannel(int i, uint8_t data) {
 	uint64_t const now = io.clock - IO_WRITE_LEAD;
 	ctcRun(now);
 	if (io.ctc.ch[i].constantNext) {
@@ -835,6 +861,7 @@ bool model1ioPower(bool second, bool r360, const uint8_t* bios, uint32_t biosSiz
 		io.ctc.ch[i].tconst = 0x100;
 		io.ctc.ch[i].zeroAt = CTC_NEVER;
 	}
+	ctcZeros();
 	for (int i = 0; i < 2; i++) {
 		io.pio[i].mode = PIO_INPUT;
 		io.pio[i].mask = 0xff;
@@ -871,7 +898,7 @@ void model1ioStep(void) {
 		// An interrupt the CTC asks for by now is taken before the next instruction (in mode 2, its
 		// vector from the daisy chain), as MAME's Z80 sees its line at an instruction's start.
 		ctcRun(io.clock);
-		if (ctcIrq() && z80.iff1 && !z80.ei) {
+		if (z80.iff1 && !z80.ei && ctcIrq()) {
 			z80Irq(ctcAck());
 			return;
 		}
@@ -921,6 +948,7 @@ void model1ioStateSave(void* data) {
 void model1ioStateLoad(const void* data) {
 	memcpy(&io, data, sizeof(io));
 	z80UnpackFlags();
+	ctcZeros();
 }
 
 void model1ioTrace(FILE* file) {

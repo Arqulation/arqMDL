@@ -6,12 +6,15 @@
 
 #include "i8251.h"
 
+#include "inline.h"
+
 struct I8251Lines i8251Lines[I8251_UNITS];
 
 enum { NEXT_COMMAND, NEXT_MODE, NEXT_SYNC1, NEXT_SYNC2 };
 enum { PARITY_NONE, PARITY_ODD, PARITY_EVEN, PARITY_MARK, PARITY_SPACE };
 enum { STOP_BITS_0, STOP_BITS_1, STOP_BITS_1_5, STOP_BITS_2 };
 enum { RECEIVE_WAITING_FOR_START_BIT = 0x01, RECEIVE_SYNCHRONISED = 0x02, RECEIVE_FULL = 0x04 };
+_Static_assert(I8251_RX_BUSY == (RECEIVE_SYNCHRONISED | RECEIVE_FULL), "i8251.h's I8251_RX_BUSY");
 enum { TRANSMIT_EMPTY = 0x01 };
 
 static void txdLine(struct I8251* u, int state) {
@@ -466,7 +469,8 @@ void i8251WriteDsr(struct I8251* u, int state) {
 	u->dsr = !state;
 }
 
-void i8251WriteRxc(struct I8251* u, int state) {
+// (Out of line, as i8251Txc and i8251Rxc call these only when an edge has work to do.)
+OUT_OF_LINE void i8251WriteRxc(struct I8251* u, int state) {
 	state = state ? 1 : 0;
 	if (!u->rxc && state) {
 		if (u->syncByteCount) {
@@ -478,7 +482,7 @@ void i8251WriteRxc(struct I8251* u, int state) {
 	u->rxc = (uint8_t) state;
 }
 
-void i8251WriteTxc(struct I8251* u, int state) {
+OUT_OF_LINE void i8251WriteTxc(struct I8251* u, int state) {
 	state = state ? 1 : 0;
 	if (u->txc != state) {
 		u->txc = (uint8_t) state;

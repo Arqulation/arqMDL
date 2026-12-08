@@ -8,6 +8,7 @@
 #include "model1.h"
 #include "dsb.h"
 #include "i8251.h"
+#include "inline.h"
 #include "model1io.h"
 #include "model1snd.h"
 #include "model1video.h"
@@ -167,6 +168,18 @@ enum { RUN_NONE, RUN_V60, RUN_TGP };
 static int running;        // the processor running its part of the slice
 static int32_t runCycles;  // what it was given, less what a sync took back (MAME's m_cycles_running)
 static uint64_t headAt;    // the board's first event (MAME's first timer): a sync before it cuts the slice
+// The earliest of the board's rarer events (its timers, the FIFOs' syncs, the halt lines' changes and
+// the interrupt line's sync), which nextEventAt checks on every slice: worked out again only after one
+// of them changes (rareChanged). Not state.
+static uint64_t rareAt;
+static bool rareStale = true;
+// How far a halted TGP has yet to let its cycles pass, 0 for nowhere (tgpPass). Not state: frames end with
+// none.
+static uint64_t tgpPassTo;
+
+static inline void rareChanged(void) {
+	rareStale = true;
+}
 
 // The TGP's time after n cycles, in units, rounded down (n cycles are 6n units less 3n/10^7).
 static inline uint64_t tgpUnits(uint64_t n) {
@@ -213,6 +226,7 @@ static uint64_t syncNow(void) {
 static void haltLine(struct HaltLine* line, bool state) {
 	if (line->at == NEVER_AT) {
 		line->at = syncNow();
+		rareChanged();
 	}
 	line->state = state;
 }
@@ -225,12 +239,14 @@ static inline void mb86233Stall(void);
 static void fifoReset(struct Fifo* f) {
 	memset(f, 0, sizeof(*f));
 	f->syncEmptyAt = f->syncFullAt = NEVER_AT;
+	rareChanged();
 }
 
 // A word out: none, if it is empty (the reader is stalled; `writer` is the other side's halt line).
 static uint32_t fifoPop(struct Fifo* f, bool readerIsV60, struct HaltLine* writer) {
 	if (!f->count) {
 		f->syncEmptyAt = syncNow();
+		rareChanged();
 		if (readerIsV60) {
 			model1Counts.fifoEmptyReads++;
 			v60Stall();
@@ -266,6 +282,7 @@ static void fifoPush(struct Fifo* f, uint32_t v, bool writerIsV60, struct HaltLi
 		}
 		if (f->extraCount == 1) {
 			f->syncFullAt = syncNow();
+			rareChanged();
 		}
 		return;
 	}
@@ -280,6 +297,7 @@ static void fifoPush(struct Fifo* f, uint32_t v, bool writerIsV60, struct HaltLi
 // The checks at the sync: an empty FIFO halts its reader, a full one with words aside its writer.
 static void fifoSyncEmpty(struct Fifo* f, struct HaltLine* reader) {
 	f->syncEmptyAt = NEVER_AT;
+	rareChanged();
 	if (!f->count && !f->emptyTriggered) {
 		f->emptyTriggered = true;
 		haltLine(reader, true);
@@ -288,6 +306,7 @@ static void fifoSyncEmpty(struct Fifo* f, struct HaltLine* reader) {
 
 static void fifoSyncFull(struct Fifo* f, struct HaltLine* writer) {
 	f->syncFullAt = NEVER_AT;
+	rareChanged();
 	while (f->extraCount && f->count < 16) {
 		f->data[(f->head + f->count) & 15] = f->extra[0];
 		f->count++;
@@ -319,6 +338,7 @@ static void irqLine(int state) {
 	}
 	if (m1.irqSyncAt == NEVER_AT) {
 		m1.irqSyncAt = syncNow();
+		rareChanged();
 	}
 }
 
@@ -405,6 +425,7 @@ static void timerSetPeriod(int i, uint16_t period) {
 	}
 	m1.timerPeriod[i] = period;
 	m1.timerAt[i] = nowAt() + (uint64_t) 0x800 * period * M1_V60_UNITS;
+	rareChanged();
 }
 
 // ---- The board's registers
@@ -645,7 +666,33 @@ static inline void out32(uint32_t p, uint32_t v) {
 
 // ---- The V60
 
+// An instruction the V60 doesn't have stops the board for good, as MAME's fatal error stops its machine:
+// the jump goes back to the frame's start, from wherever in the frame it comes (setting it costs every
+// register that calls keep, so it is set once a frame, not in every slice of the V60's). It is GCC's own
+// (which keeps only the frame, the stack and where to go back to) where there is one, and elsewhere one
+// that leaves the signal mask alone (on some systems setjmp saves it, with a system call).
+#if defined(__GNUC__) && !defined(__clang__)
+static void* fatalJump[5];
+#define FATAL_SET() __builtin_setjmp(fatalJump)
+#define FATAL_JUMP() __builtin_longjmp(fatalJump, 1)
+#elif defined(_WIN32)
 static jmp_buf fatalJump;
+#define FATAL_SET() setjmp(fatalJump)
+#define FATAL_JUMP() longjmp(fatalJump, 1)
+#else
+static jmp_buf fatalJump;
+#define FATAL_SET() _setjmp(fatalJump)
+#define FATAL_JUMP() _longjmp(fatalJump, 1)
+#endif
+
+// (Out of line: GCC's jump may not be made from the function that set it, which inlining could make it.)
+#if defined(__GNUC__)
+__attribute__((noinline, cold, noreturn))
+#endif
+static void fatalStop(void) {
+	FATAL_JUMP();
+}
+
 static FILE* traceFile;
 
 static void traceLine(void);
@@ -664,7 +711,7 @@ static void traceLine(void);
 #define V60_OUT32(p, v) out32((p), (uint32_t) (v))
 #define V60_IRQ_VECTOR() irqVector()
 #define V60_FATAL(...) \
-	(snprintf(model1Counts.fatalText, sizeof(model1Counts.fatalText), __VA_ARGS__), longjmp(fatalJump, 1))
+	(snprintf(model1Counts.fatalText, sizeof(model1Counts.fatalText), __VA_ARGS__), fatalStop())
 #define V60_HOOK() \
 	do { \
 		if (traceFile) \
@@ -896,6 +943,7 @@ void model1TraceTgp(FILE* file) {
 void model1Power(void) {
 	memset(&m1, 0, sizeof(m1));
 	memset(&model1Counts, 0, sizeof(model1Counts));
+	tgpPassTo = 0;
 	// The battery-backed RAM starts all ones (MAME notes that at least one set depends on it), or as
 	// the set's own default.
 	const uint8_t* nvram = region(MDL_REGION_NVRAM, 0, sizeof(m1.ramA));
@@ -939,6 +987,7 @@ void model1Power(void) {
 	m1.lineAt = M1_LINE_UNITS;
 	m1.edgeAt = M1_EDGE_UNITS;
 	m1.timerAt[0] = m1.timerAt[1] = NEVER_AT;
+	rareChanged();
 	running = RUN_NONE;
 	runCycles = 0;
 	// The I/O board, of either kind, with the cabinet's controls at rest.
@@ -985,63 +1034,93 @@ static void headsetLook(void) {
 	m1.dpram[0x8b] = (uint8_t) (pitch >> 8);
 }
 
-// The V60's part of a slice: to the target, or (halted) letting the time pass. An instruction it doesn't
-// have stops it for good.
-static void runV60(uint64_t* target) {
+// The V60's cycles; the cycles it ran.
+static OUT_OF_LINE int32_t v60RunCycles(int32_t cycles) {
+	running = RUN_V60;
+	runCycles = cycles;
+	v60.icount = 0;
+	v60Run(cycles);
+	running = RUN_NONE;
+	return runCycles - v60.icount;
+}
+
+// The V60's part of a slice: to the target, or (halted) letting the time pass. It returns the slice's end,
+// the target or where it stopped short of it.
+static uint64_t runV60(uint64_t target) {
 	uint64_t const local = m1.v60Total * M1_V60_UNITS;
-	if (*target < local + M1_V60_UNITS) {
-		return;
+	if (target < local + M1_V60_UNITS) {
+		return target;
 	}
-	int32_t const cycles = (int32_t) ((*target - local) / M1_V60_UNITS);
+	int32_t const cycles = (int32_t) ((target - local) / M1_V60_UNITS);
 	int32_t ran = cycles;
 	if (!m1.v60Halted && !m1.stopped) {
-		running = RUN_V60;
-		runCycles = cycles;
-		v60.icount = 0;
-		if (setjmp(fatalJump)) {
-			m1.stopped = true;
-			model1Counts.fatal++;
-		} else {
-			v60Run(cycles);
-		}
-		ran = runCycles - v60.icount;
-		running = RUN_NONE;
+		ran = v60RunCycles(cycles);
 		model1Counts.instructions += (uint64_t) ran / 8;
 	} else if (m1.v60Halted) {
 		model1Counts.v60Halted += (uint64_t) ran;
 	}
 	m1.v60Total += (uint64_t) ran;
 	uint64_t const now = m1.v60Total * M1_V60_UNITS;
-	if (now < *target) {
-		*target = now > m1.time ? now : m1.time;
+	if (now < target) {
+		return now > m1.time ? now : m1.time;
+	}
+	return target;
+}
+
+// The TGP's cycles; the cycles it ran. (Out of line, as the TGP is halted most of the time: its part of a
+// slice is then only its time.)
+static OUT_OF_LINE int32_t tgpRunCycles(int32_t cycles) {
+	running = RUN_TGP;
+	runCycles = cycles;
+	tgp.icount = cycles;
+	mb86233Run();
+	running = RUN_NONE;
+	return runCycles - tgp.icount;
+}
+
+// A halted TGP's part (or an absent one's): its cycles let pass, to the target. Its slices one by one or
+// all at once come to the same count (it reaches the target's last whole cycle, or stays where it ran past
+// it), so where the slice's end is known without it (runSliceCpus) it waits, until the TGP's count is next
+// needed (tgpPassTo).
+static void tgpPass(uint64_t target) {
+	int64_t const left = tgpFineTo(target, m1.tgpTotal);
+	if (left >= M1_TGP_FINE) {
+		uint64_t const n = (uint64_t) left / M1_TGP_FINE;
+		model1Counts.tgpHalted += n;
+		m1.tgpTotal += n;
+	}
+}
+
+static inline void tgpCatchUp(void) {
+	if (tgpPassTo) {
+		tgpPass(tgpPassTo);
+		tgpPassTo = 0;
 	}
 }
 
 // The TGP's part, the same way, with its cycle as MAME's scheduler has it. A target it ends short of goes
 // back to its time rounded down, which brings the same cycles for the V60, whose time is whole units.
-static void runTgp(uint64_t* target) {
-	int64_t const left = tgpFineTo(*target, m1.tgpTotal);
+static uint64_t runTgp(uint64_t target) {
+	tgpCatchUp();
+	int64_t const left = tgpFineTo(target, m1.tgpTotal);
 	if (left < M1_TGP_FINE) {
-		return;
+		return target;
 	}
-	int32_t const cycles = (int32_t) (left / M1_TGP_FINE);
+	int32_t const cycles = (int32_t) ((uint64_t) left / M1_TGP_FINE);
 	int32_t ran = cycles;
 	if (!m1.tgpHalted && tgpPresent) {
-		running = RUN_TGP;
-		runCycles = cycles;
-		tgp.icount = cycles;
-		mb86233Run();
-		ran = runCycles - tgp.icount;
-		running = RUN_NONE;
+		ran = tgpRunCycles(cycles);
 		model1Counts.tgpCycles += (uint64_t) ran;
 	} else {
 		model1Counts.tgpHalted += (uint64_t) ran;
 	}
 	m1.tgpTotal += (uint64_t) ran;
-	if (tgpFineTo(*target, m1.tgpTotal) > 0) {
+	// (What is left is tgpFineTo(target, m1.tgpTotal), less the cycles run.)
+	if (left - (int64_t) ran * M1_TGP_FINE > 0) {
 		uint64_t const now = tgpUnits(m1.tgpTotal);
-		*target = now > m1.time ? now : m1.time;
+		return now > m1.time ? now : m1.time;
 	}
+	return target;
 }
 
 static bool frameDone;
@@ -1052,22 +1131,29 @@ static inline uint64_t earliest(uint64_t a, uint64_t b) {
 
 // The board's next event: the link's clock's next edge (every 80 units: it runs at 500 kHz), a line, a
 // timer, or a sync due.
-static uint64_t nextEventAt(void) {
-	uint64_t at = m1.edgeAt;
-	at = earliest(at, m1.lineAt);
-	for (int i = 0; i < 2; i++) {
-		if (m1.timerPeriod[i]) {
-			at = earliest(at, m1.timerAt[i]);
+static uint64_t rareEventAt(void) {
+	if (rareStale) {
+		uint64_t at = NEVER_AT;
+		for (int i = 0; i < 2; i++) {
+			if (m1.timerPeriod[i]) {
+				at = earliest(at, m1.timerAt[i]);
+			}
 		}
+		at = earliest(at, m1.fifoIn.syncEmptyAt);
+		at = earliest(at, m1.fifoIn.syncFullAt);
+		at = earliest(at, m1.fifoOut.syncEmptyAt);
+		at = earliest(at, m1.fifoOut.syncFullAt);
+		at = earliest(at, m1.v60Halt.at);
+		at = earliest(at, m1.tgpHalt.at);
+		at = earliest(at, m1.irqSyncAt);
+		rareAt = at;
+		rareStale = false;
 	}
-	at = earliest(at, m1.fifoIn.syncEmptyAt);
-	at = earliest(at, m1.fifoIn.syncFullAt);
-	at = earliest(at, m1.fifoOut.syncEmptyAt);
-	at = earliest(at, m1.fifoOut.syncFullAt);
-	at = earliest(at, m1.v60Halt.at);
-	at = earliest(at, m1.tgpHalt.at);
-	at = earliest(at, m1.irqSyncAt);
-	return at;
+	return rareAt;
+}
+
+static uint64_t nextEventAt(void) {
+	return earliest(earliest(m1.edgeAt, m1.lineAt), rareEventAt());
 }
 
 static void renderField(void) {
@@ -1086,16 +1172,19 @@ static void renderField(void) {
 	model1VideoRender(&ram, mdlVideo);
 }
 
-// What is due when a slice ends: the board's events (MAME's timers), then the syncs.
-static void runEvents(void) {
+// What is due when a slice ends: the board's events (MAME's timers), then the syncs. Each slice ends at an
+// edge of the link's clock, so the edge is here and the rest, far rarer, out of line: it keeps the slice's
+// own path short. (The timers and the syncs are among the rarer events: none is due before rareEventAt.)
+// (Not marked cold: the compiler would take what only they call, the drawing, as cold too.)
+static OUT_OF_LINE void runTimers(uint64_t now);
+static OUT_OF_LINE void runLine(void);
+static OUT_OF_LINE void runSyncs(uint64_t now);
+
+// (Out of line itself, as one copy that takes in the chips' edges, where its callers would each call them.)
+static OUT_OF_LINE void runEvents(void) {
 	uint64_t const now = m1.time;
-	for (int i = 0; i < 2; i++) {
-		if (m1.timerPeriod[i] && m1.timerAt[i] <= now) {
-			if (!(m1.irqMask & 1)) {
-				irqRaise(0);
-			}
-			m1.timerAt[i] += (uint64_t) 0x800 * m1.timerPeriod[i] * M1_V60_UNITS;
-		}
+	if (rareEventAt() <= now) {
+		runTimers(now);
 	}
 	if (m1.edgeAt <= now) {
 		// The link's clocks (the sound board's first, as MAME made them): TxC then RxC on each chip. Each
@@ -1106,43 +1195,67 @@ static void runEvents(void) {
 		dsbRunTo(m1.edgeAt);
 		m1.edgeAt += M1_EDGE_UNITS;
 		model1sndEdge(level);
-		i8251WriteTxc(&m1.uart, level);
-		i8251WriteRxc(&m1.uart, level);
+		i8251Txc(&m1.uart, level);
+		i8251Rxc(&m1.uart, level);
 		dsbEdge(level);
 	}
 	if (m1.lineAt <= now) {
-		m1.lineAt += M1_LINE_UNITS;
-		if (++m1.line == M1_LINES) {
-			m1.line = 0;
-		}
-		if (m1.line == 0 && m1.blankEnds) {
-			// MAME draws the field when the vertical blank ends, before the field's number goes up.
-			m1.blankEnds = false;
-			renderField();
-			m1.frame++;
-			model1Counts.pc = PC;
-			frameDone = true;
-		}
-		if (m1.line == 0 && (mdlGame.set->features & MDL_TRACKER) && !model1Mame285) {
-			headsetLook();
-		}
-		if (m1.line == M1_VBLANK_LINE) {
-			m1.blankEnds = true;
-			// MAME 0.285 raises it whatever the mask holds, as it does its sound interrupt.
-			if (!(m1.irqMask & 2) || model1Mame285) {
-				irqRaise(1);
+		runLine();
+	}
+	if (rareEventAt() <= now) {
+		runSyncs(now);
+	}
+}
+
+static void runTimers(uint64_t now) {
+	for (int i = 0; i < 2 && rareEventAt() <= now; i++) {
+		if (m1.timerPeriod[i] && m1.timerAt[i] <= now) {
+			if (!(m1.irqMask & 1)) {
+				irqRaise(0);
 			}
-			// MAME's end_frame: the display lists swap every other field when bit 2 says so.
-			if ((m1.listctl[0] & 4) && (m1.frame & 1)) {
-				m1.listctl[0] ^= 0x40;
-			}
-		} else if (m1.line == M1_VBLANK_LINE / 2 && model1Mame285) {
-			// MAME 0.285's sound interrupt, unmasked: level 0 for one set by its own name (not its
-			// clones'), level 3 for the rest.
-			irqRaise(mdlGame.set->name == 0xf33db1e4 ? 0 : 3);
+			m1.timerAt[i] += (uint64_t) 0x800 * m1.timerPeriod[i] * M1_V60_UNITS;
+			rareChanged();
 		}
 	}
-	// The syncs, until none is due (a FIFO's check can ask for a halt, due at once).
+}
+
+// A line's end: the field drawn at the end of the vertical blank, which begins at M1_VBLANK_LINE with its
+// interrupt.
+static void runLine(void) {
+	m1.lineAt += M1_LINE_UNITS;
+	if (++m1.line == M1_LINES) {
+		m1.line = 0;
+	}
+	if (m1.line == 0 && m1.blankEnds) {
+		// MAME draws the field when the vertical blank ends, before the field's number goes up.
+		m1.blankEnds = false;
+		renderField();
+		m1.frame++;
+		model1Counts.pc = PC;
+		frameDone = true;
+	}
+	if (m1.line == 0 && (mdlGame.set->features & MDL_TRACKER) && !model1Mame285) {
+		headsetLook();
+	}
+	if (m1.line == M1_VBLANK_LINE) {
+		m1.blankEnds = true;
+		// MAME 0.285 raises it whatever the mask holds, as it does its sound interrupt.
+		if (!(m1.irqMask & 2) || model1Mame285) {
+			irqRaise(1);
+		}
+		// MAME's end_frame: the display lists swap every other field when bit 2 says so.
+		if ((m1.listctl[0] & 4) && (m1.frame & 1)) {
+			m1.listctl[0] ^= 0x40;
+		}
+	} else if (m1.line == M1_VBLANK_LINE / 2 && model1Mame285) {
+		// MAME 0.285's sound interrupt, unmasked: level 0 for one set by its own name (not its
+		// clones'), level 3 for the rest.
+		irqRaise(mdlGame.set->name == 0xf33db1e4 ? 0 : 3);
+	}
+}
+
+// The syncs, until none is due (a FIFO's check can ask for a halt, due at once).
+static void runSyncs(uint64_t now) {
 	for (bool again = true; again;) {
 		again = false;
 		if (m1.fifoIn.syncEmptyAt <= now) {
@@ -1164,15 +1277,18 @@ static void runEvents(void) {
 		if (m1.v60Halt.at <= now) {
 			m1.v60Halted = m1.v60Halt.state;
 			m1.v60Halt.at = NEVER_AT;
+			rareChanged();
 			again = true;
 		}
 		if (m1.tgpHalt.at <= now) {
 			m1.tgpHalted = m1.tgpHalt.state;
 			m1.tgpHalt.at = NEVER_AT;
+			rareChanged();
 			again = true;
 		}
 		if (m1.irqSyncAt <= now) {
 			m1.irqSyncAt = NEVER_AT;
+			rareChanged();
 			for (int i = 0; i < m1.irqQueued; i++) {
 				v60SetIrq(m1.irqQueue[i]);
 			}
@@ -1189,16 +1305,34 @@ static void runEvents(void) {
 // link's clock and the main board's end of the link). So a slice's events wait until the 68000 has passed
 // them.
 static void runSliceCpus(void) {
-	uint64_t target = nextEventAt();
-	headAt = target;
+	uint64_t const end = nextEventAt();
+	headAt = end;
 	// MAME runs the processors in its order, the V60 then the TGP, but a halted one after those that
 	// aren't (its list of them puts a suspended one at the end).
+	uint64_t target;
 	if (m1.v60Halted && !m1.tgpHalted) {
-		runTgp(&target);
-		runV60(&target);
+		target = runV60(runTgp(end));
 	} else {
-		runV60(&target);
-		runTgp(&target);
+		target = runV60(end);
+		// The commonest slice: the V60 to the event, with no sync asked for, and the TGP halted. The
+		// slice ends at the event whatever the TGP's cycle (the V60 is less than one of its own short, and
+		// the TGP is less than one short or past it: see below), so the TGP's part waits.
+		if (target == end && headAt == end && (m1.tgpHalted || !tgpPresent) && nextEventAt() == end) {
+			tgpPassTo = end;
+			m1.cpuAt = end;
+			m1.eventsWaiting = true;
+			return;
+		}
+		target = runTgp(target);
+	}
+	// MAME pulls the slice back to where the TGP's last whole cycle ended (most slices: a cycle is
+	// 5.9999997 units), and its next slice, up to the event, then runs neither processor. With no sync
+	// asked for and the V60 and the TGP each less than a cycle short of the event, that empty slice is taken
+	// with this one: nothing else sees the board's time between (the other boards reach it only through
+	// model1SyncTo and model1SyncEvents, which run on to the same place).
+	if (target < end && headAt == end && nextEventAt() == end && m1.v60Total * M1_V60_UNITS + M1_V60_UNITS > end &&
+		tgpFineTo(end, m1.tgpTotal) < M1_TGP_FINE) {
+		target = end;
 	}
 	m1.cpuAt = target;
 	m1.eventsWaiting = true;
@@ -1313,11 +1447,12 @@ bool model1StateLoad(const void* data, size_t size) {
 	running = RUN_NONE;
 	runCycles = 0;
 	headAt = NEVER_AT;
+	tgpPassTo = 0;
+	rareChanged();
 	return true;
 }
 
-void model1RunFrame(void) {
-	frameDone = false;
+static OUT_OF_LINE void runFrame(void) {
 	while (!frameDone) {
 		bool const io = model1ioRunning(), snd = model1sndRunning();
 		if (io && (!snd || model1ioTime() <= model1sndTime())) {
@@ -1334,4 +1469,25 @@ void model1RunFrame(void) {
 			runSliceCpus();
 		}
 	}
+}
+
+bool model1Stopped(void) {
+	return m1.stopped;
+}
+
+void model1RunFrame(void) {
+	if (m1.stopped) {
+		return;
+	}
+	frameDone = false;
+	if (FATAL_SET()) {
+		// What was running stops where it was, the frame unfinished.
+		m1.stopped = true;
+		model1Counts.fatal++;
+		running = RUN_NONE;
+		tgpCatchUp();
+		return;
+	}
+	runFrame();
+	tgpCatchUp();
 }
