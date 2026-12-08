@@ -221,10 +221,12 @@ The second kind follows MAME 0.289's model1io2.cpp and the TMPZ84C015's parts it
   it; 0.285's trace shows a sound program waiting on it. Reads at the chip's other three addresses
   give 0, as ymfm has them; the chip's own behaviour there isn't settled.
 - **The MultiPCM** follows MAME's model, worked out in floating point from figures measured off the
-  chip. Its pan table is made with `pow` in double precision; whether MAME's resolves to the float
-  version, which could change an entry's last bit, hasn't been checked. A write after selecting one
-  of the voice numbers that map to no voice (7, 15, 23, 31) reaches past MAME's array of voices;
-  here it is dropped.
+  chip, with two changes MAME made after 0.289: voice registers 7 to 10, and the attack's curve (see
+  "MAME after 0.289").
+  - Its pan table is made with `pow` in double precision. Whether MAME's resolves to the float
+    version, which could change an entry's last bit, hasn't been checked.
+  - A write after selecting one of the voice numbers that map to no voice (7, 15, 23, 31) reaches
+    past MAME's array of voices; here it is dropped.
 - **The mix and the rate.** MAME's mix (the YM3438 at 0.30, each MultiPCM at 0.5 and clamped
   first) is resampled to the frontend's rate by averaging each output sample's time, so loudness
   matches MAME's and the samples don't.
@@ -237,8 +239,9 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
 - **The decoder** gives the same samples as MAME's: built on its own beside MAME's file, the two
   decode all 7281 frames of the set's data the same, bit for bit, with 802 decodes cut short by a
   limit along the way. One place differs from MAME's on purpose: joint stereo's bands above its
-  bound. MAME's loop for them stops at the bound, so it drops them and reads the rest of the frame
-  out of step; here they are decoded as ISO 11172-3 has them. The set's data is all plain stereo
+  bound. MAME 0.289's loop for them stops at the bound, so it drops them and reads the rest of the
+  frame out of step. Here they are decoded as ISO 11172-3 has them, and MAME has made the same
+  fix since 0.289. The set's data is all plain stereo
   (128 kbit/s at 32 kHz), so this doesn't change what it plays.
 - **When a write is heard.** MAME brings the board's stream up to date only at its own sound
   updates, so a write is heard from the start of the update it falls in; here each 32 kHz sample is
@@ -325,3 +328,60 @@ modelled in C, not run, so its open questions are MAME's.
 - One set's sound program is loaded twice by MAME, the second time only its first 128 KB (MAME's own
   comment on the line is a question mark). arqMDL does the same.
 
+## MAME after 0.289
+
+MAME has had no release since 0.289 (July 2026). These are its changes since then, to early December
+2026, to the parts of MAME the board follows, and what arqMDL does with each.
+
+**Ported:**
+
+- **The V60's immediate destination** (pull request 16010). See "The V60".
+- **The polygon RAM** (pull request 16892) is 0x8000 words. See "The video".
+- **Objects with out-of-range addresses** (pull request 16877): an object whose color or polygon
+  address is out of range isn't drawn. In 3,000 fields of a scripted game, none of the ten sets
+  sends one.
+- **The MultiPCM's voice registers 7 to 10** (commit d65391dcf).
+  - Registers 7 to 9 are the envelope: attack and first decay rates, decay level and second decay
+    rate, and rate correction and release rate. Register 10 is the amplitude LFO's depth. Choosing a
+    sample loads all four from its header, and registers past 10 are ignored.
+  - 0.289 took register 7 as the amplitude LFO's depth and clamped any higher register to 7.
+  - Two sets' sound programs (86b7dc9f and f540c081) write 0x0f to register 9, 244 times in 3,000
+    fields of a game. That is a release rate of 15, so the voice stops at key off. Under 0.289 the
+    same write set the voice's tremolo to its deepest.
+- **The MultiPCM's attack** (pull request 16177) rises exponentially from -63 dB, which matches the
+  YMF278B manual's attack times. 0.289 ramped it in a straight line in decibels from silence. A
+  sample that attacks at once sounds the same either way.
+- **What the two MultiPCM changes do to the sound:** in 3,000 fields of a scripted game on four sets
+  (86b7dc9f, f540c081, f33db1e4 and 88f85dfc), the sound differs from 0.289's in only one to three
+  seconds of each. Over the whole game, the difference comes to 0.6 to 3.5% of the sound's RMS,
+  with nothing more clipped.
+- **The MPEG decoder's joint-stereo bands** (commit f43983b62): arqMDL already decoded them as
+  ISO 11172-3 has them. See "The digital sound board".
+
+**Not ported.** Each set ran 3,000 fields of a scripted game to check whether it does what these
+change.
+
+- **The i8251:**
+  - A command that sets internal reset is taken as a plain 0x40, other bits and all (pull request
+    16863). No set does this.
+  - Clearing SBRK ends a break, and a false start bit is caught (16874). No set clears SBRK, and
+    the link here never glitches.
+  - RxRDY is driven only when it changes (16894). Here the interrupt line is worked out from TxRDY
+    and RxRDY's levels whenever it is needed, so a repeated level can't drop an interrupt.
+  - TxRDY comes back only after the write recovery time (16994). Here it comes back at once, so the
+    main board's serial interrupt after each byte the V60 sends could come a few of the chip's
+    clocks early.
+- **The Z80 CTC** starts its timer when a channel goes from counter to timer mode without a reset
+  (commit 99552e54d). No set does this.
+- **The Z80 SIO's interrupt, DMA and status handling** (commits f6dfb51ef and ac746b061). The sets
+  never set the SIO up for interrupts or DMA (see "The second I/O board").
+
+**Open pull requests:**
+
+- **17027** hooks up one set's headset (5c6c3da3). Each field, it writes a yaw and a pitch from two
+  analog controls into the shared RAM where the tracker's pose goes (the words at 0x86 and 0x8a),
+  in place of the fixed pose MAME writes at reset. It also notes that the set's first MultiPCM ROM
+  is all zeros, most likely a bad dump.
+- **17083** emulates the R360 tower's own board (837-7337) for one set (7604f009), in place of
+  MAME's table of replies. That board has two Z80s, a V9958 for the attendant's monitor, and the
+  servo drives. It needs a kanji ROM that the set's zip doesn't have.

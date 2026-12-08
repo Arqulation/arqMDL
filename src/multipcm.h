@@ -1,8 +1,8 @@
 /* Copyright (c) 2026 Magnominus
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
- * Follows MAME 0.289's multipcm.cpp and gew.cpp (BSD-3-Clause; copyright Miguel Angel Horna); see
- * LICENSES/BSD-3-Clause-MAME.txt. */
+ * Follows MAME 0.289's multipcm.cpp and gew.cpp (BSD-3-Clause; copyright Miguel Angel Horna), with the
+ * voice registers 7-10 as MAME has them after 0.289; see LICENSES/BSD-3-Clause-MAME.txt. */
 
 // Sega's MultiPCM (315-5560, Yamaha's YMW-258-F "GEW8"): 28 voices playing 8- and 12-bit samples from
 // its own ROM, with an envelope, a level, a pan and two LFOs each. It makes a sample every 224 of its
@@ -24,7 +24,7 @@ struct MultiPcmLfo {
 };
 
 struct MultiPcmSlot {
-	uint8_t regs[8];
+	uint8_t regs[11];
 	bool playing;
 	struct {
 		uint32_t start, loop, end;

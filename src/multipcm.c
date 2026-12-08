@@ -173,7 +173,11 @@ static void envelopeCalc(struct MultiPcmSlot* s) {
 static int32_t envelopeUpdate(struct MultiPcmSlot* s) {
 	switch (s->envelope.state) {
 	case ATTACK:
-		s->envelope.volume += s->envelope.attackRate;
+		// A fixed share of what is left closed each sample, not a straight line in decibels: the YMF278B
+		// manual's attack times are 67 steps (0-100%) of att -= (att >> 4) + 1 from 0x2a0, and this stays
+		// within 3% of them (MAME after 0.289; 0.289 ramped from 0 in a straight line).
+		s->envelope.volume += (int32_t) (((int64_t) ((0x817 << (EG_SHIFT - 1)) - s->envelope.volume) *
+				s->envelope.attackRate) >> 24);
 		if (s->envelope.volume >= 0x3ff << EG_SHIFT) {
 			s->envelope.state = DECAY1;
 			if (s->envelope.decay1Rate >= 0x400 << EG_SHIFT) {
@@ -217,7 +221,7 @@ static void retrigger(struct MultiPcmSlot* s) {
 	s->totalLevel = s->destTotalLevel << TL_SHIFT;
 	envelopeCalc(s);
 	s->envelope.state = ATTACK;
-	s->envelope.volume = 0;
+	s->envelope.volume = (0x3ff - 0x2a0) << EG_SHIFT;  // the attack starts at -63 dB (see envelopeUpdate)
 }
 
 static void updateStep(struct MultiPcmSlot* s) {
@@ -273,8 +277,11 @@ static void writeSlot(struct MultiPcmSlot* s, const struct MultiPcmRom* rom, int
 		break;
 	case 1:  // the sample, which brings its envelope and LFO settings with it (as on the YMF278)
 		initSample(s, rom, (uint32_t) (s->regs[1] | (s->regs[2] & 1) << 8));
+		s->regs[7] = (uint8_t) (s->sample.attackReg << 4 | s->sample.decay1Reg);
+		s->regs[8] = (uint8_t) (s->sample.decayLevel << 4 | s->sample.decay2Reg);
+		s->regs[9] = (uint8_t) (s->sample.keyRateScale << 4 | s->sample.releaseReg);
 		writeSlot(s, rom, 6, s->sample.lfoVibratoReg);
-		writeSlot(s, rom, 7, s->sample.lfoAmplitudeReg);
+		writeSlot(s, rom, 10, s->sample.lfoAmplitudeReg);
 		if (s->playing) {
 			retrigger(s);
 		}
@@ -306,14 +313,28 @@ static void writeSlot(struct MultiPcmSlot* s, const struct MultiPcmRom* rom, int
 		}
 		break;
 	case 6:  // the LFOs' frequency and the pitch LFO's depth
-	case 7:  // the amplitude LFO's depth
+	case 10:  // the amplitude LFO's depth
 		s->lfoFrequency = (s->regs[6] >> 3) & 7;
 		s->vibrato = s->regs[6] & 7;
-		s->tremolo = s->regs[7] & 7;
+		s->tremolo = s->regs[10] & 7;
 		if (data) {
 			lfoComputeStep(&s->pitchLfo, s->lfoFrequency, s->vibrato);
 			lfoComputeStep(&s->amplitudeLfo, s->lfoFrequency, s->tremolo);
 		}
+		break;
+	// The envelope: 7 attack and first decay rates, 8 decay level and second decay rate, 9 rate
+	// correction and release rate (MAME after 0.289; 0.289 took 7 as the amplitude LFO's depth and
+	// clamped any register past 7 to it, so a release rate written to 9 set the deepest tremolo).
+	case 7:
+	case 8:
+	case 9:
+		s->sample.attackReg = s->regs[7] >> 4;
+		s->sample.decay1Reg = s->regs[7] & 0xf;
+		s->sample.decayLevel = s->regs[8] >> 4;
+		s->sample.decay2Reg = s->regs[8] & 0xf;
+		s->sample.keyRateScale = s->regs[9] >> 4;
+		s->sample.releaseReg = s->regs[9] & 0xf;
+		envelopeCalc(s);
 		break;
 	}
 }
@@ -321,7 +342,7 @@ static void writeSlot(struct MultiPcmSlot* s, const struct MultiPcmRom* rom, int
 void multiPcmWrite(struct MultiPcm* m, const struct MultiPcmRom* rom, int offset, uint8_t data) {
 	switch (offset) {
 	case 0:
-		if (m->curSlot < MULTIPCM_VOICES) {
+		if (m->curSlot < MULTIPCM_VOICES && m->address < 11) {  // registers past 10 aren't known
 			writeSlot(&m->slots[m->curSlot], rom, (int) m->address, data);
 		}
 		break;
@@ -329,7 +350,7 @@ void multiPcmWrite(struct MultiPcm* m, const struct MultiPcmRom* rom, int offset
 		m->curSlot = (uint32_t) valueToChannel[data & 0x1f];
 		break;
 	case 2:
-		m->address = data > 7 ? 7 : data;
+		m->address = data;
 		break;
 	}
 }

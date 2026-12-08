@@ -547,9 +547,9 @@ static void buildNextSegments(struct MpegAudio* m, int step) {
 		band++;
 	}
 	// Joint stereo's bands above its bound: one set of samples for both channels, each scaled by its own
-	// channel's factors. MAME stops this loop at the bound too, so that it never runs, drops those bands and
-	// reads the rest of the frame out of step; it runs to the last band here, as ISO 11172-3 has it
-	// (docs/OPEN-QUESTIONS.md).
+	// channel's factors. MAME 0.289 stops this loop at the bound too, so that it never runs, drops those
+	// bands and reads the rest of the frame out of step; it runs to the last band here, as ISO 11172-3 has
+	// it and as MAME does after 0.289 (docs/OPEN-QUESTIONS.md).
 	while (band < m->totalBands) {
 		readBandValueTriplet(m, 0, band);
 		m->bdata[1][0][band] = m->bdata[0][0][band];
