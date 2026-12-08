@@ -58,6 +58,24 @@ target_link_libraries(mb86233test PRIVATE m)
 target_compile_options(mb86233test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 add_test(NAME mb86233test COMMAND mb86233test)
 
+# The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its
+# own, on programs written from Intel's manual.
+add_executable(i960test tests/i960test.c)
+target_include_directories(i960test PRIVATE src/cpu/i960)
+target_link_libraries(i960test PRIVATE m)
+target_compile_options(i960test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+add_test(NAME i960test COMMAND i960test)
+# i960fuzz makes random tests and runs them on it, for tools/i960fuzz.py to compare with MAME's i960;
+# i960fuzz-mame has MAME 0.285's few places where the port does otherwise (tools/i960fuzz-mame.inc).
+foreach(fuzz i960fuzz i960fuzz-mame)
+	add_executable(${fuzz} tools/i960fuzz.c)
+	target_include_directories(${fuzz} PRIVATE src/cpu/i960)
+	target_link_libraries(${fuzz} PRIVATE m)
+	target_compile_options(${fuzz} PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+	target_compile_definitions(${fuzz} PRIVATE NDEBUG)
+endforeach()
+target_compile_definitions(i960fuzz-mame PRIVATE I960FUZZ_MAME)
+
 # mdlrun runs a set without a frontend.
 add_executable(mdlrun tools/mdlrun.c)
 target_link_libraries(mdlrun PRIVATE arq_mdl)

@@ -94,6 +94,102 @@ And it checks the port against MAME, not against the chip: where both are wrong 
   instructions) is ported as it is: the lockstep check shows it does what MAME does, not what the chip
   does. The manual still decides, and hasn't been read for these yet.
 
+## The i960
+
+### Where the port differs from MAME 0.289
+
+The port follows Intel's 80960KB Programmer's Reference Manual (March 1988) where it and MAME differ.
+Each of these has a test in `tests/i960test.c` that MAME's code fails: built with MAME's versions
+(`tools/i960fuzz-mame.inc`), `i960test` fails exactly these checks.
+
+- **addc:** the manual sets the carry from the ordinal sum. MAME adds in 32 bits and widens the
+  result afterwards, so its carry is never set, and the manual's own example of a 64-bit add comes
+  out wrong.
+- **subc:** MAME subtracts src1 plus the carry (a borrow) and never sets the carry. The port takes
+  src2 - src1 - 1 + the carry, with the carry the ordinal sum's carry out (set is no borrow, as the
+  i960's compares set it), so that subc chains for a 64-bit subtract. The scanned manual's action
+  line reads "src2 - (src1 - 1) + C", which can't chain; the port's reading is the one that does,
+  and is open until a later Intel manual or a board settles it.
+- **dmovt:** MAME clears the arithmetic controls' upper 16 bits with the condition code, the rounding
+  mode among them. The manual changes only the condition code.
+- **modi:** MAME adds the divisor to a remainder that isn't 0 when src2 * src1, in 32 bits, is
+  negative. The product wraps for large operands: 0x40000000 modulo -3 is 1 there, -2 in the port,
+  which tests whether the operands' signs differ (the manual: a remainder that isn't 0 has the
+  divisor's sign).
+- **faultno:** MAME branches where the condition code is 000, as if it were bno. The manual raises a
+  constraint-range fault there; the port stops at `I960_FATAL`, as it and MAME do for the other
+  fault-if instructions.
+- **Rounding to the nearest** (rounding mode 00, for cvtri, cvtril, roundr and roundrl): MAME uses
+  C's round(), which takes ties away from 0 (2.5 to 3). The manual's mode 00 is to the nearest even
+  (2.5 to 2).
+- **The priority an interrupt sets:** MAME clears bits 8 to 12 of the process controls (its comment
+  says the priority), then ors the interrupt's level into the priority field (bits 16 to 20). An
+  interrupt taken in another's handler leaves the two levels or'd: 10, then 12, gives 14. The manual
+  sets the priority to the interrupt's and clears trace enable and trace-fault pending, as the port
+  does.
+
+Where MAME's C is undefined or its host traps, the port does this:
+
+- **Division by 0** (remo, remi, modi, divi, ediv) **and -2^31 by -1**: MAME's host stops with a
+  divide error, and the port stops at `I960_FATAL`. divo by 0 gives 0, as MAME's does (a "HACK" in
+  its source).
+- **A register pair from g15** (emul, ediv, cvtril, cvtzril) and **movre's third word past g15 or
+  fp3**: MAME reads or writes the word after its registers. The port reads 0 and writes nothing.
+- **movl, movt and movq onto overlapping registers:** MAME's memcpy is undefined there; the port
+  reads the source before writing. A source past g15 reads 0.
+- **A conversion to an integer out of range, or of a NaN:** the lowest integer, as MAME's x86-64
+  build gives.
+
+And these are as MAME's, which the lockstep check showed:
+
+- **Word accesses at an address not aligned:** the i960's own (instruction fetches, the calls'
+  frames, the interrupt table, synmov) drop the low two bits, as MAME's bus does; loads and stores
+  are split into bytes.
+- **movre** copies its three words one at a time, so that a source the destination overlaps gives
+  the words already copied.
+
+### The lockstep check against MAME
+
+`tools/i960fuzz.c`, `tools/i960fuzz.lua` and `tools/i960fuzz.py` run random code on the port and on
+MAME 0.285's i960 (on an original Model 2 board, its interrupts off, through its debugger) and compare
+them after every instruction: IP, the arithmetic and process controls, all 32 registers and the
+clocks, and at the end the bytes each wrote. A test is 16 random words of code in 256 KB of the work
+RAM, filled with words from a fixed seed, a quarter of them addresses into it, with random registers
+and controls at priority 31. Tests that write outside the RAM or over the harness's own code, or
+reach an instruction MAME stops at, are dropped.
+
+Eight seeds of 3,000 tests (21 to 28) were run, and 150 tests for each of 163 opcodes (`-op`): 48,450
+tests.
+
+- **What differed:** 2,121 tests, each at an instruction where the port follows the manual (see
+  above): 992 at subc, 943 at dmovt, 143 at modi, 43 at addc.
+- **With MAME 0.285's versions** built into the port instead (`i960fuzz-mame`), all 48,450 ran the
+  same: 178,548 instructions, in 290 instruction forms (alterbit counted by bit).
+- **Where MAME stopped:** 198 tests, at an opcode MAME doesn't have or a fault it doesn't take, each
+  after the port had stopped the test (outside the RAM or at a lower priority). Each was compared as far as MAME's
+  trace went.
+
+### Not settled
+
+- **The register sets on the chip.** The manual's 80960KB has four sets of local registers, the
+  current one among them: the fourth call deep stores the oldest set to its frame, which adds 24
+  clocks to the call, and a return to a stored set adds 24. MAME keeps four sets besides the current
+  one, stores the current set (not the oldest) when they're full, and charges nothing for either. The
+  values restored are the same; what is in the frames in memory before a flushreg, and the clocks,
+  differ. The port keeps MAME's until Model 2's timing is looked at as a whole: MAME's i960 has no
+  wait states either, so one piece of the manual's timing alone may not bring the board closer.
+- **Timing.** The cycles are MAME's for each instruction. Its call and ret take the manual's 9 and 7
+  clocks (appendix C, zero-wait-state memory); the rest haven't been checked against the appendix one
+  by one.
+- **Faults** aren't raised, as in MAME: an instruction that would raise one does what MAME's does,
+  or stops at `I960_FATAL` where MAME stops (opcodes it doesn't have, reserved operands, supervisor
+  calls). If a set's code relies on a fault, it comes from the manual's chapter on faults.
+- **Floating point** is in double precision, as MAME's, not the chip's 80-bit extended: the
+  extended-real instructions (movre, cpysre) and the floating-point registers keep 64 bits.
+- **The transcendental instructions** are the C library's sin, cos, tan, atan2, log2, pow and fmod,
+  as MAME's: on the desktop both use the same glibc. Another C library may round the last bit
+  differently.
+
 ## The Model 1 board
 
 - **What the traces compare with.** The MAME here is 0.285; the board follows 0.289. `mdlrun

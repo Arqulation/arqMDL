@@ -61,6 +61,22 @@ Next, in this order:
 The i960 is an interpreter. The SHARC and MB86235 are ported from MAME's interpreters, then given
 recompilers with Arqulators' emit/, since the ARM machines need them.
 
+Next, in this order (the original board and 2A first):
+
+1. Done: the i960, ported from MAME's interpreter (`src/cpu/i960`), tested on its own against
+   Intel's manual (`tests/i960test.c`) and checked against MAME's own i960 in lockstep on random code
+   on an original Model 2 board (`tools/i960fuzz.*`, a test program only), each difference settled
+   (`docs/OPEN-QUESTIONS.md`).
+2. The original board's memory map, interrupts and timers, the i960's FIFOs to the MB86234 (the
+   MB86233 port's other variant in MAME), Model 1's sound and I/O boards, traced against MAME 0.285
+   until a set waits for its geometry.
+3. The textured polygons (MAME 0.289's `model2_v.cpp` and `model2rd.ipp`) over the tile layers Model 1
+   already draws.
+4. 2A-CRX: its 68000 and SCSP sound board and the 315-5649 I/O chip; the 315-5881 and 315-5838
+   protection chips where its sets have them.
+5. Controls, options, save states and speed, as for Model 1. Then 2B-CRX (the SHARC) and 2C-CRX (the
+   MB86235).
+
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 
 - **Main processor:** PowerPC 603e at 66 MHz (Step 1.0) or 100 MHz (Step 1.5), and a 603e-class chip
