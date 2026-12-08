@@ -278,13 +278,20 @@ modelled in C, not run, so its open questions are MAME's.
   so where 0.285 shows black the board shows their color 0 (grey there), and in one field 0.285
   shows none of the credit text that 0.289's drawing does. 0.285's source hasn't been read to
   confirm what changed.
-- **What MAME leaves to chance:** a display list without an end, an upload or object outside the
-  color RAM, polygon RAM or ROM, and more polygons than its arrays hold run past MAME's arrays or
-  never stop. Here the walk stops after 65,536 commands, reads outside give 0, writes outside are
-  dropped and polygons past 32,768 in a viewport are dropped, each counted (`mdlrun` prints them). None
-  of the sets that get that far does any of it in its first 1,500 fields.
-- **The polygon RAM** is 0x40000 words, what MAME saves in its save states (it allocates 0x400000);
-  the sets use under 0x600.
+- **What MAME 0.289 leaves to chance:** a display list without an end, an upload or object outside
+  the color RAM, polygon RAM or ROM, and more polygons than its arrays hold. These run past MAME's
+  arrays or never stop. Here each is counted (`mdlrun` prints the counts):
+  - the walk stops after 65,536 commands;
+  - an object with its color or polygon address out of range isn't drawn, as in MAME after 0.289;
+  - uploads to the polygon RAM wrap;
+  - other reads outside give 0, and other writes outside are dropped;
+  - polygons past 32,768 in a viewport are dropped.
+
+  None of the sets does any of these in its first 1,500 fields. In 3,000 fields of a scripted game,
+  none sends an out-of-range address or a list without an end.
+- **The polygon RAM** is 0x8000 words, with uploads wrapping in it. That follows MAME after 0.289,
+  which presumes it to be the memory board's four 32K x 8 SRAMs. (0.289 allocated 0x400000 words and
+  saved 0x40000.) The sets use under 0x600.
 - **When the picture is drawn:** at the end of the vertical blank, before the field's number goes
   up, as MAME does with VIDEO_UPDATE_AFTER_VBLANK. The drawing sets bit 6 of the list control from
   bit 3 when bit 2 is clear, which the V60 can read.
@@ -292,6 +299,29 @@ modelled in C, not run, so its open questions are MAME's.
 ## The sets
 
 - MAME 0.289 marks two of the three TGP program ROMs (315-5711 and 315-5724) as bad dumps. The sets
-  load with them, and the core says so.
+  load with them, and the core says so. 315-5711 as 0.289 lists it is a repair of the older dump: two
+  bits were set that shouldn't have been (MAME pull request 15649). One made a branch land in the
+  middle of a routine's setup. The other made a loop add 2 to every result of a collision test, so
+  that it never hit. A zip that still holds the older dump (CRC c5ddb8fc) has the two bits cleared
+  as it loads, which gives 0.289's file.
+- **One set's collisions** (9c6d08e2: fighters missing hits, or both falling to one) are fixed in
+  MAME 0.289 and here, though 0.289 still marks the set not working and its source's header still
+  lists them as broken. The cause was the TGP's RAM port: the set keeps its collision spheres as four
+  words each (X, Y, Z, radius), in four blocks of 30 at 0x800, 0x880, 0x900 and 0x980 (two buffers a
+  fighter), and its TGP program reads each coordinate across all 30 through page 4 (address bit 18),
+  which steps four words at a time (MAME pull request 15582, June 2026). 0.285 moved page 4 a word at a
+  time in a separate area, so its fights go differently from about field 2000 of a scripted game.
+  `-mame285` does what 0.285 does there. With it, the scripted game's pictures at fields 2000 and 3000
+  match 0.285's except for the shadows, which are the checkerboard of the other phase (0.289's
+  change). Without it, the fighters stand elsewhere. The V60 hands the spheres over and takes the
+  results back through the FIFOs only, so the V60's speed against the TGP's can't change the outcome.
+- **One set's other known issues in MAME 0.289** (f33db1e4): ship models that disappear for a frame
+  or two ("after recent changes"), and "indeterminate issues" with the analog controls.
+  - Ship models: in 3,000 fields of a scripted game, no field here draws 40 or more quads fewer than
+    the fields on either side. That holds with the V60 at 8 clocks an instruction, and also at 6
+    and at 4, so the V60's speed doesn't cause it here. Whether it happens here at all hasn't been
+    seen.
+  - Analog controls: MAME doesn't say what the issues are, so there is nothing yet to check.
 - One set's sound program is loaded twice by MAME, the second time only its first 128 KB (MAME's own
   comment on the line is a question mark). arqMDL does the same.
+

@@ -36,7 +36,9 @@ enum {
 	FRAC_SHIFT = 16,
 	MOIRE = 0x01000000,  // a quad drawn on every other pixel (a checkerboard)
 	COLOR_RAM_WORDS = 0x100000 - 0x40000,  // MAME's tgp_ram: addresses 0x40000-0xfffff
-	POLY_RAM_WORDS = 0x40000,  // MAME allocates 0x400000 words but saves 0x40000; the sets use under 0x600
+	// MAME after 0.289: "presumed to be the 4x 32Kx8 SRAMs at IC34-IC37 on the memory board", uploads
+	// wrapping in it (0.289 allocated 0x400000 words); the sets use under 0x600.
+	POLY_RAM_WORDS = 0x8000,
 	POINTS = 1 << 16,  // the sets use under 13000 a field
 	QUADS = 1 << 15,  // and under 3000
 	LIST_COMMANDS_MOST = 1 << 16,  // a list walked further than this has no end
@@ -595,11 +597,20 @@ static inline int clampLum(int lumval) {
 // quad that sorts by "the last one's" takes, kept across objects (MAME's note: a set's objects rely on
 // it).
 static void pushObject(uint32_t texAdr, uint32_t polyAdr, uint32_t size, float* oldZ) {
-	if (texAdr == 0xffffffff || size >= 0x1000000) {
+	// An object with its colors or polygons out of range isn't drawn, as in MAME after 0.289 (one set
+	// sends a color address of 0xffffffff, and in an explosion both addresses from the wrong halves of
+	// a table's 8-byte entries; 0.289 skipped only the first, and read past its RAM for the others).
+	if (texAdr + 1 - 0x40000 > COLOR_RAM_WORDS || size >= 0x1000000) {
+		model1VideoCounts.badAddresses++;
 		return;
 	}
 	polyFromRam = polyAdr & 0x800000;
 	polyAdr &= 0x7fffff;
+	uint64_t const polyLimit = polyFromRam ? POLY_RAM_WORDS : R->polyRomSize / 4;
+	if (polyAdr + 6 > polyLimit) {
+		model1VideoCounts.badAddresses++;
+		return;
+	}
 	if (!size) {
 		size = 0xffffffff;
 	}
@@ -627,6 +638,10 @@ static void pushObject(uint32_t texAdr, uint32_t polyAdr, uint32_t size, float* 
 	polyAdr += 6;
 
 	for (uint32_t i = 0; i < size && !full; i++) {
+		if (polyAdr + 10 > polyLimit) {
+			model1VideoCounts.badAddresses++;
+			break;
+		}
 		uint32_t const flags = polyAt(polyAdr);
 		int const type = flags & 3;
 		if (!type) {
@@ -1275,13 +1290,15 @@ static bool listRender(uint32_t* out, int pass) {
 		case 5: {  // the polygon RAM
 			int const adr = (int) readi(lo + 2);
 			int const len = (int) readi(lo + 4);
-			int first, last;
-			uploadRange(adr - 0x800000, len, POLY_RAM_WORDS, &first, &last);
-			for (int i = first; i < last; i++) {
-				video.polyRam[adr - 0x800000 + i] = readi(lo + 2 * i + 6);
+			// Past the RAM's size, only the last words written stay (the same as writing all of them).
+			for (int i = len > POLY_RAM_WORDS ? len - POLY_RAM_WORDS : 0; i < len; i++) {
+				video.polyRam[((uint32_t) adr - 0x800000u + (uint32_t) i) & (POLY_RAM_WORDS - 1)] =
+						readi((int) ((uint32_t) lo + 2u * (uint32_t) i + 6u));
 			}
-			if (last > first && (uint32_t) (adr - 0x800000 + last) > model1VideoCounts.polyRamMost) {
-				model1VideoCounts.polyRamMost = (uint32_t) (adr - 0x800000 + last);
+			if (len > 0 && (adr < 0x800000 || (int64_t) adr - 0x800000 + len > POLY_RAM_WORDS)) {
+				model1VideoCounts.badAddresses++;  // wrapped
+			} else if (len > 0 && (uint32_t) (adr - 0x800000 + len) > model1VideoCounts.polyRamMost) {
+				model1VideoCounts.polyRamMost = (uint32_t) (adr - 0x800000 + len);
 			}
 			lo += 6 + len * 2;
 			continue;

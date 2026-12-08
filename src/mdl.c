@@ -28,7 +28,7 @@ static struct {
 
 // A save state: this header, the frontend's state, then the board's (model1StateSave). A state loads
 // only into the build and the set that saved it.
-enum { STATE_VERSION = 3 };
+enum { STATE_VERSION = 4 };
 struct StateHeader {
 	char magic[4];      // "AMDL"
 	uint32_t version;   // STATE_VERSION

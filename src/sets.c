@@ -106,6 +106,39 @@ static void zipClose(struct Zip* z) {
 }
 
 // The member with this CRC and size, or else with this name's CRC and size (byNameOnly set), -1 for none.
+// Older dumps MAME has since repaired, put right as they load: the file's CRC, the CRC it should have, and
+// the 32-bit words (little-endian, at byte offsets) that differ. The TGP program 315-5711 had two bits
+// set that shouldn't be (MAME pull request 15649, in 0.289): a branch into the middle of a routine's
+// setup, and a loop adding 2 to every result of a collision test, so that it never hit.
+static const struct {
+	uint32_t crc, fixedCrc;
+	struct {
+		uint32_t offset, from, to;
+	} words[2];
+} repairs[] = {
+	{0xc5ddb8fc, 0x6a21f304, {{0x22c, 0xbf60059e, 0xbf60059c}, {0x19f8, 0x39000002, 0x39000000}}},
+};
+
+// Repairs a file of an older dump that the set expects as crc; true if it did.
+static bool repair(uint8_t* data, uint32_t size, uint32_t crc) {
+	for (size_t r = 0; r < sizeof(repairs) / sizeof(repairs[0]); r++) {
+		if (repairs[r].fixedCrc != crc || arqCrc32(data, size) != repairs[r].crc) {
+			continue;
+		}
+		for (size_t w = 0; w < sizeof(repairs[r].words) / sizeof(repairs[r].words[0]); w++) {
+			uint32_t const at = repairs[r].words[w].offset, to = repairs[r].words[w].to;
+			if (at + 4 <= size) {
+				data[at] = (uint8_t) to;
+				data[at + 1] = (uint8_t) (to >> 8);
+				data[at + 2] = (uint8_t) (to >> 16);
+				data[at + 3] = (uint8_t) (to >> 24);
+			}
+		}
+		return arqCrc32(data, size) == crc;
+	}
+	return false;
+}
+
 static int zipFind(struct Zip* z, uint32_t crc, uint32_t name, uint32_t size, bool* byNameOnly) {
 	if (!z->open) {
 		return -1;
@@ -287,6 +320,9 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 		}
 		if ((s->flags & MDL_ROM_BADDUMP) && !(s->flags & MDL_ROM_RELOAD)) {
 			g->badDumps++;
+		}
+		if (byNameOnly && !(s->flags & MDL_ROM_RELOAD) && repair(buffer, fileSize, s->crc)) {
+			g->renamed--;  // now the file MAME 0.289 has
 		}
 		spread(region, s, buffer);
 	}

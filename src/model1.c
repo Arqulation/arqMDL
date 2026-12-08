@@ -723,12 +723,18 @@ static void tgpDataWrite(uint16_t a, uint32_t v) {
 // The external bus: the shared RAM through four address registers (at 0x00, 0x08, 0x10 and 0x18, their
 // data a word above), the table lookups (sine and cosine, arctangent, inverse, inverse square root) and
 // the data ROM at 0x8000-0xffff, in banks of 0x8000 words.
+// Page 4 (address bit 18) walks words four apart: one set keeps spheres there as X, Y, Z and radius and
+// reads each in turn. That is MAME 0.289's fix of the set's collisions; 0.285 had page 4 move a word
+// at a time in words 0x1000 up (its commit calls that a hack), which -mame285 does for traces.
 static inline uint32_t* coproRamAt(int i) {
+	if (model1Mame285 && (m1.coproAdr[i] & 0x40000)) {
+		return &m1.coproRam[0x1000 | (m1.coproAdr[i] & 0x1fff)];
+	}
 	return &m1.coproRam[m1.coproAdr[i] & 0x1fff];
 }
 
 static inline void coproAdrStep(int i) {
-	m1.coproAdr[i] += (m1.coproAdr[i] & 0x40000) ? 4 : 1;  // page 4 walks words four apart
+	m1.coproAdr[i] += (m1.coproAdr[i] & 0x40000) && !model1Mame285 ? 4 : 1;
 }
 
 static uint32_t coproSincos(uint32_t offset) {
@@ -889,8 +895,8 @@ void model1TraceTgp(FILE* file) {
 void model1Power(void) {
 	memset(&m1, 0, sizeof(m1));
 	memset(&model1Counts, 0, sizeof(model1Counts));
-	// The battery-backed RAM starts all ones (MAME: "vf (at least) depends on default being
-	// 1-filled"), or as the set's own default.
+	// The battery-backed RAM starts all ones (MAME notes that at least one set depends on it), or as
+	// the set's own default.
 	const uint8_t* nvram = region(MDL_REGION_NVRAM, 0, sizeof(m1.ramA));
 	if (nvram) {
 		memcpy(m1.ramA, nvram, sizeof(m1.ramA));
