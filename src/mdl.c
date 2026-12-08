@@ -231,12 +231,13 @@ bool mdlLoad(const char* path, char* problem, size_t size) {
 	return true;
 }
 
-void mdlDrawThread(bool on) {
+void mdlThreads(bool on) {
 	model1SetDrawing(on ? M1_DRAW_LINES : 0, on);
+	model1sndThread(on);
 }
 
 void mdlUnload(void) {
-	mdlDrawThread(false);
+	mdlThreads(false);
 	mdlGameFree(&mdlGame);
 	mdlBindingCount = 0;
 }

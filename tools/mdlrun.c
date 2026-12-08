@@ -5,7 +5,7 @@
 // mdlrun runs a set without a frontend:
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
-//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-frameline lines] [-pictures]
+//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures]
 //          set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
@@ -26,7 +26,8 @@
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't).
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
-// draw: 0 by default), or with it. -pictures prints a hash of every frame's picture, one after another.
+// draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
+// as the core does. -pictures prints a hash of every frame's picture, one after another.
 
 #include "mdl.h"
 #include "model1.h"
@@ -101,7 +102,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
-		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] "
+		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] "
 		"[-frameline lines] [-pictures] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
@@ -113,7 +114,7 @@ int main(int argc, char** argv) {
 	const char* shotPath = NULL;
 	const char* inputPath = NULL;
 	const char* savePath = NULL;
-	bool quiet = false, drawThread = false, pictures = false;
+	bool quiet = false, drawThread = false, soundThread = false, pictures = false;
 	long frameLines = -1;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
@@ -142,6 +143,8 @@ int main(int argc, char** argv) {
 			quiet = true;
 		} else if (!strcmp(argv[i], "-drawthread")) {
 			drawThread = true;
+		} else if (!strcmp(argv[i], "-soundthread")) {
+			soundThread = true;
 		} else if (!strcmp(argv[i], "-frameline") && i + 1 < argc) {
 			frameLines = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-pictures")) {
@@ -244,6 +247,7 @@ int main(int argc, char** argv) {
 	if (drawThread || frameLines >= 0) {
 		model1SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M1_DRAW_LINES : 0, drawThread);
 	}
+	model1sndThread(soundThread);
 	uint32_t sound = 0, soundFromState = 0, everyPicture = 0;
 	uint8_t* state = NULL;
 	size_t stateSize = 0;

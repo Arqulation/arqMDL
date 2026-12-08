@@ -9,6 +9,7 @@
 #include "dsb.h"
 #include "i8251.h"
 #include "mdl.h"
+#include "mdlthread.h"
 #include "model1.h"
 #include "multipcm.h"
 #include "resample.h"
@@ -31,7 +32,7 @@ static struct {
 	struct M68000 cpu;
 	uint16_t ram[0x8000];  // 0xf00000: 64 KB as MAME maps it (the board has 16 KB)
 	struct I8251 uart;
-	struct MultiPcm pcm[2];
+	struct MultiPcm pcm[2];  // chips's (below), as the state was saved, as are pcmBank to ymOut
 	uint8_t pcmBank[2];
 	struct Opn ym;
 	uint64_t clock;  // the 68000's clocks since power-on
@@ -43,6 +44,17 @@ static struct {
 } snd;
 
 #define m68k (snd.cpu)
+
+// The sound chips' side of the board, which the thread making their samples has to itself (below): apart
+// from the rest, in cache lines of its own, as the 68000's side writes its own on every instruction. The
+// state has a copy of it (snd.pcm and the rest), made as a state is saved.
+static struct {
+	_Alignas(64) struct MultiPcm pcm[2];
+	uint8_t pcmBank[2];
+	uint64_t pcmAt, ymAt;
+	struct Opn ym;
+	struct Resampler pcmOut, ymOut;
+} chips;
 
 // The ROMs, read from the set at power-on (not state).
 static const uint8_t* rom;
@@ -61,7 +73,7 @@ uint64_t model1sndInstructions;
 
 static struct MultiPcmRom pcmView(int i) {
 	struct MultiPcmRom r = {pcmRom[i], pcmRomSize[i] < 0x100000 ? pcmRomSize[i] : 0x100000, NULL, 0};
-	uint32_t const bank = (uint32_t) snd.pcmBank[i] * 0x100000;
+	uint32_t const bank = (uint32_t) chips.pcmBank[i] * 0x100000;
 	if (pcmRom[i] && bank < pcmRomSize[i]) {
 		r.high = pcmRom[i] + bank;
 		r.highSize = pcmRomSize[i] - bank;
@@ -69,23 +81,195 @@ static struct MultiPcmRom pcmView(int i) {
 	return r;
 }
 
-// The chips' samples up to time (those that start before it), as MAME's streams are brought up to date
-// before a chip is written.
-static void soundTo(uint64_t time) {
-	while (snd.pcmAt < time) {
+// A chip's samples up to time (those that start before it), as MAME's streams are brought up to date
+// before a chip is written. A chip's samples don't depend on how many are made at once, only on what was
+// written to it before each: the MultiPCMs' and the YM3438's are made apart.
+static void pcmTo(uint64_t time) {
+	uint64_t const length = (uint64_t) PCM_PERIOD * snd.outRate;
+	struct MultiPcmRom const r0 = pcmView(0), r1 = pcmView(1);
+	while (chips.pcmAt < time) {
 		int32_t a[2], b[2];
-		struct MultiPcmRom const r0 = pcmView(0), r1 = pcmView(1);
-		multiPcmSample(&snd.pcm[0], &r0, a);
-		multiPcmSample(&snd.pcm[1], &r1, b);
-		resamplePush(&snd.pcmOut, a[0] + b[0], a[1] + b[1], (uint64_t) PCM_PERIOD * snd.outRate);
-		snd.pcmAt += PCM_PERIOD;
+		multiPcmSample(&chips.pcm[0], &r0, a);
+		multiPcmSample(&chips.pcm[1], &r1, b);
+		resamplePush(&chips.pcmOut, a[0] + b[0], a[1] + b[1], length);
+		chips.pcmAt += PCM_PERIOD;
 	}
-	while (snd.ymAt < time) {
+}
+
+static void ymTo(uint64_t time) {
+	uint64_t const length = (uint64_t) YM_PERIOD * snd.outRate;
+	while (chips.ymAt < time) {
 		int16_t y[2];
-		sndYmClock(&snd.ym, y);
-		resamplePush(&snd.ymOut, y[0], y[1], (uint64_t) YM_PERIOD * snd.outRate);
-		snd.ymAt += YM_PERIOD;
+		sndYmClock(&chips.ym, y);
+		resamplePush(&chips.ymOut, y[0], y[1], length);
+		chips.ymAt += YM_PERIOD;
 	}
+}
+
+// ---- The chips on a thread of their own
+
+// The 68000 writes the chips and reads back only the YM3438's status (the MultiPCMs read 0), so their
+// samples can be made on another core, later than the 68000 writes: each write is logged with its time,
+// and the thread, handed the log and a time the 68000 has got to, makes a chip's samples up to each
+// write's time and makes the write, in order, then makes them all up to that time. The samples are the
+// same as made here as each write is made. While the thread runs a batch, chips is its own. The status
+// the 68000 reads, the timers' flags, comes from this side's own copy of the YM3438 (ymTimers), which is
+// written as the chip is and whose timers alone run.
+struct SoundWrite {
+	uint64_t time;
+	uint8_t chip;  // MultiPCM 0 or 1, or CHIP_YM
+	uint8_t reg;   // the chip's offset (0 to 3), or PCM_BANK
+	uint8_t data;
+};
+enum {
+	CHIP_YM = 2,
+	PCM_BANK = 4,
+	SOUND_LOG = 4096,  // writes in a log: a full one is handed over at once
+	// How often the 68000 hands the thread the log, in its clocks: a tenth of a field, so that the
+	// thread's wake-up is small beside what it makes.
+	SOUND_POST_CLOCKS = 16384,
+};
+static struct SoundWrite soundLog[2][SOUND_LOG];  // the one being filled and the one handed over
+static unsigned logSide, logCount;
+static struct {
+	const struct SoundWrite* writes;
+	unsigned count;
+	uint64_t to;
+} batch;
+static bool threaded;
+static uint64_t postClock = UINT64_MAX;  // when the 68000 next hands the log over
+static struct Opn ymTimers;
+static uint64_t ymTimersAt;  // when its timers next step, in units
+
+static void soundApply(const struct SoundWrite* w) {
+	if (w->chip == CHIP_YM) {
+		ymTo(w->time);
+		sndYmWrite(&chips.ym, w->reg, w->data);
+		return;
+	}
+	pcmTo(w->time);
+	if (w->reg == PCM_BANK) {
+		chips.pcmBank[w->chip] = w->data;
+	} else {
+		struct MultiPcmRom const r = pcmView(w->chip);
+		multiPcmWrite(&chips.pcm[w->chip], &r, w->reg, w->data);
+	}
+}
+
+static void soundJob(void) {
+	for (unsigned i = 0; i < batch.count; i++) {
+		soundApply(&batch.writes[i]);
+	}
+	pcmTo(batch.to);
+	ymTo(batch.to);
+}
+
+// Hands the thread the log, to run to time (no write is logged before it), once it's done with the last.
+static void soundPost(uint64_t time) {
+	mdlThreadWait(MDL_THREAD_SOUND);
+	batch.writes = soundLog[logSide];
+	batch.count = logCount;
+	batch.to = time;
+	logSide ^= 1;
+	logCount = 0;
+	mdlThreadRun(MDL_THREAD_SOUND, soundJob);
+}
+
+// Everything written made, and the samples up to time: then chips is this thread's.
+static void soundSettle(uint64_t time) {
+	if (threaded) {
+		soundPost(time);
+		mdlThreadWait(MDL_THREAD_SOUND);
+	} else {
+		pcmTo(time);
+		ymTo(time);
+	}
+}
+
+static void soundWrite(uint64_t time, int chip, int reg, uint8_t data) {
+	struct SoundWrite const w = {time, (uint8_t) chip, (uint8_t) reg, data};
+	if (!threaded) {
+		soundApply(&w);
+		return;
+	}
+	if (logCount == SOUND_LOG) {
+		soundPost(time);
+	}
+	soundLog[logSide][logCount++] = w;
+}
+
+// The 68000's turn to hand the log over: when the thread is done with the last (else a little later).
+static void soundTick(void) {
+	if (mdlThreadIdle(MDL_THREAD_SOUND)) {
+		soundPost(model1sndTime());
+		postClock = snd.clock + SOUND_POST_CLOCKS;
+	} else {
+		postClock = snd.clock + SOUND_POST_CLOCKS / 8;
+	}
+}
+
+// ymTimers's timers up to time, a step a sample, as sndYmClockWide steps the chip's.
+static void ymTimersTo(uint64_t time) {
+	struct Opn* const y = &ymTimers;
+	while (ymTimersAt < time) {
+		y->timerA.counter = (y->timerA.counter + 1) & 0x3ff;
+		if (!y->timerA.counter) {
+			y->timerA.line |= y->timerA.irq & y->timerA.enableLatch;
+		}
+		if (y->timerA.enableLatch < y->timerA.enable || !y->timerA.counter) {
+			y->timerA.counter = y->timerA.period;
+		}
+		y->timerA.enableLatch = y->timerA.enable;
+		y->timerB.divider = (y->timerB.divider + 1) & 15;
+		if (!y->timerB.divider && !++y->timerB.counter) {
+			y->timerB.line |= y->timerB.irq & y->timerB.enableLatch;
+		}
+		if (y->timerB.enableLatch < y->timerB.enable || (!y->timerB.counter && !y->timerB.divider)) {
+			y->timerB.counter = y->timerB.period;
+		}
+		y->timerB.enableLatch = y->timerB.enable;
+		ymTimersAt += YM_PERIOD;
+	}
+}
+
+// ymTimers as the chip stands (with the thread idle, or not running).
+static void ymTimersFromChips(void) {
+	ymTimers = chips.ym;
+	ymTimersAt = chips.ymAt;
+}
+
+// The YM3438's status at time, as the 68000 reads it (but for busy, bit 7), and a write to it.
+static uint8_t ymStatus(uint64_t time) {
+	if (threaded) {
+		ymTimersTo(time);
+		return sndYmReadStatus(&ymTimers);
+	}
+	ymTo(time);
+	return sndYmReadStatus(&chips.ym);
+}
+
+static void ymWrite(uint64_t time, int reg, uint8_t data) {
+	if (threaded) {
+		ymTimersTo(time);
+		sndYmWrite(&ymTimers, reg, data);
+	}
+	soundWrite(time, CHIP_YM, reg, data);
+}
+
+void model1sndThread(bool on) {
+	if (on == threaded) {
+		return;
+	}
+	if (on) {
+		threaded = mdlThreadStart(MDL_THREAD_SOUND);
+		ymTimersFromChips();
+		postClock = threaded ? snd.clock + SOUND_POST_CLOCKS : UINT64_MAX;
+		return;
+	}
+	soundSettle(model1sndTime());
+	mdlThreadStop(MDL_THREAD_SOUND);
+	threaded = false;
+	postClock = UINT64_MAX;
 }
 
 unsigned model1sndAudio(int16_t* out, unsigned max, unsigned rate) {
@@ -93,12 +277,13 @@ unsigned model1sndAudio(int16_t* out, unsigned max, unsigned rate) {
 		return 0;
 	}
 	if (rate != snd.outRate) {
-		memset(&snd.pcmOut, 0, sizeof(snd.pcmOut));
-		memset(&snd.ymOut, 0, sizeof(snd.ymOut));
+		mdlThreadWait(MDL_THREAD_SOUND);
+		memset(&chips.pcmOut, 0, sizeof(chips.pcmOut));
+		memset(&chips.ymOut, 0, sizeof(chips.ymOut));
 		snd.outRate = rate;
 	}
-	soundTo(model1sndTime());
-	unsigned n = snd.pcmOut.count < snd.ymOut.count ? snd.pcmOut.count : snd.ymOut.count;
+	soundSettle(model1sndTime());
+	unsigned n = chips.pcmOut.count < chips.ymOut.count ? chips.pcmOut.count : chips.ymOut.count;
 	bool const dsb = dsbPresent();
 	if (dsb) {
 		unsigned const d = dsbAudioCount(rate);
@@ -108,8 +293,8 @@ unsigned model1sndAudio(int16_t* out, unsigned max, unsigned rate) {
 		n = max;
 	}
 	for (unsigned i = 0; i < n; i++) {
-		const int32_t* p = resamplePeek(&snd.pcmOut, i);
-		const int32_t* y = resamplePeek(&snd.ymOut, i);
+		const int32_t* p = resamplePeek(&chips.pcmOut, i);
+		const int32_t* y = resamplePeek(&chips.ymOut, i);
 		const int32_t* d = dsb ? dsbAudioPeek(i) : NULL;
 		for (int c = 0; c < 2; c++) {
 			// MAME's mix: the YM3438 at 0.30, each MultiPCM at 0.5, the digital sound board's speaker at 1.
@@ -117,8 +302,8 @@ unsigned model1sndAudio(int16_t* out, unsigned max, unsigned rate) {
 			out[i * 2 + c] = (int16_t) (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
 		}
 	}
-	resampleDrop(&snd.pcmOut, n);
-	resampleDrop(&snd.ymOut, n);
+	resampleDrop(&chips.pcmOut, n);
+	resampleDrop(&chips.ymOut, n);
 	if (dsb) {
 		dsbAudioDrop(n);
 	}
@@ -199,8 +384,7 @@ static uint16_t busRead(unsigned upper, unsigned lower, uint32_t a) {
 		break;
 	case 0xd0:
 		if (a < 0xd00008 && !((a >> 1) & 3)) {
-			soundTo(snd.clock * M1SND_UNITS_PER_CLOCK);
-			return (uint16_t) (sndYmReadStatus(&snd.ym) | (accessTime() < snd.ymBusyUntil ? 0x80 : 0));
+			return (uint16_t) (ymStatus(snd.clock * M1SND_UNITS_PER_CLOCK) | (accessTime() < snd.ymBusyUntil ? 0x80 : 0));
 		}
 		break;
 	}
@@ -225,24 +409,19 @@ static void busWrite(unsigned upper, unsigned lower, uint32_t a, uint16_t data) 
 	case 0xc4:
 	case 0xc6:
 		if (lower && (a & 0xffff) < 8) {
-			int const i = (a >> 17) & 1;
-			struct MultiPcmRom const r = pcmView(i);
-			soundTo(now);
-			multiPcmWrite(&snd.pcm[i], &r, (a >> 1) & 3, byte);
+			soundWrite(now, (a >> 17) & 1, (a >> 1) & 3, byte);
 		}
 		break;
 	case 0xc5:
 	case 0xc7:
 		if ((a & 0xffff) < 2) {
 			// A word register: a byte written to its even address has its low bits clear.
-			soundTo(now);
-			snd.pcmBank[(a >> 17) & 1] = (uint8_t) ((lower ? data : 0) & 3);
+			soundWrite(now, (a >> 17) & 1, PCM_BANK, (uint8_t) ((lower ? data : 0) & 3));
 		}
 		break;
 	case 0xd0:
 		if (lower && a < 0xd00008) {
-			soundTo(now);
-			sndYmWrite(&snd.ym, (a >> 1) & 3, byte);
+			ymWrite(now, (a >> 1) & 3, byte);
 			if ((a >> 1) & 1) {
 				snd.ymBusyUntil = accessTime() + YM_BUSY;
 			}
@@ -289,6 +468,9 @@ uint64_t model1sndTime(void) {
 }
 
 void model1sndStep(void) {
+	if (snd.clock >= postClock) {
+		soundTick();
+	}
 	model1SyncEvents(model1sndTime());
 	if (snd.irq2 && 2 > m68k.r.i) {
 		m68kInterrupt(Vector_Level2, 2);
@@ -319,14 +501,19 @@ bool model1sndPower(void) {
 	pcmRom[1] = p2->data;
 	pcmRomSize[1] = p2->data ? p2->size : 0;
 	model1sndInstructions = 0;
+	mdlThreadWait(MDL_THREAD_SOUND);
+	logCount = 0;
 	memset(&snd, 0, sizeof(snd));
+	memset(&chips, 0, sizeof(chips));
+	postClock = threaded ? SOUND_POST_CLOCKS : UINT64_MAX;
 	snd.outRate = MDL_AUDIO_RATE;
 	multiPcmInit(PCM_CLOCK);
 	for (int i = 0; i < 2; i++) {
-		multiPcmPower(&snd.pcm[i]);
-		multiPcmReset(&snd.pcm[i]);
+		multiPcmPower(&chips.pcm[i]);
+		multiPcmReset(&chips.pcm[i]);
 	}
-	sndYmPower(&snd.ym);
+	sndYmPower(&chips.ym);
+	ymTimersFromChips();
 	// MAME's reset order: the board's own (CTS held low), then its uart's.
 	i8251Lines[1] = (struct I8251Lines) {uartTxd, uartRxReady, NULL};
 	i8251Power(&snd.uart, 1);
@@ -349,9 +536,30 @@ size_t model1sndStateSize(void) {
 }
 
 void model1sndStateSave(void* data) {
+	if (threaded && running) {
+		soundSettle(model1sndTime());
+	}
+	memcpy(snd.pcm, chips.pcm, sizeof(snd.pcm));
+	memcpy(snd.pcmBank, chips.pcmBank, sizeof(snd.pcmBank));
+	snd.pcmAt = chips.pcmAt;
+	snd.ymAt = chips.ymAt;
+	snd.ym = chips.ym;
+	snd.pcmOut = chips.pcmOut;
+	snd.ymOut = chips.ymOut;
 	memcpy(data, &snd, sizeof(snd));
 }
 
 void model1sndStateLoad(const void* data) {
+	mdlThreadWait(MDL_THREAD_SOUND);
+	logCount = 0;
 	memcpy(&snd, data, sizeof(snd));
+	memcpy(chips.pcm, snd.pcm, sizeof(snd.pcm));
+	memcpy(chips.pcmBank, snd.pcmBank, sizeof(snd.pcmBank));
+	chips.pcmAt = snd.pcmAt;
+	chips.ymAt = snd.ymAt;
+	chips.ym = snd.ym;
+	chips.pcmOut = snd.pcmOut;
+	chips.ymOut = snd.ymOut;
+	ymTimersFromChips();
+	postClock = threaded ? snd.clock + SOUND_POST_CLOCKS : UINT64_MAX;
 }

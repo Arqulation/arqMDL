@@ -38,6 +38,10 @@ void model1sndRxd(int state);
 // pairs, at most max of them): how many.
 unsigned model1sndAudio(int16_t* out, unsigned max, unsigned rate);
 
+// Makes the sound chips' samples on a thread of their own, where the machine has a second core (the same
+// samples); off until asked for.
+void model1sndThread(bool on);
+
 // The board's state, for save states: its size and a copy in or out.
 size_t model1sndStateSize(void);
 void model1sndStateSave(void* data);

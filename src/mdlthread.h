@@ -2,23 +2,28 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// A thread of the machine's own that runs one job at a time while the caller goes on: the board hands it
-// a field to draw and runs on, then waits for it at the frame's end.
+// Threads of the machine's own, each running one job at a time while the caller goes on: the board hands
+// one a field to draw and runs on, then waits for it at the frame's end; the sound board hands the other
+// the sound chips' samples to make.
 
 #ifndef ARQ_MDL_THREAD_H
 #define ARQ_MDL_THREAD_H
 
 #include <stdbool.h>
 
-// Starts the thread, where the machine has a second core to give it; whether it runs (it may already).
-bool mdlThreadStart(void);
+enum { MDL_THREAD_DRAW, MDL_THREAD_SOUND, MDL_THREADS };
+
+// Starts a thread, where the machine has a second core to give it; whether it runs (it may already).
+bool mdlThreadStart(int t);
 // Stops it, once its job is done.
-void mdlThreadStop(void);
-// Hands it a job (the last one handed over must have been waited for). Everything the caller wrote before
-// is there for the job.
-void mdlThreadRun(void (*job)(void));
+void mdlThreadStop(int t);
+// Hands it a job (the last one handed over must be done). Everything the caller wrote before is there for
+// the job.
+void mdlThreadRun(int t, void (*job)(void));
 // Returns once the job handed over is done (at once if there is none). Everything the job wrote is then
 // there for the caller.
-void mdlThreadWait(void);
+void mdlThreadWait(int t);
+// Whether the job handed over is done, without waiting (then as mdlThreadWait).
+bool mdlThreadIdle(int t);
 
 #endif

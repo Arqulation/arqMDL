@@ -32,8 +32,9 @@ extern struct MdlGame mdlGame;
 
 // Draws each field on a thread of its own, where the machine has a second core, while the board runs on
 // for half a field: a frame then ends there, not as its field is drawn (model1SetDrawing), with the same
-// pictures and sound. Off until asked for, and again after mdlUnload.
-void mdlDrawThread(bool on);
+// pictures and sound. The sound board's chips make their samples on another (model1sndThread). Off until
+// asked for, and again after mdlUnload.
+void mdlThreads(bool on);
 
 // The players' pads, as the frontend reads them before each frame: libretro's RetroPad, its buttons as
 // bits numbered as libretro numbers them (MDL_PAD_B is RETRO_DEVICE_ID_JOYPAD_B), its left stick (-32768

@@ -153,7 +153,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		return false;
 	}
 	loaded = true;
-	mdlDrawThread(true);
+	mdlThreads(true);
 	if (log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqMDL: a %s set%s%s%s\n", mdlBoardName(mdlGame.set->board), mdlGame.set->parent ? " (a clone)" : "",
 			problem[0] ? "; " : "", problem);

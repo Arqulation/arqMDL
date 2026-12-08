@@ -216,7 +216,7 @@ static bool fieldDrawn;
 // The drawing done, wherever it was.
 static void drawWait(void) {
 	if (drawThreaded) {
-		mdlThreadWait();
+		mdlThreadWait(MDL_THREAD_DRAW);
 	}
 }
 
@@ -1222,9 +1222,9 @@ void model1SetDrawing(int lines, bool thread) {
 	drawPagesOpen();
 	frameLines = lines > 0 && lines < M1_LINES ? lines : 0;
 	if (thread) {
-		drawThreaded = mdlThreadStart();
+		drawThreaded = mdlThreadStart(MDL_THREAD_DRAW);
 	} else {
-		mdlThreadStop();
+		mdlThreadStop(MDL_THREAD_DRAW);
 		drawThreaded = false;
 	}
 }
@@ -1269,7 +1269,7 @@ static void renderField(void) {
 	ram.colorXlat = drawCopy + (12 << PAGE_SHIFT);
 	ram.listctl = drawCopyCtl;
 	drawRam = ram;
-	mdlThreadRun(drawJob);
+	mdlThreadRun(MDL_THREAD_DRAW, drawJob);
 }
 
 // What is due when a slice ends: the board's events (MAME's timers), then the syncs. Each slice ends at an
