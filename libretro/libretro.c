@@ -22,9 +22,21 @@ static retro_log_printf_t log_cb;
 static bool loaded;
 static bool bitmasks;  // the frontend gives the pad's buttons in one call
 
-// Tells the frontend what each of the set's controls is, where mdl.c has put it.
+// Whether one of the set's controls is this button of this pad.
+static bool padBinds(unsigned pad, unsigned id) {
+	for (unsigned i = 0; i < mdlBindingCount; i++) {
+		if (mdlBindings[i].pad == pad && mdlBindings[i].id == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Tells the frontend what each of the set's controls is, where mdl.c has put it: RetroArch's Controls
+// menu remaps only what is named here.
 static void describeControls(void) {
-	static struct retro_input_descriptor d[MDL_BINDINGS_MAX + 4];
+	static struct retro_input_descriptor d[MDL_BINDINGS_MAX * 3 + 4];
+	static char ends[MDL_BINDINGS_MAX][2][64];
 	unsigned n = 0;
 	for (unsigned i = 0; i < mdlBindingCount; i++) {
 		struct MdlBinding const* b = &mdlBindings[i];
@@ -32,8 +44,19 @@ static void describeControls(void) {
 			continue;
 		}
 		if (b->id == MDL_PAD_STICK_X || b->id == MDL_PAD_STICK_Y) {
+			bool const x = b->id == MDL_PAD_STICK_X;
 			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,
-				b->id == MDL_PAD_STICK_X ? RETRO_DEVICE_ID_ANALOG_X : RETRO_DEVICE_ID_ANALOG_Y, b->name};
+				x ? RETRO_DEVICE_ID_ANALOG_X : RETRO_DEVICE_ID_ANALOG_Y, b->name};
+			// The d-pad pushes the stick too (mdl.c's applyPads): named so, unless one of the set's own
+			// controls is there.
+			unsigned const id[2] = {x ? MDL_PAD_LEFT : MDL_PAD_UP, x ? MDL_PAD_RIGHT : MDL_PAD_DOWN};
+			static const char* const way[2][2] = {{"Up", "Down"}, {"Left", "Right"}};
+			for (int e = 0; e < 2; e++) {
+				if (!padBinds(b->pad, id[e])) {
+					snprintf(ends[i][e], sizeof(ends[i][e]), "%s (%s)", b->name, way[x][e]);
+					d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_JOYPAD, 0, id[e], ends[i][e]};
+				}
+			}
 		} else if (b->id == MDL_PAD_RSTICK_X || b->id == MDL_PAD_RSTICK_Y) {
 			d[n++] = (struct retro_input_descriptor) {b->pad, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT,
 				b->id == MDL_PAD_RSTICK_X ? RETRO_DEVICE_ID_ANALOG_X : RETRO_DEVICE_ID_ANALOG_Y, b->name};
