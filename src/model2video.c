@@ -980,28 +980,6 @@ static inline uint32_t sheetWord(uint32_t sheet, uint32_t i) {
 	return le32(R->texture[sheet] + 4 * (size_t) (i & 0x7ffff));
 }
 
-static inline uint32_t getTexel(uint32_t baseX, uint32_t baseY, int x, int y, uint32_t sheet) {
-	int x2 = (int) (baseX + (uint32_t) x);
-	int y2 = (int) (baseY + (uint32_t) y);
-	if (x2 >= 1024) {
-		// the sheets are 2048x1024 but stored as 1024x2048
-		x2 -= 1024;
-		y2 ^= 1024;
-	}
-	uint32_t const offset = (uint32_t) ((y2 / 2) * 512) + (uint32_t) (x2 / 2);
-	uint32_t texel = sheetWord(sheet, offset >> 1);
-	if (offset & 1) {
-		texel >>= 16;
-	}
-	if ((y & 1) == 0) {
-		texel >>= 8;
-	}
-	if ((x & 1) == 0) {
-		texel >>= 4;
-	}
-	return texel & 0x0f;
-}
-
 static inline uint32_t lerp(uint32_t x, uint32_t y, uint32_t a) {
 	return (x + (((y - x) * a) >> 8)) & 0x00ff00ff;
 }
@@ -1082,10 +1060,20 @@ static uint32_t fetchBilinear(const struct Obj* o, int32_t level, int32_t u, int
 			v1 = v0, v0--, vfrac = 0x100;
 		}
 	}
-	uint32_t t00 = getTexel(texX, texY, (int) u0, (int) v0, sheet) << 4;
-	uint32_t t01 = getTexel(texX, texY, (int) u1, (int) v0, sheet) << 4;
-	uint32_t t10 = getTexel(texX, texY, (int) u0, (int) v1, sheet) << 4;
-	uint32_t t11 = getTexel(texX, texY, (int) u1, (int) v1, sheet) << 4;
+	// The four texels, from their two columns and two rows. The sheets are 2048x1024 but stored as
+	// 1024x2048: a column past 1024 comes back by 1024 and flips the row's bit 10 (bit 18 of the address,
+	// a row being a multiple of 512). Each 32-bit word holds a 2x2 block of 4-bit texels at each half.
+	int const x0 = (int) (texX + u0), x1 = (int) (texX + u1);
+	int const y0 = (int) (texY + v0), y1 = (int) (texY + v1);
+	uint32_t const flip0 = x0 >= 1024 ? 0x40000u : 0, flip1 = x1 >= 1024 ? 0x40000u : 0;
+	uint32_t const col0 = (uint32_t) ((x0 >= 1024 ? x0 - 1024 : x0) / 2), col1 = (uint32_t) ((x1 >= 1024 ? x1 - 1024 : x1) / 2);
+	uint32_t const row0 = (uint32_t) ((y0 / 2) * 512), row1 = (uint32_t) ((y1 / 2) * 512);
+	uint32_t const colShift0 = (col0 & 1) * 16 + (u0 & 1 ? 0 : 4), colShift1 = (col1 & 1) * 16 + (u1 & 1 ? 0 : 4);
+	uint32_t const rowShift0 = v0 & 1 ? 0 : 8, rowShift1 = v1 & 1 ? 0 : 8;
+	uint32_t t00 = (sheetWord(sheet, ((row0 ^ flip0) + col0) >> 1) >> (colShift0 + rowShift0) & 0x0f) << 4;
+	uint32_t t01 = (sheetWord(sheet, ((row0 ^ flip1) + col1) >> 1) >> (colShift1 + rowShift0) & 0x0f) << 4;
+	uint32_t t10 = (sheetWord(sheet, ((row1 ^ flip0) + col0) >> 1) >> (colShift0 + rowShift1) & 0x0f) << 4;
+	uint32_t t11 = (sheetWord(sheet, ((row1 ^ flip1) + col1) >> 1) >> (colShift1 + rowShift1) & 0x0f) << 4;
 	if (translucent) {
 		if (t00 != 0xf0) {
 			t00 |= 0x00800000;
