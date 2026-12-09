@@ -296,7 +296,7 @@ void mdlRunFrame(void) {
 }
 
 size_t mdlStateSize(void) {
-	return sizeof(struct StateHeader) + sizeof(state) + (model1() ? model1StateSize() : 0);
+	return sizeof(struct StateHeader) + sizeof(state) + (model1() ? model1StateSize() : model2() ? model2StateSize() : 0);
 }
 
 void mdlStateSave(void* data) {
@@ -311,6 +311,8 @@ void mdlStateSave(void* data) {
 	memcpy(p + sizeof(header), &state, sizeof(state));
 	if (model1()) {
 		model1StateSave(p + sizeof(header) + sizeof(state));
+	} else if (model2()) {
+		model2StateSave(p + sizeof(header) + sizeof(state));
 	}
 }
 
@@ -326,6 +328,9 @@ bool mdlStateLoad(const void* data, size_t size) {
 	}
 	const uint8_t* p = (const uint8_t*) data + sizeof(header);
 	if (model1() && !model1StateLoad(p + sizeof(state), size - sizeof(header) - sizeof(state))) {
+		return false;
+	}
+	if (model2() && !model2StateLoad(p + sizeof(state), size - sizeof(header) - sizeof(state))) {
 		return false;
 	}
 	memcpy(&state, p, sizeof(state));

@@ -10,6 +10,7 @@
 #define ARQ_MDL_MODEL2_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -38,6 +39,11 @@ void model2Rxd(int state);
 enum { M2_NVRAM_BYTES = 0x4000 + 128 };
 void model2NvramSave(uint8_t* data);
 void model2NvramLoad(const uint8_t* data);
+
+// Save states (as model1StateSize and the rest).
+size_t model2StateSize(void);
+void model2StateSave(void* data);
+bool model2StateLoad(const void* data, size_t size);
 
 void model2Trace(FILE* file);
 void model2TraceTgp(FILE* file);

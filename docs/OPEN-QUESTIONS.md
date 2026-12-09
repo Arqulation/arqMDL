@@ -366,6 +366,14 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
 - **A stick at rest.** MAME reads a stick whose default is an end of its range as resting in the
   middle of it (one set's brake: 0x80, not its default of 0x00); the sets follow MAME
   (`tools/mksets.py`). The cabinet's own rest is open.
+- **The link board, with no other cabinet.** A set that turns its link board on waits for the board to
+  answer each frame before it starts its music. With only the board's registers (MAME 0.289 as
+  built by default), the set never gets an answer and stays silent. MAME 0.285 here behaves as
+  m2comm's simulation (`M2COMM_SIMULATION` in 0.289's source) does when a cabinet's output comes
+  back to its own input: its flag and shared RAM read the same, frame by frame. This port runs that
+  simulation as a ring of one cabinet, so what it sends it reads back at once. A set then brings its
+  link up as master of one at the same frame as in MAME 0.285, and sends the sound board its music at
+  the same time. What the real board does alone, with no cable in, is open.
 
 ## The TGP
 

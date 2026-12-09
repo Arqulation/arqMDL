@@ -70,7 +70,13 @@ static struct {
 	uint8_t frameBuffer[2][0x80000];  // 0x11600000 and 0x11680000
 	uint8_t dpram[0x800];        // 0x1c00000: the RAM shared with the I/O board
 	uint8_t comm[0x4000];        // 0x1a00000: the link board's shared RAM (no link board behind it)
-	uint8_t commCn, commFg;
+	uint8_t commCn, commFg, commZfg;  // commZfg: the board's own flag
+	struct {
+		uint8_t enable, alive, timer, id, count, zfgDelay;
+		uint8_t frame[0x1000];   // MAME's m_buffer0: the frame being read or sent
+		uint8_t ring[0x4000];    // what the board has sent and not yet read back (its own output)
+		uint32_t ringHead, ringCount;
+	} link;
 	uint32_t cpuCtl[0x38 / 4];   // 0xe00000: the bus's wait states (kept, not acted on, as in MAME)
 	uint32_t zclip;
 	uint16_t xhout, xvout;       // the tile chip's sync registers
@@ -676,6 +682,204 @@ static uint32_t unmappedRead(uint32_t a) {
 	return 0;
 }
 
+// ---- The link board (MAME 0.285's m2comm, as its M2COMM_SIMULATION runs it): a ring of one, its output
+// cabled to its input, so that what it sends it reads back at once (MAME's sockets, looped back on the
+// one machine, take as long as the host's network does). docs/OPEN-QUESTIONS.md has more.
+
+enum { LINK_FRAME_START = 0x2000 };
+
+static uint32_t linkFrameSize(void) {
+	return (uint32_t) m2.comm[0x13] << 8 | m2.comm[0x12];
+}
+
+static uint32_t linkDataSize(void) {
+	uint32_t const n = linkFrameSize() + 1;
+	return n < sizeof(m2.link.frame) ? n : sizeof(m2.link.frame);
+}
+
+static void linkSendFrame(void) {
+	uint32_t const n = linkDataSize();
+	if (m2.link.ringCount + n > sizeof(m2.link.ring)) {
+		return;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		m2.link.ring[(m2.link.ringHead + m2.link.ringCount + i) % sizeof(m2.link.ring)] = m2.link.frame[i];
+	}
+	m2.link.ringCount += n;
+}
+
+// A frame read back into frame, or false if none has come.
+static bool linkReadFrame(void) {
+	uint32_t const n = linkDataSize();
+	if (!m2.link.ringCount) {
+		return false;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		m2.link.frame[i] = i < m2.link.ringCount ? m2.link.ring[(m2.link.ringHead + i) % sizeof(m2.link.ring)] : 0;
+	}
+	uint32_t const used = n < m2.link.ringCount ? n : m2.link.ringCount;
+	m2.link.ringHead = (m2.link.ringHead + used) % sizeof(m2.link.ring);
+	m2.link.ringCount -= used;
+	return true;
+}
+
+static void linkSendData(uint8_t type) {
+	uint32_t const size = linkDataSize() - 1;
+	m2.link.frame[0] = type;
+	for (uint32_t i = 0; i < size; i++) {
+		m2.link.frame[1 + i] = m2.comm[(LINK_FRAME_START + i) & 0x3fff];
+	}
+	linkSendFrame();
+}
+
+static bool linkMaster(void) {
+	return m2.commFg == 1 || m2.comm[1] == 1;
+}
+
+static bool linkSlave(void) {
+	return m2.commFg == 0 && m2.comm[1] == 2;
+}
+
+static bool linkRelay(void) {
+	return m2.commFg == 0 && m2.comm[1] == 0;
+}
+
+// The frames read in once the link is up (m2comm's loop, for comm_tick and read_fg).
+static void linkReadAlive(void) {
+	uint32_t const size = linkDataSize() - 1;
+	uint32_t const offset = LINK_FRAME_START | (uint32_t) m2.comm[0x15] << 8 | m2.comm[0x14];
+	do {
+		while (linkReadFrame()) {
+			uint8_t const idx = m2.link.frame[0];
+			if (idx <= m2.link.count) {
+				for (uint32_t j = 0; j < size; j++) {
+					m2.comm[(offset + j) & 0x3fff] = m2.link.frame[1 + j];
+				}
+				m2.commZfg ^= 1;
+				if (linkSlave()) {
+					linkSendData(m2.link.id);
+				} else if (linkRelay()) {
+					linkSendFrame();
+				}
+			} else if (idx == 0xfc) {
+				m2.link.timer = 0;
+				if (!linkMaster()) {
+					linkSendFrame();
+				}
+			}
+		}
+	} while (m2.link.timer == 1 && m2.link.ringCount);
+}
+
+static void linkTick(void) {
+	if (!m2.link.enable) {
+		return;
+	}
+	if (m2.link.alive == 2) {
+		m2.comm[0] = 0xff;
+		return;
+	}
+	if (m2.link.alive == 0) {
+		m2.comm[0] = 0x00;
+		m2.comm[2] = m2.comm[3] = 0xff;
+		m2.commZfg ^= 1;
+		while (linkReadFrame()) {
+			uint8_t const idx = m2.link.frame[0];
+			if (idx == 0xff) {
+				if (linkMaster()) {
+					m2.link.id = 1;
+					m2.link.count = m2.link.frame[1];
+					m2.link.timer = 0;
+				} else {
+					if (linkSlave()) {
+						m2.link.frame[1]++;
+					}
+					linkSendFrame();
+				}
+			} else if (idx == 0xfe) {
+				if (linkSlave()) {
+					m2.link.id = m2.link.frame[1];
+					m2.link.count = m2.link.frame[2];
+					m2.link.frame[1]--;
+					linkSendFrame();
+				} else if (linkRelay()) {
+					m2.link.id = 0;
+					m2.link.count = m2.link.frame[2];
+					linkSendFrame();
+				}
+				m2.link.alive = 1;
+				m2.comm[0] = 1;
+				m2.comm[2] = m2.link.id;
+				m2.comm[3] = m2.link.count;
+			}
+			if (m2.link.alive != 0) {
+				break;
+			}
+		}
+		if (linkMaster() && m2.link.alive == 0) {
+			if (m2.link.timer == 1) {
+				m2.link.frame[0] = 0xff;
+				m2.link.frame[1] = 0x01;
+				m2.link.frame[2] = 0x00;
+				linkSendFrame();
+			} else if (m2.link.timer == 0) {
+				m2.link.frame[0] = 0xfe;
+				m2.link.frame[1] = m2.link.count;
+				m2.link.frame[2] = m2.link.count;
+				linkSendFrame();
+				m2.link.alive = 1;
+				m2.comm[0] = 1;
+				m2.comm[2] = m2.link.id;
+				m2.comm[3] = m2.link.count;
+			} else {
+				m2.link.timer--;
+			}
+		}
+	}
+	if (m2.link.alive == 1) {
+		linkReadAlive();
+		m2.link.timer = 0;  // MAME's framesync option, off
+		if (linkMaster()) {
+			linkSendData(m2.link.id);
+			m2.link.frame[0] = 0xfc;
+			m2.link.frame[1] = 0x01;
+			linkSendFrame();
+		}
+		m2.link.zfgDelay = 2;
+	}
+}
+
+static void linkReadFg(void) {
+	if (m2.link.zfgDelay) {
+		m2.link.zfgDelay--;
+		return;
+	}
+	if (m2.link.alive == 1) {
+		linkReadAlive();
+	}
+}
+
+static void linkCn(uint8_t data) {
+	m2.commCn = data;
+	if (!data) {
+		m2.link.enable = 0;
+		m2.commZfg = m2.commCn = m2.commFg = 0;
+		return;
+	}
+	m2.link.enable = 1;
+	m2.link.id = m2.link.alive = m2.link.count = 0;
+	m2.link.timer = 0xe8;  // 58 frames a second for 4 s, as MAME has it
+	m2.link.ringHead = m2.link.ringCount = 0;
+	memset(m2.comm, 0, sizeof(m2.comm));
+	m2.comm[0x01] = 0x02;
+	m2.comm[0x12] = 0x00;  // the frame's size, 0xe00
+	m2.comm[0x13] = 0x0e;
+	m2.comm[0x14] = 0xc0;  // its offset, 0x1c0
+	m2.comm[0x15] = 0x01;
+	linkTick();
+}
+
+
 static uint32_t regRead(uint32_t a, uint32_t mask) {
 	switch (a >> PAGE_SHIFT) {
 	case 0x80:
@@ -738,8 +942,12 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 	case 0x1a0:
 	case 0x1a1:
 		if ((a & 0xffff) == 0x4000) {
-			// cn at byte 0, fg at byte 2: m_fg | (~m_zfg << 7) | 0x7e, with zfg 0
-			return (uint32_t) (m2.commCn | 0xfe) | (uint32_t) (m2.commFg | 0x80 | 0x7e) << 16;
+			// cn at byte 0, fg at byte 2: m_fg | (~m_zfg << 7) | 0x7e (a read of fg can take in the link's
+			// frames first)
+			if (mask & 0xff0000) {
+				linkReadFg();
+			}
+			return (uint32_t) (m2.commCn | 0xfe) | (uint32_t) (m2.commFg | (m2.commZfg ? 0 : 0x80) | 0x7e) << 16;
 		}
 		if ((a & 0xffff) < 0x4000) {
 			return le32(m2.comm + (a & 0x3ffc));
@@ -937,7 +1145,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		}
 		if ((a & 0xffff) == 0x4000) {
 			if (mask & 0xff) {
-				m2.commCn = data & 1;  // (a write of 0 resets the board: its registers are 0 already)
+				linkCn(data & 1);
 			}
 			if (mask & 0xff0000) {
 				m2.commFg = (data >> 16) & 1;
@@ -1334,6 +1542,8 @@ static void runLine(void) {
 		m2.blankEnds = true;
 		m2.frameNum = m2.frame;
 		irqRequest(1);
+		// The link board's frame (MAME's m2comm check_vint_irq).
+		linkTick();
 	}
 }
 
@@ -1514,4 +1724,59 @@ void model2NvramSave(uint8_t* data) {
 void model2NvramLoad(const uint8_t* data) {
 	memcpy(m2.backup, data, 0x4000);
 	model1ioEepromLoad(data + 0x4000);
+}
+
+// ---- Save states: the board, then Model 1's I/O and sound boards, each part's size first
+
+enum { STATE_PARTS = 3 };
+
+static void stateSizes(uint32_t sizes[STATE_PARTS]) {
+	sizes[0] = (uint32_t) sizeof(m2);
+	sizes[1] = (uint32_t) model1ioStateSize();
+	sizes[2] = (uint32_t) model1sndStateSize();
+}
+
+size_t model2StateSize(void) {
+	uint32_t sizes[STATE_PARTS];
+	stateSizes(sizes);
+	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2];
+}
+
+void model2StateSave(void* data) {
+	uint32_t sizes[STATE_PARTS];
+	stateSizes(sizes);
+	uint8_t* p = data;
+	memcpy(p, sizes, sizeof(sizes));
+	p += sizeof(sizes);
+	memcpy(p, &m2, sizeof(m2));
+	p += sizes[0];
+	model1ioStateSave(p);
+	p += sizes[1];
+	model1sndStateSave(p);
+}
+
+bool model2StateLoad(const void* data, size_t size) {
+	uint32_t sizes[STATE_PARTS], saved[STATE_PARTS];
+	stateSizes(sizes);
+	if (size < model2StateSize()) {
+		return false;
+	}
+	const uint8_t* p = data;
+	memcpy(saved, p, sizeof(saved));
+	if (memcmp(saved, sizes, sizeof(sizes))) {
+		return false;
+	}
+	p += sizeof(sizes);
+	memcpy(&m2, p, sizeof(m2));
+	p += sizes[0];
+	model1ioStateLoad(p);
+	p += sizes[1];
+	model1sndStateLoad(p);
+	// What isn't state: a slice's bookkeeping (none runs between frames).
+	running = RUN_NONE;
+	runCycles = 0;
+	headAt = NEVER_AT;
+	tgpPassTo = 0;
+	rareChanged();
+	return true;
 }

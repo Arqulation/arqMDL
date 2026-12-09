@@ -67,17 +67,19 @@ Next, in this order (the original board and 2A first):
    Intel's manual (`tests/i960test.c`) and checked against MAME's own i960 in lockstep on random code
    on an original Model 2 board (`tools/i960fuzz.*`, a test program only), each difference settled
    (`docs/OPEN-QUESTIONS.md`).
-2. In progress: the original board's memory map, interrupts and timers, the i960's FIFOs to the
-   MB86234 (the MB86233 port's other variant in MAME), Model 1's sound and I/O boards, traced against
-   MAME 0.285 until a set waits for its geometry (`src/model2.c`). The i960 agrees with MAME, clocks
-   included, for the first frames of the original board's sets; later, after a wait on the TGP, it
-   is a cycle late (`docs/OPEN-QUESTIONS.md`), and without the clocks it agrees for as long as traced.
-   The geometrizer only takes its words so far.
+2. Done: the original board's memory map, interrupts and timers, the i960's FIFOs to the MB86234 (the
+   MB86233 port's other variant in MAME), Model 1's sound and I/O boards, the link board (as MAME 0.285
+   runs it with no other cabinet), and save states (`src/model2.c`), traced against MAME 0.285 until
+   the sets hand their geometry over at each vertical blank (the geometrizer only reads: nothing it
+   does comes back to the i960). The i960 agrees with MAME, clocks included, over the first frames of
+   the original board's sets; later, after a wait on the TGP, it is a cycle late
+   (`docs/OPEN-QUESTIONS.md`), and without the clocks it agrees for as long as traced.
 3. The textured polygons (MAME 0.289's `model2_v.cpp` and `model2rd.ipp`) over the tile layers Model 1
    already draws.
 4. 2A-CRX: its 68000 and SCSP sound board and the 315-5649 I/O chip; the 315-5881 and 315-5838
    protection chips where its sets have them.
-5. Controls, options, save states and speed, as for Model 1. Then 2B-CRX (the SHARC) and 2C-CRX (the
+5. Controls, options and speed, as for Model 1, with the drive board (its Z80, for the steering
+   wheel's force feedback, which nothing on the main board reads back) as rumble. Then 2B-CRX (the SHARC) and 2C-CRX (the
    MB86235).
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
