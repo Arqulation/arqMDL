@@ -6,9 +6,15 @@
 // parent's (a split set's clone holds only the files that differ), or for a board with ROMs of its own
 // (the I/O board) in that board's zip, and spread over its region.
 
+// miniz reads the zips' directories and their stored files; zlib inflates the deflated ones, faster.
+// Without this miniz.h would make zlib's names (inflate, crc32, z_stream) its own.
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+
 #include "sets.h"
 #include "crc32.h"
 #include "miniz.h"
+
+#include <zlib.h>
 
 #include <ctype.h>
 #include <dirent.h>
@@ -76,6 +82,59 @@ static size_t zipRead(void* opaque, mz_uint64 offset, void* buffer, size_t n) {
 		return 0;
 	}
 	return fread(buffer, 1, n, f);
+}
+
+// A deflated file of the zip through zlib, its data read a piece at a time from after its local
+// header. False when it can't be, or when it isn't the size or the CRC-32 the directory gives.
+static bool zipInflate(struct Zip* z, const mz_zip_archive_file_stat* st, uint8_t* data, uint32_t size) {
+	uint8_t header[30];
+	if (zipRead(z->file, st->m_local_header_ofs, header, sizeof(header)) != sizeof(header) ||
+		(header[0] | header[1] << 8 | header[2] << 16 | (uint32_t) header[3] << 24) != 0x04034b50) {
+		return false;
+	}
+	mz_uint64 offset = st->m_local_header_ofs + sizeof(header) + (header[26] | header[27] << 8) + (header[28] | header[29] << 8);
+	mz_uint64 left = st->m_comp_size;
+	z_stream stream;
+	memset(&stream, 0, sizeof(stream));
+	if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
+		return false;
+	}
+	enum { PIECE = 1 << 18 };
+	uint8_t* const piece = malloc(PIECE);
+	stream.next_out = data;
+	stream.avail_out = size;
+	int result = piece ? Z_OK : Z_MEM_ERROR;
+	while (result == Z_OK && left) {
+		size_t const n = left < PIECE ? (size_t) left : PIECE;
+		if (zipRead(z->file, offset, piece, n) != n) {
+			result = Z_DATA_ERROR;
+			break;
+		}
+		offset += n;
+		left -= n;
+		stream.next_in = piece;
+		stream.avail_in = (uInt) n;
+		while (result == Z_OK && stream.avail_in) {
+			result = inflate(&stream, Z_NO_FLUSH);
+			if (result == Z_OK && !stream.avail_out && stream.avail_in) {
+				result = Z_DATA_ERROR;  // more than the file's size
+			}
+		}
+	}
+	bool const ok = result == Z_STREAM_END && stream.total_out == size && crc32(0, data, size) == st->m_crc32;
+	inflateEnd(&stream);
+	free(piece);
+	return ok;
+}
+
+// A file of the zip, unpacked into data (size bytes, the directory's size for it).
+static bool zipExtract(struct Zip* z, int index, uint8_t* data, uint32_t size) {
+	mz_zip_archive_file_stat st;
+	if (mz_zip_reader_file_stat(&z->zip, (mz_uint) index, &st) && st.m_method == MZ_DEFLATED && st.m_uncomp_size == size &&
+		!st.m_is_encrypted) {
+		return zipInflate(z, &st, data, size);
+	}
+	return mz_zip_reader_extract_to_mem(&z->zip, (mz_uint) index, data, size, 0);
 }
 
 static bool zipOpen(struct Zip* z, const char* path) {
@@ -329,7 +388,7 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 			buffer = malloc(fileSize);
 			bufferSize = buffer ? fileSize : 0;
 		}
-		if (!buffer || !mz_zip_reader_extract_to_mem(&zip[in].zip, (mz_uint) found, buffer, fileSize, 0)) {
+		if (!buffer || !zipExtract(&zip[in], found, buffer, fileSize)) {
 			snprintf(g->problem, sizeof(g->problem), "a file in the zip couldn't be unpacked");
 			missing = -1;
 			break;
