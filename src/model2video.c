@@ -146,7 +146,15 @@ static struct Poly polys[MAX_POLYGONS];
 static int32_t sorted[0x10000];  // each z's polygons, the last added first
 static uint8_t fill[WIDTH * HEIGHT];
 static uint8_t gammaTable[256];
-static const struct Model2VideoRam* R;
+static const struct Model2VideoRam* R;  // the geometrizer's memory
+
+// What the drawing takes of the board's state as it begins (model2VideoDrawBegin), so that the board can
+// run on while it draws, and the memory it draws from (perhaps a copy). Not state.
+static struct {
+	uint32_t pens[0x2000];
+	int16_t crtcX, crtcY, rendX, rendY;
+} d;
+static const struct Model2VideoRam* D;
 struct Model2VideoCounts model2VideoCounts;
 
 size_t model2VideoStateSize(void) {
@@ -181,7 +189,7 @@ void model2VideoPower(void) {
 // ---- The board's writes
 
 static inline uint16_t xlat(uint32_t i) {
-	return le16(R->colorXlat + 2 * (i % 0x6000));
+	return le16(D->colorXlat + 2 * (i % 0x6000));
 }
 
 static uint32_t tilePen(const uint8_t* colorXlat, uint16_t c) {
@@ -977,7 +985,7 @@ struct Obj {
 };
 
 static inline uint32_t sheetWord(uint32_t sheet, uint32_t i) {
-	return le32(R->texture[sheet] + 4 * (size_t) (i & 0x7ffff));
+	return le32(D->texture[sheet] + 4 * (size_t) (i & 0x7ffff));
 }
 
 static inline uint32_t lerp(uint32_t x, uint32_t y, uint32_t a) {
@@ -998,7 +1006,7 @@ static void drawSolid(int y, int startx, int stopx, const struct Obj* o, bool tr
 	uint32_t* const p = v.dest + y * WIDTH;
 	uint8_t* const f = fill + y * WIDTH;
 	uint32_t const luma = o->luma >> 2;
-	uint32_t const color = le16(R->palette + 2 * ((o->colorbase + 0x1000) & 0x1fff));
+	uint32_t const color = le16(D->palette + 2 * ((o->colorbase + 0x1000) & 0x1fff));
 	uint32_t const c = outColor(0x0000 / 2 + (((color >> 0) & 0x1f) << 8), 0x4000 / 2 + (((color >> 5) & 0x1f) << 8),
 		0x8000 / 2 + (((color >> 10) & 0x1f) << 8), luma);
 	int x = startx;
@@ -1151,7 +1159,7 @@ static void drawTex(int y, int startx, int stopx, float ooz, float uoz, float vo
 	uint8_t* const f = fill + y * WIDTH;
 	uint32_t const minDim = o->texwidth < o->texheight ? o->texwidth : o->texheight;
 	int32_t const maxLevel = 30 - clz32(minDim);
-	uint32_t const colorbase = le16(R->palette + 2 * ((o->colorbase + 0x1000) & 0x1fff)) & 0x7fff;
+	uint32_t const colorbase = le16(D->palette + 2 * ((o->colorbase + 0x1000) & 0x1fff)) & 0x7fff;
 	uint32_t const cr = 0x0000 / 2 + (((colorbase >> 0) & 0x1f) << 8);
 	uint32_t const cg = 0x4000 / 2 + (((colorbase >> 5) & 0x1f) << 8);
 	uint32_t const cb = 0x8000 / 2 + (((colorbase >> 10) & 0x1f) << 8);
@@ -1195,7 +1203,7 @@ static void drawTex(int y, int startx, int stopx, float ooz, float uoz, float vo
 			}
 			t &= 0xff;
 		}
-		uint8_t luma = (uint8_t) ((uint32_t) R->luma[(o->lumabase + (t >> 1)) & 0x7fff] * o->luma / 256);
+		uint8_t luma = (uint8_t) ((uint32_t) D->luma[(o->lumabase + (t >> 1)) & 0x7fff] * o->luma / 256);
 		if (luma > 0x3f) {
 			luma = 0x3f;
 		}
@@ -1411,8 +1419,8 @@ static void renderPolygon(const struct Rect* clip, const struct Vtx* vs, int n) 
 static void render3d(struct Poly* poly) {
 	renderer = (poly->texheader[0] >> 13) & 3;
 	struct Rect vp = {
-		poly->viewport[0] + v.rendX, poly->viewport[2] + v.rendX,
-		(384 - poly->viewport[3]) + v.rendY, (384 - poly->viewport[1]) + v.rendY,
+		poly->viewport[0] + d.rendX, poly->viewport[2] + d.rendX,
+		(384 - poly->viewport[3]) + d.rendY, (384 - poly->viewport[1]) + d.rendY,
 	};
 	// vp &= the screen
 	vp.minX = vp.minX > 0 ? vp.minX : 0;
@@ -1458,8 +1466,8 @@ static void render3d(struct Poly* poly) {
 static void project(struct Poly* poly) {
 	for (int i = 0; i < poly->n; i++) {
 		struct Vtx* p = &poly->v[i];
-		p->x = (float) (v.crtcX + poly->center[0]) + (p->x / (p->PZ + FLT_MIN));
-		p->y = (float) ((384 - poly->center[1]) + v.crtcY) - (p->y / (p->PZ + FLT_MIN));
+		p->x = (float) (d.crtcX + poly->center[0]) + (p->x / (p->PZ + FLT_MIN));
+		p->y = (float) ((384 - poly->center[1]) + d.crtcY) - (p->y / (p->PZ + FLT_MIN));
 	}
 }
 
@@ -1497,8 +1505,8 @@ static void renderPolygons(uint32_t* out) {
 
 // The frame buffer, drawn straight (the render mode's test bit)
 static void drawFramebuffer(uint32_t* out, uint64_t frame) {
-	const uint8_t* fb = R->frameBuffer[frame & 1];
-	int const xoffs = -v.crtcX, yoffs = (512 - 384) - v.crtcY;
+	const uint8_t* fb = D->frameBuffer[frame & 1];
+	int const xoffs = -d.crtcX, yoffs = (512 - 384) - d.crtcY;
 	for (int y = 0; y < HEIGHT - 1; y++) {
 		for (int x = 0; x < WIDTH - 1; x++) {
 			uint32_t const w = le16(fb + 2 * (size_t) ((uint32_t) ((x + xoffs) + (y + yoffs) * 512) & 0x3ffff));
@@ -1510,18 +1518,26 @@ static void drawFramebuffer(uint32_t* out, uint64_t frame) {
 	}
 }
 
-void model2VideoRender(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out) {
-	R = ram;
+void model2VideoDrawBegin(const struct Model2VideoRam* ram) {
 	if (v.paletteDirty) {
 		for (int i = 0; i < 0x1000; i++) {
 			v.pens[i] = tilePen(ram->colorXlat, le16(ram->palette + 2 * i));
 		}
 	}
+	memcpy(d.pens, v.pens, sizeof(d.pens));
+	d.crtcX = v.crtcX;
+	d.crtcY = v.crtcY;
+	d.rendX = v.rendX;
+	d.rendY = v.rendY;
+}
+
+void model2VideoDraw(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out) {
+	D = ram;
 	for (int i = 0; i < WIDTH * HEIGHT; i++) {
-		out[i] = v.pens[0];
+		out[i] = d.pens[0];
 	}
 	struct Model1VideoRam tiles = {.tile = ram->tile, .chars = ram->chars};
-	model1VideoTilesBegin(&tiles, v.pens);
+	model1VideoTilesBegin(&tiles, d.pens);
 	model1VideoDrawLayer(out, 6, true);
 	model1VideoDrawLayer(out, 4, true);
 	model1VideoDrawLayer(out, 2, false);

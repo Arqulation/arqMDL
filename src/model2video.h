@@ -36,9 +36,14 @@ void model2VideoStateLoad(const void* data);
 // The geometrizer takes in a field's command list from the buffer (MAME's geo_parse, at the vertical
 // blank's start), from readStart (the i960's geo_read_start_address).
 void model2VideoGeoParse(const struct Model2VideoRam* ram, uint32_t readStart);
-// The field drawn into out (496x384, XRGB8888), as MAME does when the vertical blank ends: frame is
+// The field drawn into out (496x384, XRGB8888), as MAME does when the vertical blank ends, in two parts.
+// model2VideoDrawBegin takes what the drawing needs of the video's state then (the tile layers' pens,
+// brought up to date, and the screen's offsets). model2VideoDraw then draws from ram, the board's memory
+// or a copy of it, on any thread, while the board runs on: the board's writes go to its own state, not
+// the drawing's, but the next list (model2VideoGeoParse) and a save state must wait for it. frame is
 // MAME's frame_number then, renderTest the render mode register's test bit.
-void model2VideoRender(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out);
+void model2VideoDrawBegin(const struct Model2VideoRam* ram);
+void model2VideoDraw(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out);
 
 // The board's writes the video follows: a palette word (its index, 0-0x1fff), a word of the color
 // table (its index), the z clip register, the tile chip's sync registers.

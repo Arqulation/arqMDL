@@ -320,7 +320,11 @@ bool mdlLoad(const char* path, char* problem, size_t size) {
 }
 
 void mdlThreads(bool on) {
-	model1SetDrawing(on ? M1_DRAW_LINES : 0, on);
+	if (model1()) {
+		model1SetDrawing(on ? M1_DRAW_LINES : 0, on);
+	} else {
+		model2SetDrawing(on ? M2_DRAW_LINES : 0, on);
+	}
 	model1sndThread(on);
 }
 

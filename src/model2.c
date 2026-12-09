@@ -30,6 +30,7 @@
 #include "cpu/i960/i960.h"
 #include "cpu/mb86233/mb86233.h"
 #include "mdl.h"
+#include "mdlthread.h"
 
 #include <setjmp.h>
 #include <string.h>
@@ -147,6 +148,16 @@ static struct {
 
 // What the video reads of the board (pointers into m2, so set once, at power).
 static struct Model2VideoRam videoRam;
+
+// How frames end (model2SetDrawing): frameLines lines after the field is drawn, which drawThreaded has
+// done on a thread of its own; fieldDrawn says one has been since the last frame ended. texDirty marks
+// the texture sheets' 64 KB pages written since the drawing's last copy of them (a bit a page, the
+// first sheet's in the low half). Not state: frames end with none drawn, and with the drawing done, and
+// a load or a change of drawing marks every page.
+static int frameLines;
+static bool drawThreaded;
+static bool fieldDrawn;
+static uint64_t texDirty = ~0ull;
 
 #define i960 (m2.cpu)
 #define tgp (m2.tgp)
@@ -1516,9 +1527,11 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		// Texture RAM: a word's low half goes to half of the word at half the offset.
 		int const t = (a >> 22) & 1;
 		uint32_t const offset = (a & 0x1fffff) >> 2;
-		uint8_t* w = m2.texture[t] + 4 * (offset >> 1) + 2 * (offset & 1);
+		uint32_t const byte = 4 * (offset >> 1) + 2 * (offset & 1);
+		uint8_t* w = m2.texture[t] + byte;
 		w[0] = (uint8_t) data;
 		w[1] = (uint8_t) (data >> 8);
+		texDirty |= 1ull << (t * 32 + (byte >> 16));
 		return;
 	}
 	model2Counts.unmapped++;
@@ -1645,7 +1658,86 @@ static void ioDriveWrite(uint8_t data, uint64_t at) {
 	driveCommand(data, at * M2_SUB_UNITS);
 }
 
+// ---- The drawing, here or on a thread of its own
+
+// On its thread the drawing works from a copy of the memory it reads, made as the field is drawn, while
+// the board runs on: the texture sheets' pages written since the last copy, the rest whole (under 0.7
+// MB), and the frame buffer it shows when the render mode's test bit is set.
+static struct {
+	uint8_t tile[sizeof(m2.tile)];
+	uint8_t chars[sizeof(m2.chars)];
+	uint8_t palette[sizeof(m2.palette)];
+	uint8_t colorXlat[sizeof(m2.colorXlat)];
+	uint8_t luma[sizeof(m2.luma)];
+	uint8_t texture[2][sizeof(m2.texture[0])];
+	uint8_t frameBuffer[sizeof(m2.frameBuffer[0])];
+} drawCopy;
+static struct Model2VideoRam drawRam;
+static bool drawTest;
+static uint64_t drawFrame;
+
+static void drawJob(void) {
+	model2VideoDraw(&drawRam, drawTest, drawFrame, mdlVideo);
+}
+
+// The drawing done, wherever it was.
+static void drawWait(void) {
+	if (drawThreaded) {
+		mdlThreadWait(MDL_THREAD_DRAW);
+	}
+}
+
+static void drawField(void) {
+	model2VideoDrawBegin(&videoRam);
+	if (!drawThreaded) {
+		model2VideoDraw(&videoRam, m2.renderTest, m2.frame, mdlVideo);
+		return;
+	}
+	_Static_assert(sizeof(m2.texture[0]) == 32 << 16, "texDirty: 32 pages a sheet");
+	memcpy(drawCopy.tile, m2.tile, sizeof(m2.tile));
+	memcpy(drawCopy.chars, m2.chars, sizeof(m2.chars));
+	memcpy(drawCopy.palette, m2.palette, sizeof(m2.palette));
+	memcpy(drawCopy.colorXlat, m2.colorXlat, sizeof(m2.colorXlat));
+	memcpy(drawCopy.luma, m2.luma, sizeof(m2.luma));
+	for (uint64_t dirty = texDirty; dirty; dirty &= dirty - 1) {
+		int const i = __builtin_ctzll(dirty), t = i >> 5;
+		size_t const at = (size_t) (i & 31) << 16;
+		memcpy(drawCopy.texture[t] + at, m2.texture[t] + at, (size_t) 1 << 16);
+	}
+	texDirty = 0;
+	drawRam = videoRam;
+	drawRam.tile = drawCopy.tile;
+	drawRam.chars = drawCopy.chars;
+	drawRam.palette = drawCopy.palette;
+	drawRam.colorXlat = drawCopy.colorXlat;
+	drawRam.luma = drawCopy.luma;
+	drawRam.texture[0] = drawCopy.texture[0];
+	drawRam.texture[1] = drawCopy.texture[1];
+	drawTest = m2.renderTest;
+	drawFrame = m2.frame;
+	if (drawTest) {
+		memcpy(drawCopy.frameBuffer, m2.frameBuffer[drawFrame & 1], sizeof(drawCopy.frameBuffer));
+	}
+	drawRam.frameBuffer[0] = drawRam.frameBuffer[1] = drawCopy.frameBuffer;
+	mdlThreadRun(MDL_THREAD_DRAW, drawJob);
+}
+
+void model2SetDrawing(int lines, bool thread) {
+	drawWait();
+	texDirty = ~0ull;
+	frameLines = lines > 0 && lines < M2_LINES ? lines : 0;
+	if (thread) {
+		drawThreaded = mdlThreadStart(MDL_THREAD_DRAW);
+	} else {
+		mdlThreadStop(MDL_THREAD_DRAW);
+		drawThreaded = false;
+	}
+}
+
 void model2Power(void) {
+	drawWait();
+	fieldDrawn = false;
+	texDirty = ~0ull;
 	model2Active = true;
 	crx = mdlGame.set->board == MDL_MODEL2A;
 	cryptKey = mdlGame.key5881;
@@ -1896,10 +1988,14 @@ static void runLine(void) {
 	if (m2.line == 0 && m2.blankEnds) {
 		m2.blankEnds = false;
 		// The field is drawn as the blank ends (MAME's screen_update, before its frame number moves on).
-		model2VideoRender(&videoRam, m2.renderTest, m2.frame, mdlVideo);
-		driveRunTo(nowAt());
+		drawField();
 		m2.frame++;
 		model2Counts.pc = i960.IP;
+		fieldDrawn = true;
+	}
+	if (fieldDrawn && m2.line == frameLines) {
+		fieldDrawn = false;
+		driveRunTo(nowAt());
 		frameDone = true;
 	}
 	if (m2.line == M2_VBLANK_LINE) {
@@ -1907,6 +2003,7 @@ static void runLine(void) {
 		m2.frameNum = m2.frame;
 		// The geometrizer takes the next list (every other field at 30 frames a second).
 		if ((m2.videoControl & 1) == 0 || (m2.frameNum & 1) == 0) {
+			drawWait();  // (the drawing reads the last list's polygons)
 			model2VideoGeoParse(&videoRam, m2.geoReadStart);
 		}
 		irqRequest(1);
@@ -2078,9 +2175,11 @@ void model2RunFrame(void) {
 		model2Counts.fatal++;
 		running = RUN_NONE;
 		tgpCatchUp();
+		drawWait();
 		return;
 	}
 	runFrame();
+	drawWait();
 	tgpCatchUp();
 }
 
@@ -2129,6 +2228,7 @@ size_t model2StateSize(void) {
 }
 
 void model2StateSave(void* data) {
+	drawWait();
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
 	uint8_t* p = data;
@@ -2150,6 +2250,7 @@ void model2StateSave(void* data) {
 }
 
 bool model2StateLoad(const void* data, size_t size) {
+	drawWait();
 	uint32_t sizes[STATE_PARTS], saved[STATE_PARTS];
 	stateSizes(sizes);
 	if (size < model2StateSize()) {
@@ -2162,6 +2263,8 @@ bool model2StateLoad(const void* data, size_t size) {
 	}
 	p += sizeof(sizes);
 	memcpy(&m2, p, sizeof(m2));
+	texDirty = ~0ull;
+	fieldDrawn = false;
 	p += sizes[0];
 	model1ioStateLoad(p);
 	p += sizes[1];

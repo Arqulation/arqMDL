@@ -261,7 +261,9 @@ int main(int argc, char** argv) {
 			printf("save: %zu bytes read from %s\n", got, savePath);
 		}
 	}
-	if (drawThread || frameLines >= 0) {
+	if ((drawThread || frameLines >= 0) && model2Active) {
+		model2SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M2_DRAW_LINES : 0, drawThread);
+	} else if (drawThread || frameLines >= 0) {
 		model1SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M1_DRAW_LINES : 0, drawThread);
 	}
 	model1sndThread(soundThread);

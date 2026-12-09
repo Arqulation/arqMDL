@@ -50,6 +50,14 @@ void model2TraceTgp(FILE* file);
 // The board running now (set by model2Power, cleared by model1Power).
 extern bool model2Active;
 
+// How frames end and where fields are drawn, as model1SetDrawing has them: a frame ends lines lines after
+// its field is drawn (0: as it is), and with thread the field is drawn on a thread of its own, where the
+// machine has a second core to give it, while the board runs on. Pictures and sound are the same
+// either way: where a frame ends moves only where the frontend's input comes in. Kept over power and
+// loads; set between frames.
+void model2SetDrawing(int lines, bool thread);
+enum { M2_DRAW_LINES = 212 };  // half a field
+
 struct Model2Counts {
 	uint64_t instructions;
 	uint32_t pc;               // the i960's at the end of the last field
