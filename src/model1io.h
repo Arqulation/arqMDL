@@ -32,8 +32,16 @@ struct Model1IoInputs {
 	uint8_t buttons;
 	uint8_t dsw[3];
 	uint8_t throttle;
+	// The light guns' positions, in MAME's order (player 1's y and x, then player 2's), with each one's
+	// range (its port's PORT_MINMAX).
+	uint16_t gun[4], gunLow[4], gunHigh[4];
 };
 extern struct Model1IoInputs model1ioInputs;
+
+// A byte of what the light guns' reader gives (the second kind's FPGA, MAME's fpga_r, and 2A-CRX's
+// gun reader on the 315-5649, MAME's lightgun_mux_r): 0 to 7 the positions, low byte first, and 8 the
+// off-screen bits (a gun within 5% of its range's ends, bit 0 player 1's, bit 1 player 2's).
+uint8_t model1ioGunRead(int offset);
 
 // Powers the board on, of the second kind or the first, with its BIOS (rom, at least 16 KB for the first
 // kind and 32 KB for the second), the EEPROM's contents (128 bytes, or NULL for a blank one) and the main

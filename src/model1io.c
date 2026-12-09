@@ -16,6 +16,25 @@
 #include <string.h>
 
 struct Model1IoInputs model1ioInputs;
+
+uint8_t model1ioGunRead(int offset) {
+	struct Model1IoInputs const* in = &model1ioInputs;
+	if (offset < 8) {
+		return (uint8_t) (in->gun[offset >> 1] >> (8 * (offset & 1)));
+	}
+	if (offset == 8) {
+		// MAME's border: 5% of the range, as a float, cut to a whole number
+		unsigned data = 0xfffc;
+		for (int n = 0; n < 4; n++) {
+			int const border = (int) ((float) (in->gunHigh[n] - in->gunLow[n]) * 0.05f);
+			if (in->gun[n] <= in->gunLow[n] + border || in->gun[n] >= in->gunHigh[n] - border) {
+				data |= 1u << (n >> 1);
+			}
+		}
+		return (uint8_t) data;
+	}
+	return 0xff;
+}
 uint64_t model1ioInstructions;
 
 // The second kind's Z80 runs at 19.6608 MHz / 2: a clock is 3125/384 of the main board's units.
@@ -311,8 +330,8 @@ static uint8_t bus2Read(uint16_t a) {
 		return model1ioInputs.dsw[0];
 	}
 	if (a >= 0x8100 && a < 0x8110) {
-		// Until the FPGA has been loaded it reads 0x80; then the light guns, which no set here has.
-		return io.fpgaCounter < 0x1400 ? 0x80 : (a & 0xf) < 8 ? 0x00 : (a & 0xf) == 8 ? 0xfc : 0xff;
+		// Until the FPGA has been loaded it reads 0x80; then the light guns.
+		return io.fpgaCounter < 0x1400 ? 0x80 : model1ioGunRead(a & 0xf);
 	}
 	if (a >= 0x8200 && a < 0x8208) {
 		return adcRead();

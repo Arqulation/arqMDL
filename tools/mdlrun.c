@@ -5,7 +5,7 @@
 // mdlrun runs a set without a frontend:
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
-//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures]
+//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-state file]
 //          set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
@@ -27,7 +27,8 @@
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
-// as the core does. -pictures prints a hash of every frame's picture, one after another.
+// as the core does. -pictures prints a hash of every frame's picture, one after another. -state writes
+// the whole machine's save state to a file once the frames are run.
 
 #include "mdl.h"
 #include "model1.h"
@@ -104,7 +105,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
-		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] "
+		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-drawthread] [-soundthread] "
 		"[-frameline lines] [-pictures] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
@@ -116,6 +117,7 @@ int main(int argc, char** argv) {
 	const char* shotPath = NULL;
 	const char* inputPath = NULL;
 	const char* savePath = NULL;
+	const char* statePath = NULL;
 	bool quiet = false, drawThread = false, soundThread = false, pictures = false;
 	long frameLines = -1;
 	for (int i = 1; i < argc; i++) {
@@ -137,6 +139,8 @@ int main(int argc, char** argv) {
 			traceStart = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-save") && i + 1 < argc) {
 			savePath = argv[++i];
+		} else if (!strcmp(argv[i], "-state") && i + 1 < argc) {
+			statePath = argv[++i];
 		} else if (!strcmp(argv[i], "-input") && i + 1 < argc) {
 			inputPath = argv[++i];
 		} else if (!strcmp(argv[i], "-statetest") && i + 1 < argc) {
@@ -347,6 +351,20 @@ int main(int argc, char** argv) {
 			return 1;
 		}
 		fclose(f);
+	}
+	if (statePath) {
+		size_t const size = mdlStateSize();
+		void* data = malloc(size);
+		FILE* f = fopen(statePath, "wb");
+		if (data) {
+			mdlStateSave(data);
+		}
+		if (!data || !f || fwrite(data, 1, size, f) != size) {
+			fprintf(stderr, "mdlrun: %s couldn't be written\n", statePath);
+			return 1;
+		}
+		fclose(f);
+		free(data);
 	}
 	int status = 0;
 	if (state) {

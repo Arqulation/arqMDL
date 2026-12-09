@@ -23,6 +23,7 @@
 #include "model2snd.h"
 #include "eeprom93c46.h"
 #include "crypt5881.h"
+#include "crc32.h"
 #include "model2video.h"
 
 #include "cpu/i960/i960.h"
@@ -116,11 +117,16 @@ static struct {
 	// (MAME's eeprom_w and in0_r).
 	uint8_t ioPortValue[7], ioPortConfig, ioMode, ioAnalog;
 	bool ctrlMode;
+	uint8_t gunMux;  // which byte of the light guns its second serial channel reads (MAME's lightgun_mux_w)
 	struct Eeprom93c46 eeprom;
 
-	// The 315-5881 on some sets' boards, with the RAM it reads (0x1d80000)
+	// The 315-5881 or the 315-5838 on some sets' boards, with the RAM it reads (0x1d80000; the
+	// 315-5838's is 32 KB of it). The 315-5838 as far as MAME has it for its 2A-CRX sets: where it
+	// reads from, and a status bit that changes at each read (MAME's status read for these sets).
 	uint8_t protRam[0x10000];
 	struct Crypt5881 crypt;
+	uint32_t compSource;
+	bool compStatus;
 
 	// Time, in M2_UNIT_HZ units: as model1.c keeps it.
 	uint64_t time, cpuAt;
@@ -148,6 +154,11 @@ static struct Model2VideoRam videoRam;
 
 static bool crx;  // a 2A-CRX board, not the original
 static uint32_t cryptKey;  // the 315-5881's key, 0 for none
+static bool comp5838;      // the 315-5838
+static bool sndBoth;       // Model 1's sound board beside 2A-CRX's
+static bool fourPlayers;   // players 3 and 4 on ports C and D when port F's bit 7 is set
+static bool serialGuns;    // light guns on the 315-5649's second serial channel
+static uint8_t compText[50];  // what it gives (compFind)
 static const uint8_t* mainRom;      // 2 MB
 static const uint8_t* mainData;     // 32 MB
 static uint32_t mainDataSize;
@@ -191,6 +202,7 @@ static void mapMemory(void) {
 	if (cryptKey) {
 		mapRam(0x1d80000, 0x10000, m2.protRam);
 	}
+	// (The 315-5838's RAM shares its page with its registers: regRead and regWrite have both.)
 	if (crx) {
 		mapRam(0x200000, 0x40000, m2.lowRam);
 	} else {
@@ -452,26 +464,83 @@ static void uartReadyLine(int state) {
 static void uartTxd(int state) {
 	if (crx) {
 		model2sndRxd(state);
-	} else {
+	}
+	if (!crx || sndBoth) {
 		model1sndRxd(state);
 	}
 }
 
-// The sound board the set has: Model 1's or 2A-CRX's.
+// The sound board the set has: Model 1's or 2A-CRX's, or for one set both (10bb489c, as MAME has it: Model 1's
+// board beside its own, on the same link, each answering on the main board's RxD, where the last to
+// change it counts). With both, the one that is behind runs.
+static inline bool sndM1First(void) {
+	return model1sndRunning() && (!model2sndRunning() || model1sndTime() <= model2sndTime());
+}
+
 static inline bool sndRunning(void) {
+	if (sndBoth) {
+		return model1sndRunning() || model2sndRunning();
+	}
 	return crx ? model2sndRunning() : model1sndRunning();
 }
 
 static inline uint64_t sndTime(void) {
+	if (sndBoth) {
+		return sndM1First() ? model1sndTime() : model2sndTime();
+	}
 	return crx ? model2sndTime() : model1sndTime();
 }
 
 static inline void sndStep(void) {
-	if (crx) {
+	if (sndBoth ? !sndM1First() : crx) {
 		model2sndStep();
 	} else {
 		model1sndStep();
 	}
+}
+
+// ---- The 315-5838 (317-0229) on some sets' boards
+//
+// MAME doesn't know its cipher for these sets (MAME's hack mode for them): its stand-in gives the one thing they
+// ask of it, at power-on, two bytes and then the 48 the program checks them against, and nothing more.
+// arqMDL gives the same, taking the 48 from the program itself (found by their CRC-32, a run of printable
+// bytes with a zero byte each side), so it keeps no copy of them; MAME's two first bytes are spaces.
+
+static void compFind(void) {
+	memset(compText, 0, sizeof(compText));
+	const struct MdlRegionData* rom = &mdlGame.region[MDL_REGION_MAINCPU];
+	if (!rom->data) {
+		return;
+	}
+	const uint8_t* p = rom->data;
+	for (size_t i = 1; i + 49 <= rom->size; i++) {
+		if (p[i - 1] || p[i + 48]) {
+			continue;
+		}
+		size_t n = 0;
+		while (n < 48 && p[i + n] >= 0x20 && p[i + n] < 0x7f) {
+			n++;
+		}
+		if (n == 48 && arqCrc32(p + i, 48) == 0xf45606afu) {
+			compText[0] = compText[1] = ' ';
+			memcpy(compText + 2, p + i, 48);
+			return;
+		}
+		i += n;
+	}
+}
+
+// A byte of what it gives (MAME's get_decompressed_byte in that hack mode).
+static uint8_t compByte(void) {
+	uint8_t const b = m2.compSource < sizeof(compText) ? compText[m2.compSource] : 0;
+	m2.compSource = (m2.compSource + 1) & 0x7fffff;
+	return b;
+}
+
+// Two of them, the first in the high byte (MAME's data_r, as its compilers order the two reads).
+static uint16_t compWord(void) {
+	uint16_t const high = compByte();
+	return (uint16_t) (high << 8 | compByte());
 }
 
 // ---- 2A-CRX's 315-5649 (MAME's sega_315_5649_device, with model2a's port callbacks)
@@ -500,22 +569,32 @@ static uint8_t ioRead(int offset) {
 		if (!(m2.ioPortConfig >> offset & 1)) {
 			return m2.ioPortValue[offset];
 		}
+		// One set's ports C and D, and its start buttons, are players 3 and 4's when port F's bit 7 is set:
+		// at rest here, with two pads (MAME's driver class for it).
+		bool const otherPlayers = fourPlayers && (m2.ioPortValue[5] & 0x80);
 		switch (offset) {
 		case 1: {
 			// IN0, or with the EEPROM's mode on, its DO in bit 5 (MAME's in0_r)
-			uint8_t const in0 = 0xff;
+			uint8_t const in0 = (uint8_t) (model1ioInputs.digital[0] | (otherPlayers ? 0x30 : 0));
 			return m2.ctrlMode ? (uint8_t) (0xc0 | eeDataOut() << 5 | 0x10 | (in0 & 0x0f)) : in0;
 		}
+		case 2:
+		case 3:
+			return otherPlayers ? 0xff : model1ioInputs.digital[offset - 1];  // IN1 and IN2
+		case 6:
+			return model1ioInputs.dsw[0];  // SW
 		default:
-			return 0xff;  // IN1, IN2 and SW at rest; A, E and F are outputs
+			return 0xff;  // A, E and F are outputs
 		}
 	case 0x0b:
+		return 0;  // the first RS-422 channel: nothing behind it (MAME's 0)
 	case 0x0c:
-		return 0;  // the RS-422 channels: nothing behind them (MAME's 0)
+		// The second: a set's light guns, or nothing
+		return serialGuns ? model1ioGunRead(m2.gunMux < 8 ? m2.gunMux : 8) : 0;
 	case 0x0d:
 		return 0x0c;  // their status: MAME's (receive buffers full, transmit buffers empty)
 	case 0x0f: {
-		uint8_t const v = 0xff;  // the analog inputs, at rest
+		uint8_t const v = model1ioInputs.analog[m2.ioAnalog];
 		m2.ioAnalog = (m2.ioAnalog + 1) & 7;
 		return v;
 	}
@@ -535,6 +614,11 @@ static void ioWrite(int offset, uint8_t data) {
 		break;  // (E drives the billboard, F the lamps)
 	case 0x08:
 		m2.ioPortConfig = data;
+		break;
+	case 0x0a:
+		if (serialGuns) {
+			m2.gunMux = data;
+		}
 		break;
 	case 0x0e:
 		m2.ioMode = data;
@@ -1104,6 +1188,27 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 			return r;
 		}
 		break;
+	case 0x1d8:
+		if (comp5838 && (a & 0xffff) < 0x8000) {
+			uint32_t const o = a & 0x7ffc;
+			if (o == 0x7ff8) {
+				// What it gives, two bytes to each half the program reads (MAME's read of the chip for these sets)
+				uint32_t r = 0;
+				if (mask & 0xffff0000) {
+					r |= (uint32_t) compWord() << 16;
+				}
+				if (mask & 0xffff) {
+					r |= compWord();
+				}
+				return r;
+			}
+			if (o == 0x400c) {
+				m2.compStatus = !m2.compStatus;  // MAME's status read for these sets: a busy flag, it guesses
+				return m2.compStatus ? 0xffff : 0xfff0;
+			}
+			return le32(m2.protRam + o);
+		}
+		break;
 	case 0x1d9:
 		if (cryptKey && (a & 0xffff) < 0x10) {
 			// 16-bit registers, two to a word (MAME's iomap_le)
@@ -1355,6 +1460,22 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			return;
 		}
 		break;
+	case 0x1d8:
+		if (comp5838 && (a & 0xffff) < 0x8000) {
+			uint32_t const o = a & 0x7ffc;
+			if (o == 0x7ff0) {
+				m2.compSource = ((m2.compSource & ~mask) | (data & mask)) & 0x7fffff;  // MAME's srcaddr_w
+				return;
+			}
+			if (o == 0x7ff4) {
+				return;  // its tables (MAME's write to the chip for these sets), which MAME's stand-in doesn't use
+			}
+			uint32_t v = le32(m2.protRam + o);
+			v = (v & ~mask) | (data & mask);
+			memcpy(m2.protRam + o, &v, 4);
+			return;
+		}
+		break;
 	case 0x1d9:
 		if (cryptKey && (a & 0xffff) < 0x10) {
 			if (mask & 0xffff) {
@@ -1519,6 +1640,12 @@ void model2Power(void) {
 	model2Active = true;
 	crx = mdlGame.set->board == MDL_MODEL2A;
 	cryptKey = mdlGame.key5881;
+	comp5838 = (mdlGame.set->features & MDL_COMP5838) && !cryptKey;
+	fourPlayers = mdlGame.set->features & MDL_FOUR_PLAYERS;
+	serialGuns = mdlGame.set->features & MDL_SERIAL_GUNS;
+	if (comp5838) {
+		compFind();
+	}
 	memset(&m2, 0, sizeof(m2));
 	memset(&model2Counts, 0, sizeof(model2Counts));
 	tgpPassTo = 0;
@@ -1603,8 +1730,10 @@ void model2Power(void) {
 	// The link: the sound board (made first), then the main board's end of it.
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReadyLine, uartReadyLine};
 	i8251Power(&m2.uart, 0);
+	sndBoth = false;
 	model1sndPower();
 	model2sndPower();
+	sndBoth = crx && model1sndRunning();
 	i8251Reset(&m2.uart);
 	// The board's own reset: the link's CTS low, the buffer RAM filled, the FIFOs emptied, the lines set,
 	// and the TGP halted until it has a program.
@@ -1834,7 +1963,8 @@ static OUT_OF_LINE void runEvents(void) {
 		m2.edgeAt += M2_EDGE_UNITS;
 		if (crx) {
 			model2sndEdge(level);
-		} else {
+		}
+		if (!crx || sndBoth) {
 			model1sndEdge(level);
 		}
 		i8251Txc(&m2.uart, level);

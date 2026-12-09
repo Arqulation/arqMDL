@@ -139,6 +139,12 @@ Where MAME's C is undefined or its host traps, the port does this:
   reads the source before writing. A source past g15 reads 0.
 - **A conversion to an integer out of range, or of a NaN:** the lowest integer, as MAME's x86-64
   build gives.
+- **The interrupt table's and the interrupt stack's addresses** are read from the PRCB at power-on
+  and at the reinitialize IAC and kept, as Intel's manual has the chip do; MAME reads them from the
+  PRCB at each interrupt. Three 2A-CRX sets clear their RAM, the PRCB they moved there included,
+  after the reinitialize, and run on as the hardware would; MAME skips one store of the clearing loop
+  instead (in those sets' driver inits), so its RAM keeps what was there. Their pictures are
+  MAME 0.285's scene at frame 1200 with a few thousand pixels apart (not traced).
 
 And these are as MAME's, which the lockstep check showed:
 
@@ -290,8 +296,8 @@ The second kind follows MAME 0.289's model1io2.cpp and the TMPZ84C015's parts it
   its clock's edges fall in (the BIOSes never write that fast). Before this the board hung there,
   reading no controls. The TMPZ84C015's watchdog and the
   board's MB3773 (which resets the board when the program stops kicking it) aren't emulated.
-- **The FPGA** for a light gun reads 0x80 until it has been loaded (0x1400 writes), then what MAME's
-  light-gun reads give with no gun, as MAME has it; none of these sets has a gun.
+- **The FPGA** for a light gun reads 0x80 until it has been loaded (0x1400 writes), then the guns'
+  positions and off-screen bits, as MAME's light-gun reads give them.
 - **The R360 cabinet's controller** (one set: the cabinet that turns the player over) is on the drive
   port (E): the program writes it a game state and reads its status back on port C, which MAME 0.289
   answers as though the player did at once whatever the state asks (lever up, button pushed, game
@@ -388,15 +394,41 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   over a port of MAME's. Its MIDI port times its own bytes, so the serial link's bits differ
   from MAME's device_serial_interface by up to a bit's time, and the samples are not MAME's. The 68000
   waits a clock on each access to the RAM and the SCSP, as MAME's map has it (its before_delay; the
-  Saturn's figures, which MAME says it took, are longer). Not yet compared with MAME's sound.
-- **One set's attract mode** (d076e69d): the i960 agrees with MAME 0.285, clocks included, over the
-  first 40 frames, and the picture matches through frame 600, but by frame 800 its attract mode shows
-  other teams and another stadium, as though a random pick went the other way. Not traced further yet.
-  Both read 0x0062fffc often, which nothing in MAME's map answers.
+  Saturn's figures, which MAME says it took, are longer). Against MAME 0.285's recording of the same
+  seconds of attract mode, a set's music starts in the same second and rises and falls with MAME's,
+  about four times as loud (12 dB): Mednafen's SCSP gives its 16-bit mix as it is, and MAME's, in the
+  chip's 16-bit DAC mode, shifts it down two more bits. Mednafen's is kept; no set compared clips. The
+  sound program's RAM is MAME's to within a few bytes until the music starts. One set (8b22b1e7) is
+  silent in attract mode in both.
+- **One set's attract mode** (d076e69d) shows other teams and another stadium than MAME's from about
+  frame 800. Its RAM is MAME's at frame 59; in frame 59 the i960 waits on the TGP's full input FIFO,
+  and MAME 0.285 has it run again a clock earlier than here, as after a wait on the TGP's empty output
+  FIFO (above, for the original board). By frame 60 the set's idle loop has made two fewer passes, its
+  random numbers take that count in, and by frame 100 they are MAME's no longer. Kept: the hardware
+  has no time slices. The 315-5838's sets match MAME 0.285's picture at frames 300 and 600 and part
+  from it later, likely the same way (not traced). Both read 0x0062fffc often, which nothing in
+  MAME's map answers.
 - **The 315-5881's status** always reads ready, and its address's high half is taken as 0 whatever is
   written, as in MAME.
-- **Sets on more than one board:** clones on 2A-CRX whose parents are 2B-CRX sets need the parent's zip;
-  sets that add a Model 1 sound board, a drive board or light guns run without them for now.
+- **The 315-5838** (317-0229) on three 2A-CRX sets: MAME doesn't know its cipher for them. Its
+  stand-in gives two spaces and then a 48-byte string the program checks, read two
+  bytes to each half-word with the first in the high byte, as MAME's compilers order the two reads in
+  its data_r; the tables the program uploads, and the compressed data it leaves in the chip's RAM,
+  go unused. arqMDL gives the same, taking the string from the set's program (by its CRC-32), so it
+  keeps no copy of it. The status bit at 0x01d8400c changes at each read, as MAME's status read for these sets has it.
+- **Sets on more than one board:** clones on 2A-CRX whose parents are 2B-CRX sets need the parent's zip.
+  The set with Model 1's sound board beside its own runs both on the one link, each answering on the
+  main board's RxD (where, as in MAME, the last to change the line counts), their samples added. A
+  set's drive board isn't run: nothing on the main board reads it back, and it only drives the wheel's
+  motor, for force feedback (roadmap step 5). MAME doesn't know what its motor commands mean either.
+- **Controls:** MAME's five gear buttons (neutral and gears 1 to 4, its gearbox read) are Gear Up
+  and Gear Down here, from neutral; the bits the gear gives are MAME's. A light gun's off-screen bits
+  are MAME's: a gun within 5% of its range's ends. A 2A-CRX gun set started and fired at the
+  screen's middle matches MAME 0.285 pixel for pixel through the first two shots; from the third it
+  is about a frame ahead, and with the shot a frame later it is near MAME's but not the same, so the
+  difference is in when MAME's script and mdlrun's -input set the trigger within a frame. Not traced
+  further. The four-player set reads players 3 and 4, and
+  their start buttons, at rest (two pads), as MAME does with the cabinet set for two players.
 
 ## The TGP
 

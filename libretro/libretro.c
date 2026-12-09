@@ -21,6 +21,7 @@ static retro_log_printf_t log_cb;
 
 static bool loaded;
 static bool bitmasks;  // the frontend gives the pad's buttons in one call
+static unsigned portDevice[MDL_PADS];  // RETRO_DEVICE_JOYPAD or RETRO_DEVICE_LIGHTGUN
 
 // Whether one of the set's controls is this button of this pad.
 static bool padBinds(unsigned pad, unsigned id) {
@@ -68,10 +69,29 @@ static void describeControls(void) {
 	environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, d);
 }
 
+// A light gun, as a pad: its trigger is B (a player's first button), its start and select the pad's,
+// and where it points the left stick (the screen's edges its ends); off the screen, or with reload
+// pressed, it points past an edge and reload pulls the trigger (a shot off the screen reloads).
+static void readGun(unsigned p, struct MdlPad* pad) {
+	bool const reload = input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_RELOAD);
+	bool const off = reload || input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN);
+	bool const trigger = reload || input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER);
+	*pad = (struct MdlPad) {0};
+	pad->buttons = (uint16_t) ((trigger ? 1u << MDL_PAD_B : 0) |
+		(input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START) ? 1u << MDL_PAD_START : 0) |
+		(input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SELECT) ? 1u << MDL_PAD_SELECT : 0));
+	pad->x = off ? -32768 : (int16_t) input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X);
+	pad->y = off ? -32768 : (int16_t) input_state_cb(p, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y);
+}
+
 // The pads, before each frame.
 static void readPads(void) {
 	for (unsigned p = 0; p < MDL_PADS; p++) {
 		struct MdlPad* pad = &mdlPads[p];
+		if (portDevice[p] == RETRO_DEVICE_LIGHTGUN) {
+			readGun(p, pad);
+			continue;
+		}
 		if (bitmasks) {
 			pad->buttons = (uint16_t) input_state_cb(p, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
 		} else {
@@ -98,6 +118,17 @@ void retro_set_environment(retro_environment_t cb) {
 	bool noGame = false;
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
 	bitmasks = cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL);
+	// Each player's pad, or a light gun for a set with one.
+	static const struct retro_controller_description kinds[] = {
+		{"RetroPad", RETRO_DEVICE_JOYPAD},
+		{"Light Gun", RETRO_DEVICE_LIGHTGUN},
+	};
+	static const struct retro_controller_info ports[MDL_PADS + 1] = {
+		{kinds, 2},
+		{kinds, 2},
+		{NULL, 0},
+	};
+	cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*) ports);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
@@ -152,8 +183,9 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 }
 
 void retro_set_controller_port_device(unsigned port, unsigned device) {
-	(void) port;
-	(void) device;
+	if (port < MDL_PADS) {
+		portDevice[port] = device == RETRO_DEVICE_LIGHTGUN ? RETRO_DEVICE_LIGHTGUN : RETRO_DEVICE_JOYPAD;
+	}
 }
 
 void retro_reset(void) {

@@ -25,6 +25,9 @@ enum {
 	MDL_IO2 = 1 << 2,      // the second kind of I/O board (Model 1)
 	MDL_TRACKER = 1 << 3,  // a position tracker board with its own i386SX
 	MDL_R360 = 1 << 4,     // an R360 cabinet, whose controller is on the I/O board's drive port
+	MDL_COMP5838 = 1 << 5,  // the 315-5838 (317-0229) compression chip
+	MDL_FOUR_PLAYERS = 1 << 6,  // four players' controls, two at a time, picked by the 315-5649's port F
+	MDL_SERIAL_GUNS = 1 << 7,   // light guns, read through the 315-5649's second serial channel
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
 };
 
@@ -61,16 +64,20 @@ struct MdlStep {
 enum MdlControlKind {
 	MDL_CTL_COIN, MDL_CTL_START, MDL_CTL_TEST, MDL_CTL_SERVICE, MDL_CTL_BUTTON,
 	MDL_CTL_UP, MDL_CTL_DOWN, MDL_CTL_LEFT, MDL_CTL_RIGHT,
-	MDL_CTL_STICK_X, MDL_CTL_STICK_Y, MDL_CTL_PADDLE, MDL_CTL_PEDAL, MDL_CTL_PEDAL2,
+	MDL_CTL_STICK_X, MDL_CTL_STICK_Y, MDL_CTL_PADDLE, MDL_CTL_PEDAL, MDL_CTL_PEDAL2, MDL_CTL_PEDAL3,
+	MDL_CTL_GUN_X, MDL_CTL_GUN_Y,          // a light gun's axes, on the board's gun input `input`
+	MDL_CTL_GEAR_DOWN, MDL_CTL_GEAR_UP,    // a gearbox (MAME's gear buttons), on bits `bit` to `bit` + 2
 };
-enum { MDL_INPUT_THROTTLE = 8 };
+// Where an analog control is read when it isn't one of the eight analog inputs: an R360 cabinet's
+// throttle, or a whole digital port (MDL_INPUT_DIGITAL plus the port).
+enum { MDL_INPUT_THROTTLE = 8, MDL_INPUT_DIGITAL = 16 };
 struct MdlControl {
 	uint8_t kind;
 	uint8_t player;      // from 1 (a coin's, a start's and a service coin's is its number)
 	uint8_t number;      // a coin's, a start's, a service coin's or a button's number (from 1)
 	uint8_t input, bit;  // the digital port (0 to 2) and its bit, or the analog input (0 to 7, or 8)
 	uint8_t on;          // a digital one's bit when pressed
-	uint8_t low, high, center;  // an analog one's range and default (a pedal's released is low)
+	uint16_t low, high, center;  // an analog one's range and default (a pedal's released is low)
 	bool reverse;        // MAME reverses the axis
 	const char* name;    // MAME's name for it, or NULL
 };

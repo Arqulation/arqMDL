@@ -51,7 +51,8 @@ DEVICES = [
 # The analog inputs that rest where they're left (the others rest at their default), and those that
 # rest at the bottom of their range (pedals).
 ANALOG = ("IPT_PADDLE", "IPT_PADDLE_V", "IPT_AD_STICK_X", "IPT_AD_STICK_Y", "IPT_AD_STICK_Z", "IPT_PEDAL", "IPT_PEDAL2",
-	"IPT_PEDAL3", "IPT_DIAL", "IPT_DIAL_V", "IPT_TRACKBALL_X", "IPT_TRACKBALL_Y", "IPT_POSITIONAL", "IPT_POSITIONAL_V")
+	"IPT_PEDAL3", "IPT_DIAL", "IPT_DIAL_V", "IPT_TRACKBALL_X", "IPT_TRACKBALL_Y", "IPT_POSITIONAL", "IPT_POSITIONAL_V",
+	"IPT_LIGHTGUN_X", "IPT_LIGHTGUN_Y")
 PEDALS = ("IPT_PEDAL", "IPT_PEDAL2", "IPT_PEDAL3")
 
 # The controls src/sets.h knows (MdlControlKind), by MAME's input types. A coin, a start and a service
@@ -72,9 +73,16 @@ CONTROLS = [
 	(r"IPT_PADDLE", "MDL_CTL_PADDLE"),
 	(r"IPT_PEDAL", "MDL_CTL_PEDAL"),
 	(r"IPT_PEDAL2", "MDL_CTL_PEDAL2"),
+	(r"IPT_PEDAL3", "MDL_CTL_PEDAL3"),
+	(r"IPT_LIGHTGUN_X", "MDL_CTL_GUN_X"),
+	(r"IPT_LIGHTGUN_Y", "MDL_CTL_GUN_Y"),
 ]
-ANALOG_CONTROLS = ("MDL_CTL_STICK_X", "MDL_CTL_STICK_Y", "MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2")
-# IPT_CUSTOM: bits a set's driver works out (Model 2's gearbox, from its gear buttons), left for later.
+ANALOG_CONTROLS = ("MDL_CTL_STICK_X", "MDL_CTL_STICK_Y", "MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2", "MDL_CTL_PEDAL3",
+	"MDL_CTL_GUN_X", "MDL_CTL_GUN_Y")
+# The light guns' ports, in the order of MAME's m_lightgun_ports (Model 2's, and the second I/O board's).
+GUNS = ("P1_Y", "P1_X", "P2_Y", "P2_X")
+# IPT_CUSTOM: bits a set's driver works out. Model 2's gearbox (MAME's <set>_gearbox_r, from its gear
+# buttons) is read as IPT_GEARBOX (ports()), the others are left out.
 IGNORED = ("IPT_UNUSED", "IPT_UNKNOWN", "IPT_CUSTOM", "PORT_DIPNAME", "PORT_DIPUNUSED_DIPLOC", "PORT_DIPUNUSED", "PORT_SERVICE_DIPLOC")
 
 
@@ -258,6 +266,12 @@ class Driver:
 			f.append("MDL_IO2")
 		if "I386SX(" in body:
 			f.append("MDL_TRACKER")
+		if "SEGA315_5838_COMP(" in body:
+			f.append("MDL_COMP5838")
+		if "m_key_matrix" in body:
+			f.append("MDL_FOUR_PLAYERS")
+		if "lightgun_mux_r" in body:
+			f.append("MDL_SERIAL_GUNS")
 		if re.search(r"drive_write_callback\(\)\.set\(\s*FUNC\(\s*\w+::r360_w\s*\)\s*\)", body):
 			f.append("MDL_R360")
 		return f
@@ -299,6 +313,14 @@ class Driver:
 				port[-1][6] = number(args[0], self.defines)
 			elif call == "PORT_NAME" and port:
 				port[-1][7] = string(args[0], self.defines)
+			elif call == "PORT_CUSTOM_MEMBER" and port:
+				if "_gearbox_r" in args[0]:
+					port[-1][2] = "IPT_GEARBOX"
+				# One set's start buttons, read through the switch that also picks which two of its four
+				# players' ports are read: with the first two picked (all two pads give), START1 and START2.
+				start = re.search(r"start_in_r<\s*(\d+)\s*>", args[0])
+				if start:
+					port[-1][2] = "IPT_START%d" % (int(start.group(1)) + 1)
 			elif call == "PORT_MINMAX" and port:
 				port[-1][3] = number(args[0], self.defines)
 				port[-1][4] = number(args[1], self.defines)
@@ -333,6 +355,37 @@ class Driver:
 				value |= default
 		return value & 0xff
 
+	def wiring(self, body):
+		# What the I/O board's inputs are given, as (analog, input, how, the port's tag or the constant):
+		# the Model 1 I/O board's in_callback<0 to 2> and an_callback<0 to 7>, or on 2A-CRX and later
+		# the 315-5649's ports B, C and D (port B through MAME's in0_r, which reads IN0) and its eight
+		# analog inputs. One set's ports C and D read two of its four players' ports, picked by a bit of
+		# port F (MAME's m_player_in, "IN_P1" on): with the first two picked, IN_P1 and IN_P2. The
+		# configuration nearer the set comes first in body, and is the one that counts.
+		found = []
+		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.(set_ioport|set_constant|set)\(\s*([^)]*?)\s*\)", body):
+			found.append((m.start(), m.group(1) == "an", int(m.group(2)), m.group(3), m.group(4)))
+		for m in re.finditer(r"\bio\.(?:in_p([bcd])_callback|an_port_callback<\s*(\d+)\s*>)\(\)\.(set_ioport|set_constant|set)\(\s*(.*?)\s*\)\s*;", body):
+			how, arg = m.group(3), m.group(4)
+			if how == "set":
+				player = re.search(r"m_player_in\[(.*?)\]->read", arg)
+				if "in0_r" in arg:
+					how, arg = "set_ioport", '"IN0"'
+				elif player:
+					index = eval(re.sub(r"m_key_matrix", "0", player.group(1)), {"__builtins__": {}})
+					how, arg = "set_ioport", '"IN_P%d"' % (index + 1)
+			if m.group(1):
+				found.append((m.start(), False, "bcd".index(m.group(1)), how, arg))
+			else:
+				found.append((m.start(), True, int(m.group(2)), how, arg))
+		seen = set()
+		out = []
+		for _, analog, i, how, arg in sorted(found):
+			if (analog, i) not in seen:
+				seen.add((analog, i))
+				out.append((analog, i, how, arg))
+		return out
+
 	def controls_of(self, game):
 		# The controls the set's I/O board reads, as (kind, player, number, input, bit, the bit's value when
 		# pressed, low, high, default, reversed, name): a digital one is a bit of one of the three digital
@@ -343,22 +396,27 @@ class Driver:
 		# the input MDL_INPUT_THROTTLE (8).
 		body = self.config_text(game["machine"])
 		ports = self.ports(game["input"])
-		seen = set()
-		wired = []
-		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.(set_ioport|set_constant|set)\(\s*([^)]*?)\s*\)", body):
-			analog, i = m.group(1) == "an", int(m.group(2))
-			if (analog, i) in seen:
-				continue  # the configuration nearer the set comes first
-			seen.add((analog, i))
-			if m.group(3) == "set_ioport":
-				wired.append((m.group(1), i, string(m.group(4), self.defines)))
+		wired = [("an" if analog else "in", i, string(arg, self.defines))
+			for analog, i, how, arg in self.wiring(body) if how == "set_ioport"]
 		if "MDL_R360" in self.features(game["machine"]):
 			wired.append(("an", 8, "THROTTLE"))
+		# Light guns: the second I/O board's FPGA (its set_lightgun_*_tag), or 2A-CRX's 315-5649 serial
+		# channel 2 (MAME's lightgun_mux_r, which reads m_lightgun_ports).
+		for m in re.finditer(r"ioboard\.set_lightgun_(p[12][xy])_tag\(\s*([^)]*?)\s*\)", body):
+			wired.append(("gun", GUNS.index(m.group(1).upper().replace("X", "_X").replace("Y", "_Y")), string(m.group(2), self.defines)))
+		if "lightgun_mux_r" in body:
+			wired += [("gun", n, tag) for n, tag in enumerate(GUNS)]
 		controls = []
 		for direction, i, tag in wired:
-			analog = direction == "an"
+			analog = direction != "in"
 			for mask, default, kind, low, high, reverse, player, name in ports[tag]:
 				if kind in IGNORED:
+					continue
+				shift = (mask & -mask).bit_length() - 1
+				if kind == "IPT_GEARBOX":
+					# Gear up and down for MAME's five gear buttons, on the port's bits the gear goes in.
+					controls.append(("MDL_CTL_GEAR_DOWN", 1, 0, i, shift, 0, 0, 0, 0, False, "Gear Down"))
+					controls.append(("MDL_CTL_GEAR_UP", 1, 0, i, shift, 0, 0, 0, 0, False, "Gear Up"))
 					continue
 				for pattern, ctl in CONTROLS:
 					c = re.fullmatch(pattern, kind)
@@ -369,9 +427,16 @@ class Driver:
 				number_ = int(c.group(1)) if c.groups() else 0
 				if ctl in ("MDL_CTL_COIN", "MDL_CTL_START", "MDL_CTL_SERVICE"):
 					player = number_
-				shift = (mask & -mask).bit_length() - 1
-				if analog != (kind in ANALOG):
+				if analog and kind not in ANALOG:
 					fail("%s: %s on a %s input" % (game["name"], kind, direction))
+				if (direction == "gun") != (kind in ("IPT_LIGHTGUN_X", "IPT_LIGHTGUN_Y")):
+					fail("%s: %s on a %s input" % (game["name"], kind, direction))
+				at = i
+				if not analog and kind in ANALOG:
+					# A pedal that is a whole digital port (one set's hand brake).
+					if mask != 0xff:
+						fail("%s: %s on part of a digital port" % (game["name"], kind))
+					analog, at = True, 16 + i
 				if name:
 					# The public text names no games: one set's view buttons are named after its game,
 					# and are called "View" with their number here.
@@ -380,9 +445,9 @@ class Driver:
 							lambda v: "View" + (" " + v.group(1) if v.group(1) else ""), name, flags=re.I)
 				if analog:
 					full = mask >> shift
-					if not name and ctl in ("MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2"):
+					if not name and ctl in ("MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2", "MDL_CTL_PEDAL3"):
 						name = tag.capitalize()
-					controls.append((ctl, player, number_, i, 0, 0, 0 if low is None else low, full if high is None else high,
+					controls.append((ctl, player, number_, at, 0, 0, 0 if low is None else low, full if high is None else high,
 						self.stick_rest(kind, default >> shift, 0 if low is None else low, full if high is None else high),
 						reverse, name))
 				else:
@@ -397,15 +462,12 @@ class Driver:
 		body = self.config_text(game["machine"])
 		ports = self.ports(game["input"])
 		digital, analog = [None] * 3, [None] * 8
-		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.(set_ioport|set_constant)\(\s*([^)]*?)\s*\)", body):
-			table = digital if m.group(1) == "in" else analog
-			i = int(m.group(2))
-			if table[i] is not None:
-				continue  # the configuration nearer the set comes first
-			if m.group(3) == "set_constant":
-				table[i] = number(m.group(4), self.defines) & 0xff
-			else:
-				table[i] = self.resting(ports, string(m.group(4), self.defines))
+		for is_analog, i, how, arg in self.wiring(body):
+			table = analog if is_analog else digital
+			if how == "set_constant":
+				table[i] = number(arg, self.defines) & 0xff
+			elif how == "set_ioport":
+				table[i] = self.resting(ports, string(arg, self.defines))
 		return [0xff if v is None else v for v in digital], [0xff if v is None else v for v in analog]
 
 	def device(self, game):

@@ -32,6 +32,10 @@ struct I960 {
 	int32_t rcachePos;
 	double fp[4];  // the floating-point registers, as MAME keeps them (in double precision)
 	uint32_t SAT, PRCB, PC, AC, IP, PIP, ICR;
+	// The PRCB's interrupt table and interrupt stack pointers, which the chip reads at initialization
+	// and at a reinitialize IAC and keeps (Intel's manual: it "reads the pointers from the IMI in
+	// memory and caches them"); MAME reads them from the PRCB at each interrupt.
+	uint32_t intTable, intStack;
 	int32_t immediateIrq, immediateVector, immediatePri;
 	int8_t irqLineState[4];
 	// A load or store of several words that the machine stalled part way (Model 2's FIFOs): it goes on

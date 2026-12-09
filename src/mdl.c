@@ -21,16 +21,18 @@ struct MdlPad mdlPads[MDL_PADS];
 struct MdlBinding mdlBindings[MDL_BINDINGS_MAX];
 unsigned mdlBindingCount;
 
-// The frontend's own state: the frame count and the fraction of a sample the frames have left over when
-// they are silent.
+// The frontend's own state: the frame count, the fraction of a sample the frames have left over when
+// they are silent, and a gearbox's gear (MAME's m_gearsel: 0 neutral, then 1 to 4) with the gear
+// buttons held at the last frame.
 static struct {
 	uint64_t frames;
 	double audioCarry;
+	uint8_t gear, gearHeld;
 } state;
 
 // A save state: this header, the frontend's state, then the board's (model1StateSave). A state loads
 // only into the build and the set that saved it.
-enum { STATE_VERSION = 4 };
+enum { STATE_VERSION = 5 };
 struct StateHeader {
 	char magic[4];      // "AMDL"
 	uint32_t version;   // STATE_VERSION
@@ -86,7 +88,9 @@ static void bindControls(void) {
 			bool taken = false;
 			for (unsigned i = 0; i < mdlBindingCount; i++) {
 				taken |= c[i].player == pad + 1 && ((c[i].kind == MDL_CTL_PEDAL && left[f] == MDL_PAD_R2) ||
-					(c[i].kind == MDL_CTL_PEDAL2 && left[f] == MDL_PAD_L2));
+					(c[i].kind == MDL_CTL_PEDAL2 && left[f] == MDL_PAD_L2) ||
+					(c[i].kind == MDL_CTL_GEAR_DOWN && left[f] == MDL_PAD_L) ||
+					(c[i].kind == MDL_CTL_GEAR_UP && left[f] == MDL_PAD_R));
 			}
 			if (!taken) {
 				left[leftCount++] = left[f];
@@ -101,6 +105,14 @@ static void bindControls(void) {
 						next < leftCount ? left[next] : 0, c[i].name ? c[i].name : buttonNames[number - 1]};
 					next++;
 				}
+			}
+		}
+		// A third pedal on the next of them, pushed all the way while it is held.
+		for (unsigned i = 0; i < mdlBindingCount; i++) {
+			if (c[i].kind == MDL_CTL_PEDAL3 && c[i].player == pad + 1) {
+				mdlBindings[i] = (struct MdlBinding) {next < leftCount ? (uint8_t) pad : MDL_UNBOUND,
+					next < leftCount ? left[next] : 0, c[i].name ? c[i].name : "Pedal 3"};
+				next++;
 			}
 		}
 	}
@@ -123,8 +135,12 @@ static void bindControls(void) {
 			[MDL_CTL_PADDLE] = {MDL_PAD_STICK_X, "Paddle"},
 			[MDL_CTL_PEDAL] = {MDL_PAD_R2, "Pedal"},
 			[MDL_CTL_PEDAL2] = {MDL_PAD_L2, "Pedal 2"},
+			[MDL_CTL_GUN_X] = {MDL_PAD_STICK_X, "Gun Left/Right"},
+			[MDL_CTL_GUN_Y] = {MDL_PAD_STICK_Y, "Gun Up/Down"},
+			[MDL_CTL_GEAR_DOWN] = {MDL_PAD_L, "Gear Down"},
+			[MDL_CTL_GEAR_UP] = {MDL_PAD_R, "Gear Up"},
 		};
-		if (c[i].kind == MDL_CTL_BUTTON) {
+		if (c[i].kind == MDL_CTL_BUTTON || c[i].kind == MDL_CTL_PEDAL3) {
 			continue;
 		}
 		unsigned const pad = c[i].kind == MDL_CTL_TEST ? 0 : c[i].player - 1u;
@@ -143,7 +159,7 @@ static void bindControls(void) {
 // scales one: a stick's halves each side of its default, a pedal from the bottom of its range.
 static uint8_t analogValue(const struct MdlControl* c, int32_t v) {
 	int32_t const low = c->low, high = c->high, center = c->center;
-	if (c->kind == MDL_CTL_PEDAL || c->kind == MDL_CTL_PEDAL2) {
+	if (c->kind == MDL_CTL_PEDAL || c->kind == MDL_CTL_PEDAL2 || c->kind == MDL_CTL_PEDAL3) {
 		int32_t const value = low + ((high - low) * v + 16383) / 32767;
 		return (uint8_t) (c->reverse ? low + high - value : value);
 	}
@@ -153,13 +169,26 @@ static uint8_t analogValue(const struct MdlControl* c, int32_t v) {
 	return (uint8_t) (v < 0 ? center - ((center - low) * -v + 16384) / 32768 : center + ((high - center) * v + 16383) / 32767);
 }
 
+// A light gun's axis from a stick's (-32768 to 32767, the screen's edges for a light gun): straight
+// across its range, as MAME's crosshair is, and MAME's default at rest.
+static uint16_t gunValue(const struct MdlControl* c, int32_t v) {
+	if (!v) {
+		return c->center;
+	}
+	return (uint16_t) (c->low + ((int32_t) (c->high - c->low) * (v + 32768) + 32767) / 65535);
+}
+
+// MAME's gearbox read: the bits for neutral and gears 1 to 4.
+static const uint8_t gearBits[5] = {0, 2, 1, 6, 5};
+
 // The headset's look, each axis 0x00 to 0xff and 0x80 ahead, as MAME's stick controls for it (left and up
 // low).
 static const struct MdlControl headsetAxis = {.kind = MDL_CTL_STICK_X, .low = 0x00, .high = 0xff, .center = 0x80};
 
 // Where an analog control's value goes.
 static uint8_t* analogInput(struct Model1IoInputs* in, uint8_t input) {
-	return input == MDL_INPUT_THROTTLE ? &in->throttle : &in->analog[input];
+	return input >= MDL_INPUT_DIGITAL ? &in->digital[input - MDL_INPUT_DIGITAL] :
+		input == MDL_INPUT_THROTTLE ? &in->throttle : &in->analog[input];
 }
 
 // The pads, read into what the I/O board reads.
@@ -169,9 +198,15 @@ static void applyPads(void) {
 	struct Model1IoInputs* in = &model1ioInputs;
 	memcpy(in->digital, set->digital, sizeof(in->digital));
 	memcpy(in->analog, set->analog, sizeof(in->analog));
+	uint8_t gearHeld = 0;
 	for (unsigned i = 0; i < set->controls; i++) {
 		if (c[i].input == MDL_INPUT_THROTTLE) {
 			in->throttle = c[i].center;
+		}
+		if (c[i].kind == MDL_CTL_GUN_X || c[i].kind == MDL_CTL_GUN_Y) {
+			in->gun[c[i].input] = c[i].center;
+			in->gunLow[c[i].input] = c[i].low;
+			in->gunHigh[c[i].input] = c[i].high;
 		}
 	}
 	model1Headset[0] = model1Headset[1] = headsetAxis.center;
@@ -188,6 +223,18 @@ static void applyPads(void) {
 			continue;
 		}
 		int32_t v;
+		if (c[i].kind == MDL_CTL_GUN_X || c[i].kind == MDL_CTL_GUN_Y) {
+			in->gun[c[i].input] = gunValue(&c[i], b->id == MDL_PAD_STICK_X ? pad->x : pad->y);
+			continue;
+		}
+		if (c[i].kind == MDL_CTL_PEDAL3) {
+			*analogInput(in, c[i].input) = analogValue(&c[i], pad->buttons >> b->id & 1 ? 32767 : 0);
+			continue;
+		}
+		if (c[i].kind == MDL_CTL_GEAR_DOWN || c[i].kind == MDL_CTL_GEAR_UP) {
+			gearHeld |= (uint8_t) ((pad->buttons >> b->id & 1) << (c[i].kind == MDL_CTL_GEAR_UP));
+			continue;
+		}
 		switch (b->id) {
 		case MDL_PAD_STICK_X:
 		case MDL_PAD_STICK_Y: {
@@ -219,6 +266,23 @@ static void applyPads(void) {
 			in->digital[c[i].input] = (uint8_t) ((in->digital[c[i].input] & ~mask) | (c[i].on ? mask : 0));
 		}
 	}
+	// A gearbox: a press of Gear Up or Gear Down moves a gear (neutral is below the first), and its bits
+	// go where MAME's gearbox read puts them.
+	for (unsigned i = 0; i < set->controls; i++) {
+		if (c[i].kind == MDL_CTL_GEAR_UP) {
+			uint8_t const pressed = gearHeld & (uint8_t) ~state.gearHeld;
+			if ((pressed & 2) && state.gear < 4) {
+				state.gear++;
+			}
+			if ((pressed & 1) && state.gear > 0) {
+				state.gear--;
+			}
+			uint8_t const mask = (uint8_t) (7u << c[i].bit);
+			in->digital[c[i].input] = (uint8_t) ((in->digital[c[i].input] & ~mask) | gearBits[state.gear] << c[i].bit);
+			break;
+		}
+	}
+	state.gearHeld = gearHeld;
 }
 
 bool mdlLoad(const char* path, char* problem, size_t size) {
@@ -287,6 +351,18 @@ void mdlRunFrame(void) {
 	if (sound) {
 		// The sound board's samples up to where its 68000 has got to.
 		unsigned const max = sizeof(mdlAudio) / sizeof(mdlAudio[0]) / 2;
+		if (model1sndRunning() && model2sndRunning()) {
+			// Both boards (one set's): the second's samples added to the first's, as MAME mixes its
+			// speakers (the rest of them come with the next frame's).
+			static int16_t other[sizeof(mdlAudio) / sizeof(mdlAudio[0])];
+			mdlAudioCount = model2sndAudio(mdlAudio, max, MDL_AUDIO_RATE);
+			unsigned const n = model1sndAudio(other, mdlAudioCount, MDL_AUDIO_RATE);
+			for (unsigned i = 0; i < n * 2; i++) {
+				int32_t const v = mdlAudio[i] + other[i];
+				mdlAudio[i] = (int16_t) (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+			}
+			return;
+		}
 		mdlAudioCount = model2sndRunning() ? model2sndAudio(mdlAudio, max, MDL_AUDIO_RATE) : model1sndAudio(mdlAudio, max, MDL_AUDIO_RATE);
 		return;
 	}

@@ -199,6 +199,8 @@ static void i960_send_iac(uint32_t adr) {
 		i960.SAT = iac[1];
 		i960.PRCB = iac[2];
 		i960.IP = iac[3];
+		i960.intTable = i960_read_dword(i960.PRCB + 20);
+		i960.intStack = i960_read_dword(i960.PRCB + 24);
 		break;
 	default:
 		I960_FATAL("I960: %x: IAC %08x %08x %08x %08x\n", i960.PIP, iac[0], iac[1], iac[2], iac[3]);
@@ -578,8 +580,8 @@ static uint32_t i960_interrupt_pc(uint32_t pc, int lvl) {
 static void i960_do_call(uint32_t adr, int type, uint32_t stack);
 
 static void i960_take_interrupt(int vector, int lvl) {
-	uint32_t int_tab = i960_read_dword(i960.PRCB + 20);  // the interrupt table
-	uint32_t int_SP = i960_read_dword(i960.PRCB + 24);   // the interrupt stack
+	uint32_t int_tab = i960.intTable;  // the interrupt table
+	uint32_t int_SP = i960.intStack;   // the interrupt stack
 	uint32_t SP;
 	uint32_t IRQV = i960_read_dword(int_tab + 36 + (uint32_t) (vector - 8) * 4);
 
@@ -608,7 +610,7 @@ static void i960_check_immediate_irqs(void) {
 
 static void i960_check_pending_irqs(void) {
 	static const uint32_t lvlmask[4] = {0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000};
-	uint32_t int_tab = i960_read_dword(i960.PRCB + 20);  // the interrupt table
+	uint32_t int_tab = i960.intTable;  // the interrupt table
 	int cpu_pri = (i960.PC >> 16) & 0x1f;
 	uint32_t pending_pri = i960_read_dword(int_tab);  // the pending priorities
 	int take = -1;
@@ -1896,7 +1898,7 @@ static void i960SetInput(int irqline, int state) {
 	}
 	i960.irqLineState[irqline] = (int8_t) state;
 
-	uint32_t const int_tab = i960_read_dword(i960.PRCB + 20);  // the interrupt table
+	uint32_t const int_tab = i960.intTable;  // the interrupt table
 	int const cpu_pri = (i960.PC >> 16) & 0x1f;
 	int const vector = (i960.ICR >> (8 * irqline)) & 0xff;
 
@@ -1937,6 +1939,8 @@ static void i960Reset(void) {
 	i960.PC = 0x001f2002;
 	i960.AC = 0;
 	i960.ICR = 0xff000000;
-	i960.r[I960_FP] = i960_read_dword(i960.PRCB + 24);
+	i960.intTable = i960_read_dword(i960.PRCB + 20);
+	i960.intStack = i960_read_dword(i960.PRCB + 24);
+	i960.r[I960_FP] = i960.intStack;
 	i960.r[I960_SP] = i960.r[I960_FP] + 64;
 }

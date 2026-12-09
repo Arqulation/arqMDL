@@ -78,14 +78,15 @@ Next, in this order (the original board and 2A first):
    rasterizer (`model2_v.cpp`, `model2rd.ipp` and its `poly.h` setup), between the drawings of the tile
    layers Model 1 already draws, with its save state. Drawing as 0.285 did (`mdlrun -mame285`), the
    frames compared match MAME 0.285's pixel for pixel (`docs/OPEN-QUESTIONS.md`).
-4. 2A-CRX: its 68000 and SCSP sound board and the 315-5649 I/O chip; the 315-5881 and 315-5838
-   protection chips where its sets have them. Done so far: the board's map, the 315-5649 with the
-   93C46 on it, the sound board (`src/model2snd.c`: Arqulators' 68000 and its SCSP, Mednafen's by
-   way of arqSAT, with the SCSP's MIDI port as its end of the serial link), the 315-5881
-   (`src/crypt5881.c`) and a set's default battery-backed RAM. Every 2A-CRX set whose files are all
-   there runs; drawing as 0.285 did, eight of nine parents match MAME 0.285's picture pixel for pixel
-   at frame 1200, and the ninth parts from it after frame 600 (`docs/OPEN-QUESTIONS.md`). Left: the
-   315-5838, and the boards some sets add (a Model 1 sound board, a drive board, light guns).
+4. Done: 2A-CRX: the board's map, the 315-5649 I/O chip with the 93C46 on it and the cabinet's
+   controls, the sound board (`src/model2snd.c`: Arqulators' 68000 and its SCSP, Mednafen's by way of
+   arqSAT, with the SCSP's MIDI port as its end of the serial link), the 315-5881
+   (`src/crypt5881.c`), the 315-5838 as far as MAME has it, a set's default battery-backed RAM, Model
+   1's sound board where a set has it beside its own, and light guns (on 2A-CRX and on the original
+   board's second I/O board). Every 2A-CRX set whose files are all there runs; drawing as 0.285 did,
+   eight of nine parents match MAME 0.285's picture pixel for pixel at frame 1200, and the ninth parts
+   from it after frame 600, by a clock's wait on the TGP (`docs/OPEN-QUESTIONS.md`). The drive board
+   waits for step 5.
 5. Controls, options and speed, as for Model 1, with the drive board (its Z80, for the steering
    wheel's force feedback, which nothing on the main board reads back) as rumble. Then 2B-CRX (the SHARC) and 2C-CRX (the
    MB86235).
