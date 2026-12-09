@@ -92,10 +92,13 @@ Next, in this order (the original board and 2A first):
    0.285's over 5000 frames on both sets that have one, and its motor is the first pad's rumble (the
    core's one option, Input: Wheel Rumble); every set's picture, sound and state test unchanged. Speed
    so far, on a Retroid Pocket Nova in attract mode: 2.4-5.2x real time on its Cortex-X3 alone, and
-   on its A510s 0.47-0.73x on one core, 0.60-0.86x on three with the field drawn on a thread of its
-   own (as Model 1's is, frames ending half a field after the draw; every set's pictures and sound
-   the same either way). What is left on the board's thread is mostly the i960's interpreter, the 2A
-   sound board's SCSP (not yet on a thread: its timers interrupt the 68000) and the slices' events.
+   on its A510s 0.47-0.73x on one core, 0.67-0.94x on three with the field drawn on a thread of its
+   own (as Model 1's is; frames end at the line before the vertical blank, where the next list is
+   taken in, so the drawing has as long as it can; every set's pictures and sound the same either
+   way). On the A510s the drawing is then what limits most (up to about 22 ms a frame on one core,
+   against a field's 17.4); what is left on the board's thread is mostly the i960's interpreter, the
+   2A sound board's SCSP (not yet on a thread: its timers interrupt the 68000) and the slices'
+   events.
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 

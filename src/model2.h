@@ -56,7 +56,9 @@ extern bool model2Active;
 // either way: where a frame ends moves only where the frontend's input comes in. Kept over power and
 // loads; set between frames.
 void model2SetDrawing(int lines, bool thread);
-enum { M2_DRAW_LINES = 212 };  // half a field
+// The lines past the draw for a drawing thread: up to the line before the vertical blank, where the
+// next list is taken in (which must wait for the drawing), so the drawing has as long as it can.
+enum { M2_DRAW_LINES = M2_VBLANK_LINE - 1 };
 
 struct Model2Counts {
 	uint64_t instructions;

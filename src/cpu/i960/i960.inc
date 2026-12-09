@@ -63,6 +63,13 @@
 #ifndef I960_UB
 #define I960_UB() ((void) 0)
 #endif
+// The instruction switch is compiled into i960Run's loop, its one hot caller, rather than called for each
+// instruction (a call, its frame and its stack check): faster, the same results.
+#if defined(__GNUC__)
+#define I960_INLINE inline __attribute__((always_inline))
+#else
+#define I960_INLINE inline
+#endif
 
 static inline float i960_u2f(uint32_t v) {
 	float f;
@@ -818,7 +825,7 @@ static inline void i960_store_n(uint32_t opcode, uint32_t regmask, int n) {
 
 #define I960_UNHANDLED(group) I960_FATAL("I960: %x: Unhandled " group ".%x\n", i960.PIP, (opcode >> 7) & 0xf)
 
-static void i960_execute_op(uint32_t opcode) {
+static I960_INLINE void i960_execute_op(uint32_t opcode) {
 	uint32_t t1, t2;
 	double t1f, t2f;
 
