@@ -74,8 +74,11 @@ Next, in this order (the original board and 2A first):
    does comes back to the i960). The i960 agrees with MAME, clocks included, over the first frames of
    the original board's sets; later, after a wait on the TGP, it is a cycle late
    (`docs/OPEN-QUESTIONS.md`), and without the clocks it agrees for as long as traced.
-3. The textured polygons (MAME 0.289's `model2_v.cpp` and `model2rd.ipp`) over the tile layers Model 1
-   already draws.
+3. Done: the picture (`src/model2video.c`): MAME 0.289's geometrizer, z-sort, clipping and textured
+   rasterizer (`model2_v.cpp`, `model2rd.ipp` and its `poly.h` setup), between the drawings of the tile
+   layers Model 1 already draws, with its save state. Tile-only frames match MAME 0.285's pixel for
+   pixel; with polygons, geometry and edges match, and textured surfaces differ by a few levels
+   (`docs/OPEN-QUESTIONS.md`).
 4. 2A-CRX: its 68000 and SCSP sound board and the 315-5649 I/O chip; the 315-5881 and 315-5838
    protection chips where its sets have them.
 5. Controls, options and speed, as for Model 1, with the drive board (its Z80, for the steering

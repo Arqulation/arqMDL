@@ -93,7 +93,8 @@ void model1VideoPower(void) {
 
 static const struct Model1VideoRam* R;
 static const uint8_t* list;  // the display list being drawn
-static uint32_t pens[0x2000];
+static uint32_t penTable[0x2000];
+static const uint32_t* pens = penTable;  // the tile layers' (Model 2 gives its own)
 
 static inline uint16_t le16(const uint8_t* p) {
 	return (uint16_t) (p[0] | p[1] << 8);
@@ -136,7 +137,7 @@ static void makePens(void) {
 			g >>= 1;
 			b >>= 1;
 		}
-		pens[i] = (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
+		penTable[i] = (uint32_t) r << 16 | (uint32_t) g << 8 | (uint32_t) b;
 	}
 }
 
@@ -1482,6 +1483,7 @@ static uint32_t hudSnapshot[WIDTH * HEIGHT];
 
 void model1VideoRender(const struct Model1VideoRam* ram, uint32_t* out) {
 	R = ram;
+	pens = penTable;
 	if (++fieldsDrawn == 0) {
 		// (Every 2^32 fields: no row's tiles were made in field 0.)
 		memset(rowPriAt, 0, sizeof(rowPriAt));
@@ -1518,4 +1520,19 @@ void model1VideoRender(const struct Model1VideoRam* ram, uint32_t* out) {
 			}
 		}
 	}
+}
+
+// ---- The tile layers alone, for the original Model 2 board, which has the same tile chip
+
+void model1VideoTilesBegin(const struct Model1VideoRam* ram, const uint32_t* tilePens) {
+	R = ram;
+	pens = tilePens;
+	if (++fieldsDrawn == 0) {
+		memset(rowPriAt, 0, sizeof(rowPriAt));
+		fieldsDrawn = 1;
+	}
+}
+
+void model1VideoDrawLayer(uint32_t* out, int layer, bool opaque) {
+	drawLayer(out, layer, opaque);
 }

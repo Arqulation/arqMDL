@@ -20,6 +20,7 @@
 #include "inline.h"
 #include "model1io.h"
 #include "model1snd.h"
+#include "model2video.h"
 
 #include "cpu/i960/i960.h"
 #include "cpu/mb86233/mb86233.h"
@@ -122,6 +123,9 @@ static struct {
 	bool blankEnds;
 	bool stopped;
 } m2;
+
+// What the video reads of the board (pointers into m2, so set once, at power).
+static struct Model2VideoRam videoRam;
 
 #define i960 (m2.cpu)
 #define tgp (m2.tgp)
@@ -984,7 +988,7 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		return (uint32_t) m2.renderUnk << 14 | (uint32_t) m2.renderMode << 2 | m2.renderTest;
 	}
 	if (a >= 0x10400000 && a < 0x10600000) {
-		return 0;  // the polygons drawn: none yet
+		return model2VideoPolygonCount();
 	}
 	return unmappedRead(a);
 }
@@ -1097,6 +1101,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 	case 0x114:
 		if ((a & 0xffff) < 2) {
 			m2.xhout = (uint16_t) ((m2.xhout & ~mask) | (data & mask));
+			model2VideoHsync(m2.xhout);
 			return;
 		}
 		break;
@@ -1104,6 +1109,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 	case 0x116:
 		if ((a & 0xffff) < 2) {
 			m2.xvout = (uint16_t) ((m2.xvout & ~mask) | (data & mask));
+			model2VideoVsync(m2.xvout);
 			return;
 		}
 		break;
@@ -1118,6 +1124,13 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			uint32_t v = le32(m2.palette + (a & 0x3ffc));
 			v = (v & ~mask) | (data & mask);
 			memcpy(m2.palette + (a & 0x3ffc), &v, 4);
+			// each word written sets its pen (MAME's palette_w), with the color table as it is now
+			if (mask & 0xffff) {
+				model2VideoPaletteWrite(&videoRam, (a & 0x3ffc) >> 1);
+			}
+			if (mask & 0xffff0000) {
+				model2VideoPaletteWrite(&videoRam, ((a & 0x3ffc) >> 1) + 1);
+			}
 			return;
 		}
 		break;
@@ -1126,10 +1139,17 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			uint32_t v = le32(m2.colorXlat + (a & 0xfffc));
 			v = (v & ~mask) | (data & mask);
 			memcpy(m2.colorXlat + (a & 0xfffc), &v, 4);
+			if (mask & 0xffff) {
+				model2VideoColorXlatWrite((a & 0xfffc) >> 1);
+			}
+			if (mask & 0xffff0000) {
+				model2VideoColorXlatWrite(((a & 0xfffc) >> 1) + 1);
+			}
 			return;
 		}
 		if ((a & 0xffff) == 0xc000) {
 			m2.zclip = data;
+			model2VideoZclip(data);
 			return;
 		}
 		break;
@@ -1331,6 +1351,24 @@ void model2Power(void) {
 	memset(&m2, 0, sizeof(m2));
 	memset(&model2Counts, 0, sizeof(model2Counts));
 	tgpPassTo = 0;
+	model2VideoPower();
+	memset(&model2VideoCounts, 0, sizeof(model2VideoCounts));
+	const struct MdlRegionData* polyRom = &mdlGame.region[MDL_REGION_POLYGONS];
+	const struct MdlRegionData* texRom = &mdlGame.region[MDL_REGION_TEXTURES];
+	videoRam = (struct Model2VideoRam) {
+		.bufferRam = m2.bufferRam,
+		.tile = m2.tile,
+		.chars = m2.chars,
+		.palette = m2.palette,
+		.colorXlat = m2.colorXlat,
+		.luma = m2.luma,
+		.texture = {m2.texture[0], m2.texture[1]},
+		.frameBuffer = {m2.frameBuffer[0], m2.frameBuffer[1]},
+		.polyRom = polyRom->data,
+		.polyRomSize = polyRom->data ? (uint32_t) polyRom->size : 0,
+		.texRom = texRom->data,
+		.texRomSize = texRom->data ? (uint32_t) texRom->size : 0,
+	};
 	const struct MdlRegionData* rom = &mdlGame.region[MDL_REGION_MAINCPU];
 	const struct MdlRegionData* data = &mdlGame.region[MDL_REGION_MAIN_DATA];
 	const struct MdlRegionData* cdata = &mdlGame.region[MDL_REGION_COPRO_DATA];
@@ -1534,6 +1572,8 @@ static void runLine(void) {
 	}
 	if (m2.line == 0 && m2.blankEnds) {
 		m2.blankEnds = false;
+		// The field is drawn as the blank ends (MAME's screen_update, before its frame number moves on).
+		model2VideoRender(&videoRam, m2.renderTest, m2.frame, mdlVideo);
 		m2.frame++;
 		model2Counts.pc = i960.IP;
 		frameDone = true;
@@ -1541,6 +1581,10 @@ static void runLine(void) {
 	if (m2.line == M2_VBLANK_LINE) {
 		m2.blankEnds = true;
 		m2.frameNum = m2.frame;
+		// The geometrizer takes the next list (every other field at 30 frames a second).
+		if ((m2.videoControl & 1) == 0 || (m2.frameNum & 1) == 0) {
+			model2VideoGeoParse(&videoRam, m2.geoReadStart);
+		}
 		irqRequest(1);
 		// The link board's frame (MAME's m2comm check_vint_irq).
 		linkTick();
@@ -1728,18 +1772,19 @@ void model2NvramLoad(const uint8_t* data) {
 
 // ---- Save states: the board, then Model 1's I/O and sound boards, each part's size first
 
-enum { STATE_PARTS = 3 };
+enum { STATE_PARTS = 4 };
 
 static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[0] = (uint32_t) sizeof(m2);
 	sizes[1] = (uint32_t) model1ioStateSize();
 	sizes[2] = (uint32_t) model1sndStateSize();
+	sizes[3] = (uint32_t) model2VideoStateSize();
 }
 
 size_t model2StateSize(void) {
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
-	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2];
+	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3];
 }
 
 void model2StateSave(void* data) {
@@ -1753,6 +1798,8 @@ void model2StateSave(void* data) {
 	model1ioStateSave(p);
 	p += sizes[1];
 	model1sndStateSave(p);
+	p += sizes[2];
+	model2VideoStateSave(p);
 }
 
 bool model2StateLoad(const void* data, size_t size) {
@@ -1772,6 +1819,8 @@ bool model2StateLoad(const void* data, size_t size) {
 	model1ioStateLoad(p);
 	p += sizes[1];
 	model1sndStateLoad(p);
+	p += sizes[2];
+	model2VideoStateLoad(p);
 	// What isn't state: a slice's bookkeeping (none runs between frames).
 	running = RUN_NONE;
 	runCycles = 0;

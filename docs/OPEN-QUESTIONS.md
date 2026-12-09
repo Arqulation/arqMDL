@@ -374,6 +374,11 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   simulation as a ring of one cabinet, so what it sends it reads back at once. A set then brings its
   link up as master of one at the same frame as in MAME 0.285, and sends the sound board its music at
   the same time. What the real board does alone, with no cable in, is open.
+- **Textures, against MAME 0.285.** The picture is MAME 0.289's renderer. Frames of tile layers only
+  match MAME 0.285's pixel for pixel, and so do polygons' shapes and edges, but on textured,
+  mipmapped surfaces 2-8% of pixels differ, nearly all by under 8 levels of 255. The game's state is
+  not the cause (running the i960's MAME-only operations changes no pixel), so 0.285's texture
+  filtering likely differs from 0.289's; which is nearer the board is open.
 
 ## The TGP
 

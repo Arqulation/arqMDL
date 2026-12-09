@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 // The original Model 2 board: its i960, its memory map, interrupts and timers, the TGP (an MB86234) with
-// its FIFOs, and Model 1's I/O and sound boards, which it carries. No picture yet: the geometrizer and the
-// polygons come next (docs/ROADMAP.md).
+// its FIFOs, and Model 1's I/O and sound boards, which it carries. Its picture is model2video.c's.
 
 #ifndef ARQ_MDL_MODEL2_H
 #define ARQ_MDL_MODEL2_H
