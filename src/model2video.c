@@ -18,16 +18,24 @@
 // MAME parses a field's list when the vertical blank begins (every other one at 30 frames a second)
 // and draws it when the blank ends. The polygon count is the only thing the i960 reads back.
 //
+// With model1Mame285 (mdlrun -mame285, for comparing pictures with the MAME 0.285 tools run), it draws as
+// 0.285 does instead: each clipped polygon cut into a fan of triangles (the count the i960 reads is
+// theirs), and a texel's depth from x86's approximate reciprocal (rcpss, on x86 hosts only).
+//
 // Integer overflow wraps here, as on the x86 MAME runs on (the file is built with -fwrapv), and a float
 // out of an int's range converts to INT32_MIN as x86 converts it. Where MAME would read past an array,
 // the read wraps in it; where it stops (too many polygons, a command it doesn't know), this goes on and
 // counts it.
 #include "model2video.h"
 #include "inline.h"
+#include "model1.h"
 #include "model1video.h"
 #include <float.h>
 #include <math.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
 
 enum {
 	WIDTH = 496,
@@ -424,9 +432,13 @@ static void processPolygon(int nv, uint32_t attr) {
 				n = 8;  // (MAME would write past its polygon's 8)
 				model2VideoCounts.dropped++;
 			}
-			if (v.polyCount >= MAX_POLYGONS) {
-				model2VideoCounts.dropped++;  // (MAME stops here: "Max polygon limit exceeded")
-			} else {
+			// MAME 0.289 keeps the polygon whole; 0.285 cut it into a fan of triangles.
+			int const pieces = model1Mame285 ? n - 2 : 1;
+			for (int t = 0; t < pieces; t++) {
+				if (v.polyCount >= MAX_POLYGONS) {
+					model2VideoCounts.dropped++;  // (MAME stops here: "Max polygon limit exceeded")
+					break;
+				}
 				int32_t const k = (int32_t) v.polyCount++;
 				struct Poly* p = &polys[k];
 				p->z = z;
@@ -437,9 +449,16 @@ static void processPolygon(int nv, uint32_t attr) {
 				p->center[0] = v.center[v.centerSel][0];
 				p->center[1] = v.center[v.centerSel][1];
 				p->window = v.curWindow;
-				p->n = (uint8_t) n;
-				for (int i = 0; i < n; i++) {
-					p->v[i] = out[i];
+				if (model1Mame285) {
+					p->n = 3;
+					p->v[0] = out[0];
+					p->v[1] = out[t + 1];
+					p->v[2] = out[t + 2];
+				} else {
+					p->n = (uint8_t) n;
+					for (int i = 0; i < n; i++) {
+						p->v[i] = out[i];
+					}
 				}
 				p->next = sorted[z];
 				sorted[z] = k;
@@ -1125,6 +1144,15 @@ static inline int32_t fastLog2(float value) {
 	return (int32_t) ((uint32_t) exp << 8) | table[ival & 127];
 }
 
+// MAME 0.285's recip_approx: on x86, rcpss (its result is the processor's own: Intel's and AMD's differ).
+static inline float recipApprox(float value) {
+#if defined(__x86_64__) || defined(__i386__)
+	return _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(value)));
+#else
+	return 1.0f / value;
+#endif
+}
+
 static inline int32_t clz32(uint32_t x) {
 	return x ? __builtin_clz(x) : 32;
 }
@@ -1157,7 +1185,7 @@ static void drawTex(int y, int startx, int stopx, float ooz, float uoz, float vo
 		if (f[x] > 0) {
 			continue;
 		}
-		float const z = 1.0f / ooz;
+		float const z = model1Mame285 ? recipApprox(ooz) : 1.0f / ooz;
 		int32_t const mml = -o->texlod + fastLog2(z);
 		int32_t level = mml >> 7;
 		level = level < 0 ? 0 : level > maxLevel ? maxLevel : level;
