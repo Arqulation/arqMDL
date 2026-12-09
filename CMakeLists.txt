@@ -17,16 +17,17 @@ add_subdirectory(arqulators)
 
 # The machine: a set's loading (src/sets.c, with the table tools/mksets.py makes in src/sets.inc) and
 # the boards. miniz reads the zips (Arqulators builds it with libchdr); the I/O board's and the digital
-# sound board's Z80s, the sound board's 68000 and its YM3438 are Arqulators' (cpu/z80, cpu/m68k, snd/opn).
-add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c src/model1snd.c
-	src/dsb.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
+# sound board's Z80s, the sound boards' 68000s, Model 1's YM3438 and 2A-CRX's SCSP are Arqulators'
+# (cpu/z80, cpu/m68k, snd/opn, snd/scsp).
+add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c
+	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
 # The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
 set_source_files_properties(src/model1video.c src/model2video.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_include_directories(arq_mdl PUBLIC src
 	PRIVATE arqulators/common arqulators/deps/libchdr/deps/miniz-3.1.1)
 # The drawing's own thread (src/mdlthread.c) is a POSIX thread, as Arqulators' are.
 find_package(Threads REQUIRED)
-target_link_libraries(arq_mdl PUBLIC miniz m Threads::Threads PRIVATE arqulators-z80 arqulators-m68k arqulators-opn)
+target_link_libraries(arq_mdl PUBLIC miniz m Threads::Threads PRIVATE arqulators-z80 arqulators-m68k arqulators-opn arqulators-scsp)
 # -ffp-contract=off keeps the V60's floating point the same on x86-64 and AArch64 (src/cpu/v60/v60.inc),
 # and with it -O3 and link-time optimization (below) give the same results as -O2, faster.
 target_compile_options(arq_mdl PRIVATE -O3 -Wall -Wextra -Wno-unused-function -ffp-contract=off)

@@ -20,6 +20,9 @@
 #include "inline.h"
 #include "model1io.h"
 #include "model1snd.h"
+#include "model2snd.h"
+#include "eeprom93c46.h"
+#include "crypt5881.h"
 #include "model2video.h"
 
 #include "cpu/i960/i960.h"
@@ -59,7 +62,7 @@ static struct {
 	struct I960 cpu;
 
 	uint8_t workRam[0x100000];   // 0x500000
-	uint8_t lowRam[0x20000];     // 0x200000 (the original board's own)
+	uint8_t lowRam[0x40000];     // 0x200000 (the original board's 128 KB, 2A-CRX's 256 KB)
 	uint8_t bufferRam[0x20000];  // 0x900000: the geometrizer's buffer, which the TGP sees too
 	uint8_t backup[0x10000];     // 0x1d00000 (0x4000 used), battery-backed
 	uint8_t tile[0x10000];       // 0x1000000: the System 24 tile layers' RAM
@@ -108,6 +111,17 @@ static struct {
 
 	struct I8251 uart;
 
+	// 2A-CRX's 315-5649 I/O chip (MAME's sega_315_5649_device): seven ports, each an input or an output,
+	// its mode and the analog input read next; and the 93C46 on its port A, whose port B then reads it
+	// (MAME's eeprom_w and in0_r).
+	uint8_t ioPortValue[7], ioPortConfig, ioMode, ioAnalog;
+	bool ctrlMode;
+	struct Eeprom93c46 eeprom;
+
+	// The 315-5881 on some sets' boards, with the RAM it reads (0x1d80000)
+	uint8_t protRam[0x10000];
+	struct Crypt5881 crypt;
+
 	// Time, in M2_UNIT_HZ units: as model1.c keeps it.
 	uint64_t time, cpuAt;
 	bool eventsWaiting;
@@ -132,6 +146,8 @@ static struct Model2VideoRam videoRam;
 
 // ---- What is read from the set at power-on (not state)
 
+static bool crx;  // a 2A-CRX board, not the original
+static uint32_t cryptKey;  // the 315-5881's key, 0 for none
 static const uint8_t* mainRom;      // 2 MB
 static const uint8_t* mainData;     // 32 MB
 static uint32_t mainDataSize;
@@ -172,8 +188,15 @@ static void mapMemory(void) {
 	memset(writePage, 0, sizeof(writePage));
 	memset(burstPage, 0, sizeof(burstPage));
 	mapRead(0x000000, 0x200000, mainRom);  // writes go nowhere (MAME's nopw)
-	mapRam(0x200000, 0x20000, m2.lowRam);
-	mapRead(0x220000, 0x20000, mainRom + 0x20000);
+	if (cryptKey) {
+		mapRam(0x1d80000, 0x10000, m2.protRam);
+	}
+	if (crx) {
+		mapRam(0x200000, 0x40000, m2.lowRam);
+	} else {
+		mapRam(0x200000, 0x20000, m2.lowRam);
+		mapRead(0x220000, 0x20000, mainRom + 0x20000);
+	}
 	mapRam(0x500000, 0x100000, m2.workRam);
 	for (uint32_t m = 0; m < 0x80000; m += 0x20000) {
 		mapRam(0x900000 + m, 0x20000, m2.bufferRam);
@@ -427,7 +450,99 @@ static void uartReadyLine(int state) {
 }
 
 static void uartTxd(int state) {
-	model1sndRxd(state);
+	if (crx) {
+		model2sndRxd(state);
+	} else {
+		model1sndRxd(state);
+	}
+}
+
+// The sound board the set has: Model 1's or 2A-CRX's.
+static inline bool sndRunning(void) {
+	return crx ? model2sndRunning() : model1sndRunning();
+}
+
+static inline uint64_t sndTime(void) {
+	return crx ? model2sndTime() : model1sndTime();
+}
+
+static inline void sndStep(void) {
+	if (crx) {
+		model2sndStep();
+	} else {
+		model1sndStep();
+	}
+}
+
+// ---- 2A-CRX's 315-5649 (MAME's sega_315_5649_device, with model2a's port callbacks)
+
+// What the 315-5881 reads: a word of its RAM, high byte first (MAME's crypt_read_callback).
+static uint16_t cryptRead(uint32_t address) {
+	uint32_t const o = 2 * address;
+	return o + 1 < sizeof(m2.protRam) ? (uint16_t) (m2.protRam[o] << 8 | m2.protRam[o + 1]) : 0;
+}
+
+static int eeDataOut(void) {
+	return ee93c46DataOut(&m2.eeprom, nowAt());
+}
+
+static uint8_t ioRead(int offset) {
+	switch (offset) {
+	case 0x06:
+		if (m2.ioMode & 0x80) {
+			// Port G's four 16-bit counters, a byte at a time, its value the next byte's number (for a
+			// set's light guns or wheels: none here yet, so MAME's 0)
+			m2.ioPortValue[6] = (uint8_t) ((m2.ioPortValue[6] & 0xf8) | ((m2.ioPortValue[6] + 1) & 7));
+			return 0;
+		}
+		// fall through
+	case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+		if (!(m2.ioPortConfig >> offset & 1)) {
+			return m2.ioPortValue[offset];
+		}
+		switch (offset) {
+		case 1: {
+			// IN0, or with the EEPROM's mode on, its DO in bit 5 (MAME's in0_r)
+			uint8_t const in0 = 0xff;
+			return m2.ctrlMode ? (uint8_t) (0xc0 | eeDataOut() << 5 | 0x10 | (in0 & 0x0f)) : in0;
+		}
+		default:
+			return 0xff;  // IN1, IN2 and SW at rest; A, E and F are outputs
+		}
+	case 0x0b:
+	case 0x0c:
+		return 0;  // the RS-422 channels: nothing behind them (MAME's 0)
+	case 0x0d:
+		return 0x0c;  // their status: MAME's (receive buffers full, transmit buffers empty)
+	case 0x0f: {
+		uint8_t const v = 0xff;  // the analog inputs, at rest
+		m2.ioAnalog = (m2.ioAnalog + 1) & 7;
+		return v;
+	}
+	}
+	return 0xff;
+}
+
+static void ioWrite(int offset, uint8_t data) {
+	switch (offset) {
+	case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06:
+		m2.ioPortValue[offset] = data;
+		if (offset == 0) {
+			// MAME's eeprom_w
+			m2.ctrlMode = data & 1;
+			ee93c46Lines(&m2.eeprom, nowAt(), M2_UNIT_HZ, data >> 7 & 1, data >> 5 & 1, data >> 6 & 1);
+		}
+		break;  // (E drives the billboard, F the lamps)
+	case 0x08:
+		m2.ioPortConfig = data;
+		break;
+	case 0x0e:
+		m2.ioMode = data;
+		break;
+	case 0x0f:
+		m2.ioAnalog = data & 7;
+		break;
+	}
 }
 
 void model2Rxd(int state) {
@@ -958,6 +1073,20 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		}
 		break;
 	case 0x1c0:
+		if (crx) {
+			if ((a & 0xffff) < 0x20) {
+				int const o = (int) ((a & 0x1f) >> 1) & ~1;
+				uint32_t r = 0;
+				if (mask & 0xff) {
+					r |= ioRead(o);
+				}
+				if (mask & 0xff0000) {
+					r |= (uint32_t) ioRead(o | 1) << 16;
+				}
+				return r;
+			}
+			break;
+		}
 		if ((a & 0xffff) < 0x1000) {
 			uint32_t const o = (a & 0xfff) >> 1;
 			return m2.dpram[o & 0x7fe] | (uint32_t) m2.dpram[(o & 0x7fe) | 1] << 16;
@@ -971,6 +1100,19 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 			}
 			if (mask & 0xff0000) {
 				r |= (uint32_t) i8251Read(&m2.uart, 1) << 16;
+			}
+			return r;
+		}
+		break;
+	case 0x1d9:
+		if (cryptKey && (a & 0xffff) < 0x10) {
+			// 16-bit registers, two to a word (MAME's iomap_le)
+			uint32_t r = 0;
+			if (mask & 0xffff) {
+				r |= crypt5881Read(&m2.crypt, (int) (a & 0xc), cryptKey, cryptRead);
+			}
+			if (mask & 0xffff0000) {
+				r |= (uint32_t) crypt5881Read(&m2.crypt, (int) (a & 0xc) | 2, cryptKey, cryptRead) << 16;
 			}
 			return r;
 		}
@@ -1174,6 +1316,22 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		}
 		break;
 	case 0x1c0:
+		if (crx) {
+			if ((a & 0xffff) < 0x20) {
+				int const o = (int) ((a & 0x1f) >> 1) & ~1;
+				if (mask & 0xff) {
+					ioWrite(o, (uint8_t) data);
+				}
+				if (mask & 0xff0000) {
+					ioWrite(o | 1, (uint8_t) (data >> 16));
+				}
+				return;
+			}
+			if ((a & 0xffff) == 0x40) {
+				return;  // MAME's nopw
+			}
+			break;
+		}
 		if ((a & 0xffff) < 0x1000) {
 			uint32_t const o = ((a & 0xfff) >> 1) & 0x7fe;
 			if (mask & 0xff) {
@@ -1193,6 +1351,17 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			}
 			if (mask & 0xff0000) {
 				i8251Write(&m2.uart, 1, (uint8_t) (data >> 16));
+			}
+			return;
+		}
+		break;
+	case 0x1d9:
+		if (cryptKey && (a & 0xffff) < 0x10) {
+			if (mask & 0xffff) {
+				crypt5881Write(&m2.crypt, (int) (a & 0xc), (uint16_t) data);
+			}
+			if (mask & 0xffff0000) {
+				crypt5881Write(&m2.crypt, (int) (a & 0xc) | 2, (uint16_t) (data >> 16));
 			}
 			return;
 		}
@@ -1348,6 +1517,8 @@ void model2Trace(FILE* file) {
 
 void model2Power(void) {
 	model2Active = true;
+	crx = mdlGame.set->board == MDL_MODEL2A;
+	cryptKey = mdlGame.key5881;
 	memset(&m2, 0, sizeof(m2));
 	memset(&model2Counts, 0, sizeof(model2Counts));
 	tgpPassTo = 0;
@@ -1388,8 +1559,13 @@ void model2Power(void) {
 	for (uint32_t i = 0; tables->data && i < 0x10000 && i * 4 + 4 <= tables->size; i++) {
 		tgpTables[i] = le32(tables->data + i * 4);
 	}
-	// The battery-backed RAM starts all ones (MAME's NVRAM_DEFAULT_ALL_1).
+	// The battery-backed RAM starts all ones (MAME's NVRAM_DEFAULT_ALL_1), or as the set's "backup1"
+	// region has it, where it has one (MAME's nvram device takes its default from its region).
 	memset(m2.backup, 0xff, 0x4000);
+	const struct MdlRegionData* backup = &mdlGame.region[MDL_REGION_BACKUP1];
+	if (backup->data) {
+		memcpy(m2.backup, backup->data, backup->size < 0x4000 ? backup->size : 0x4000);
+	}
 	mapMemory();
 	// The i960 reads its start from the ROM.
 	running = RUN_NONE;
@@ -1416,11 +1592,19 @@ void model2Power(void) {
 	const struct MdlRegionData* bios = &mdlGame.region[MDL_REGION_IOBOARD_IOCPU];
 	const struct MdlRegionData* eeprom = &mdlGame.region[MDL_REGION_IOBOARD_EEPROM];
 	model1ioInstructions = 0;
-	model1ioPower(mdlGame.set->features & MDL_IO2, false, bios->data, bios->size, eeprom->data, eeprom->size, m2.dpram);
+	if (crx) {
+		model1ioPower(false, false, NULL, 0, NULL, 0, m2.dpram);  // none: the 315-5649 is on the board
+		const struct MdlRegionData* ee = &mdlGame.region[MDL_REGION_EEPROM];
+		ee93c46Power(&m2.eeprom, ee->data, ee->data ? ee->size : 0);
+		m2.ioPortConfig = 0xff;  // the 315-5649's ports all inputs (its reset)
+	} else {
+		model1ioPower(mdlGame.set->features & MDL_IO2, false, bios->data, bios->size, eeprom->data, eeprom->size, m2.dpram);
+	}
 	// The link: the sound board (made first), then the main board's end of it.
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReadyLine, uartReadyLine};
 	i8251Power(&m2.uart, 0);
 	model1sndPower();
+	model2sndPower();
 	i8251Reset(&m2.uart);
 	// The board's own reset: the link's CTS low, the buffer RAM filled, the FIFOs emptied, the lines set,
 	// and the TGP halted until it has a program.
@@ -1648,7 +1832,11 @@ static OUT_OF_LINE void runEvents(void) {
 	if (m2.edgeAt <= now) {
 		int const level = (int) ((m2.edgeAt / M2_EDGE_UNITS) & 1);
 		m2.edgeAt += M2_EDGE_UNITS;
-		model1sndEdge(level);
+		if (crx) {
+			model2sndEdge(level);
+		} else {
+			model1sndEdge(level);
+		}
 		i8251Txc(&m2.uart, level);
 		i8251Rxc(&m2.uart, level);
 	}
@@ -1695,8 +1883,8 @@ void model2SyncTo(uint64_t time) {
 	while (m2.cpuAt <= time) {
 		if (!m2.eventsWaiting) {
 			runSliceCpus();
-		} else if (model1sndRunning() && model1sndTime() * M2_SUB_UNITS < m2.cpuAt) {
-			model1sndStep();
+		} else if (sndRunning() && sndTime() * M2_SUB_UNITS < m2.cpuAt) {
+			sndStep();
 		} else {
 			runSliceEvents();
 		}
@@ -1722,14 +1910,14 @@ void model2SyncEvents(uint64_t time) {
 
 static OUT_OF_LINE void runFrame(void) {
 	while (!frameDone) {
-		bool const io = model1ioRunning(), snd = model1sndRunning();
-		if (io && (!snd || model1ioTime() <= model1sndTime())) {
+		bool const io = model1ioRunning(), snd = sndRunning();
+		if (io && (!snd || model1ioTime() <= sndTime())) {
 			model2SyncTo(model1ioTime());
 			if (!frameDone) {
 				model1ioStep();
 			}
 		} else if (snd) {
-			model1sndStep();
+			sndStep();
 		} else if (m2.eventsWaiting) {
 			runSliceEvents();
 		} else {
@@ -1762,29 +1950,39 @@ bool model2Stopped(void) {
 
 void model2NvramSave(uint8_t* data) {
 	memcpy(data, m2.backup, 0x4000);
-	model1ioEepromSave(data + 0x4000);
+	if (crx) {
+		ee93c46Save(&m2.eeprom, data + 0x4000);
+	} else {
+		model1ioEepromSave(data + 0x4000);
+	}
 }
 
 void model2NvramLoad(const uint8_t* data) {
 	memcpy(m2.backup, data, 0x4000);
-	model1ioEepromLoad(data + 0x4000);
+	if (crx) {
+		ee93c46Load(&m2.eeprom, data + 0x4000);
+	} else {
+		model1ioEepromLoad(data + 0x4000);
+	}
 }
 
-// ---- Save states: the board, then Model 1's I/O and sound boards, each part's size first
+// ---- Save states: the board, then Model 1's I/O and sound boards, the picture and 2A-CRX's sound board,
+// each part's size first
 
-enum { STATE_PARTS = 4 };
+enum { STATE_PARTS = 5 };
 
 static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[0] = (uint32_t) sizeof(m2);
 	sizes[1] = (uint32_t) model1ioStateSize();
 	sizes[2] = (uint32_t) model1sndStateSize();
 	sizes[3] = (uint32_t) model2VideoStateSize();
+	sizes[4] = crx ? (uint32_t) model2sndStateSize() : 0;
 }
 
 size_t model2StateSize(void) {
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
-	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3];
+	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
 }
 
 void model2StateSave(void* data) {
@@ -1800,6 +1998,10 @@ void model2StateSave(void* data) {
 	model1sndStateSave(p);
 	p += sizes[2];
 	model2VideoStateSave(p);
+	p += sizes[3];
+	if (crx) {
+		model2sndStateSave(p);
+	}
 }
 
 bool model2StateLoad(const void* data, size_t size) {
@@ -1821,6 +2023,10 @@ bool model2StateLoad(const void* data, size_t size) {
 	model1sndStateLoad(p);
 	p += sizes[2];
 	model2VideoStateLoad(p);
+	p += sizes[3];
+	if (crx) {
+		model2sndStateLoad(p);
+	}
 	// What isn't state: a slice's bookkeeping (none runs between frames).
 	running = RUN_NONE;
 	runCycles = 0;

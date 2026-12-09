@@ -8,6 +8,7 @@
 #include "model2.h"
 #include "model1io.h"
 #include "model1snd.h"
+#include "model2snd.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -42,7 +43,7 @@ static bool model1(void) {
 }
 
 static bool model2(void) {
-	return mdlGame.set && mdlGame.set->board == MDL_MODEL2O;
+	return mdlGame.set && (mdlGame.set->board == MDL_MODEL2O || mdlGame.set->board == MDL_MODEL2A);
 }
 
 // ---- What is kept with the power off
@@ -280,12 +281,13 @@ void mdlRunFrame(void) {
 		applyPads();
 		model2RunFrame();
 		model2NvramSave(saveData);
-		sound = model1sndRunning() && !model2Stopped();
+		sound = (model1sndRunning() || model2sndRunning()) && !model2Stopped();
 	}
 	state.frames++;
 	if (sound) {
 		// The sound board's samples up to where its 68000 has got to.
-		mdlAudioCount = model1sndAudio(mdlAudio, sizeof(mdlAudio) / sizeof(mdlAudio[0]) / 2, MDL_AUDIO_RATE);
+		unsigned const max = sizeof(mdlAudio) / sizeof(mdlAudio[0]) / 2;
+		mdlAudioCount = model2sndRunning() ? model2sndAudio(mdlAudio, max, MDL_AUDIO_RATE) : model1sndAudio(mdlAudio, max, MDL_AUDIO_RATE);
 		return;
 	}
 	// Silence: a frame's samples, the fractions carried over so that every second has its 44100.

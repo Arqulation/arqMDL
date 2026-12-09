@@ -382,6 +382,22 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   did, and then every frame compared (three sets, frames 1500 and 2400) matches MAME 0.285's pixel for
   pixel.
 
+## The 2A-CRX board
+
+- **Its sound.** The SCSP is Mednafen's (by way of arqSAT, in Arqulators), not MAME's: Jake chose it
+  over a port of MAME's. Its MIDI port times its own bytes, so the serial link's bits differ
+  from MAME's device_serial_interface by up to a bit's time, and the samples are not MAME's. The 68000
+  waits a clock on each access to the RAM and the SCSP, as MAME's map has it (its before_delay; the
+  Saturn's figures, which MAME says it took, are longer). Not yet compared with MAME's sound.
+- **One set's attract mode** (d076e69d): the i960 agrees with MAME 0.285, clocks included, over the
+  first 40 frames, and the picture matches through frame 600, but by frame 800 its attract mode shows
+  other teams and another stadium, as though a random pick went the other way. Not traced further yet.
+  Both read 0x0062fffc often, which nothing in MAME's map answers.
+- **The 315-5881's status** always reads ready, and its address's high half is taken as 0 whatever is
+  written, as in MAME.
+- **Sets on more than one board:** clones on 2A-CRX whose parents are 2B-CRX sets need the parent's zip;
+  sets that add a Model 1 sound board, a drive board or light guns run without them for now.
+
 ## The TGP
 
 - **Timing.** Every instruction takes a cycle, and two when its ALU operation is a floating-point one:

@@ -57,6 +57,7 @@ const char* mdlBoardName(int board) {
 	switch (board) {
 	case MDL_MODEL1: return "Model 1";
 	case MDL_MODEL2O: return "Model 2";
+	case MDL_MODEL2A: return "Model 2A-CRX";
 	default: return "an unknown board";
 	}
 }
@@ -263,6 +264,10 @@ bool mdlGameLoad(struct MdlGame* g, const char* path) {
 				break;
 			}
 			memset(region->data, s->flags, s->length);
+			continue;
+		}
+		if (s->op == MDL_STEP_KEY) {
+			g->key5881 = s->crc;
 			continue;
 		}
 		if (s->op == MDL_STEP_COPY) {

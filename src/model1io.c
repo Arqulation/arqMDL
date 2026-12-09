@@ -9,6 +9,7 @@
 
 #include "model1io.h"
 #include "model1.h"
+#include "eeprom93c46.h"
 
 #include "z80.h"
 
@@ -16,15 +17,6 @@
 
 struct Model1IoInputs model1ioInputs;
 uint64_t model1ioInstructions;
-
-// The 93C46's states and commands (MAME's eeprom_serial_base_device).
-enum { EE_IN_RESET, EE_WAIT_FOR_START_BIT, EE_WAIT_FOR_COMMAND, EE_READING_DATA, EE_WAIT_FOR_DATA, EE_WAIT_FOR_COMPLETION };
-enum { EE_INVALID, EE_READ, EE_WRITE, EE_ERASE, EE_LOCK, EE_UNLOCK, EE_WRITEALL, EE_ERASEALL };
-// It has 64 cells of 16 bits; a command is a start bit, two bits of opcode and six of address.
-enum { EE_CELLS = 64, EE_ADDRESS_BITS = 6, EE_DATA_BITS = 16 };
-// How long a write or an erase keeps it busy, in microseconds (MAME's times: 1.75 ms to write a cell,
-// 1 ms to erase one, 8 ms for all of them).
-enum { EE_WRITE_TIME = 1750, EE_ERASE_TIME = 1000, EE_ALL_TIME = 8000 };
 
 // The second kind's Z80 runs at 19.6608 MHz / 2: a clock is 3125/384 of the main board's units.
 enum { IO2_CLOCK = 9830400, IO2_UNITS_NUM = 3125, IO2_UNITS_DEN = 384 };
@@ -49,13 +41,7 @@ static struct {
 
 	uint8_t adcShift;  // the MSM6253's shift register, read a bit at a time
 
-	struct {
-		uint16_t cell[EE_CELLS];
-		uint8_t state, command, cs, clk, di, locked, bits;
-		uint16_t accum, address;
-		uint32_t shift;
-		uint64_t csRise, busyUntil;  // in the Z80's clocks
-	} eeprom;
+	struct Eeprom93c46 eeprom;
 
 	uint64_t clock;  // the Z80's clocks since power-on
 	bool running;
@@ -99,175 +85,17 @@ static uint32_t romSize;
 static uint8_t* shared;
 static FILE* traceFile;
 
-// ---- The 93C46 (MAME's eeprom_serial_93cxx_device, 16 bits wide, cells read one at a time)
-
-static bool eeReady(void) {
-	return io.clock >= io.eeprom.busyUntil;
+// The 93C46's clock: the Z80's.
+static uint64_t eeHz(void) {
+	return io.second ? IO2_CLOCK : 4000000;
 }
 
-// A time in microseconds, in the Z80's clocks (rounded up).
-static uint64_t eeClocks(uint32_t us) {
-	uint64_t const hz = io.second ? IO2_CLOCK : 4000000;
-	return ((uint64_t) us * hz + 999999) / 1000000;
-}
-
-static void eeState(int state) {
-	io.eeprom.state = (uint8_t) state;
-}
-
-static void eeCommand(void) {
-	uint16_t const accum = io.eeprom.accum;
-	io.eeprom.address = accum & ((1 << EE_ADDRESS_BITS) - 1);
-	io.eeprom.command = EE_INVALID;
-	switch (accum >> EE_ADDRESS_BITS) {
-	case 0:
-		io.eeprom.command = (const uint8_t[]) { EE_LOCK, EE_WRITEALL, EE_ERASEALL, EE_UNLOCK }[io.eeprom.address >> (EE_ADDRESS_BITS - 2)];
-		io.eeprom.address = 0;
-		break;
-	case 1: io.eeprom.command = EE_WRITE; break;
-	case 2: io.eeprom.command = EE_READ; break;
-	case 3: io.eeprom.command = EE_ERASE; break;
-	}
-	io.eeprom.bits = 0;
-	switch (io.eeprom.command) {
-	case EE_READ:
-		io.eeprom.shift = 0;
-		eeState(EE_READING_DATA);
-		break;
-	case EE_WRITE:
-	case EE_WRITEALL:
-		io.eeprom.shift = 0;
-		eeState(EE_WAIT_FOR_DATA);
-		break;
-	case EE_ERASE:
-		if (io.eeprom.locked) {
-			eeState(EE_IN_RESET);
-			break;
-		}
-		io.eeprom.cell[io.eeprom.address] = 0xffff;
-		io.eeprom.busyUntil = io.clock + eeClocks(EE_ERASE_TIME);
-		eeState(EE_WAIT_FOR_COMPLETION);
-		break;
-	case EE_LOCK:
-	case EE_UNLOCK:
-		io.eeprom.locked = io.eeprom.command == EE_LOCK;
-		eeState(EE_IN_RESET);
-		break;
-	case EE_ERASEALL:
-		if (io.eeprom.locked) {
-			eeState(EE_IN_RESET);
-			break;
-		}
-		memset(io.eeprom.cell, 0xff, sizeof(io.eeprom.cell));
-		io.eeprom.busyUntil = io.clock + eeClocks(EE_ALL_TIME);
-		eeState(EE_WAIT_FOR_COMPLETION);
-		break;
-	}
-}
-
-static void eeWriteCommand(void) {
-	if (io.eeprom.locked) {
-		eeState(EE_IN_RESET);
-		return;
-	}
-	uint16_t const data = (uint16_t) io.eeprom.shift;
-	if (io.eeprom.command == EE_WRITE) {
-		io.eeprom.cell[io.eeprom.address] = data;
-		io.eeprom.busyUntil = io.clock + eeClocks(EE_WRITE_TIME);
-	} else {
-		// WRAL only clears bits, as MAME has it.
-		for (int i = 0; i < EE_CELLS; i++) {
-			io.eeprom.cell[i] &= data;
-		}
-		io.eeprom.busyUntil = io.clock + eeClocks(EE_ALL_TIME);
-	}
-	eeState(EE_WAIT_FOR_COMPLETION);
-}
-
-enum { EE_CS_RISE, EE_CS_FALL, EE_CLK_RISE, EE_CLK_FALL };
-
-static void eeEvent(int event) {
-	switch (io.eeprom.state) {
-	case EE_IN_RESET:
-		if (event == EE_CS_RISE) {
-			eeState(EE_WAIT_FOR_START_BIT);
-		}
-		break;
-	case EE_WAIT_FOR_START_BIT:
-		if (event == EE_CLK_RISE && io.eeprom.di && eeReady() && io.clock > io.eeprom.csRise) {
-			io.eeprom.accum = 0;
-			io.eeprom.bits = 0;
-			eeState(EE_WAIT_FOR_COMMAND);
-		} else if (event == EE_CS_FALL) {
-			eeState(EE_IN_RESET);
-		}
-		break;
-	case EE_WAIT_FOR_COMMAND:
-		if (event == EE_CLK_RISE) {
-			io.eeprom.accum = (uint16_t) (io.eeprom.accum << 1 | io.eeprom.di);
-			if (++io.eeprom.bits == 2 + EE_ADDRESS_BITS) {
-				eeCommand();
-			}
-		} else if (event == EE_CS_FALL) {
-			eeState(EE_IN_RESET);
-		}
-		break;
-	case EE_READING_DATA:
-		if (event == EE_CLK_RISE) {
-			// The cell is loaded on the first clock; after it, ones are shifted in.
-			if (io.eeprom.bits++ == 0) {
-				io.eeprom.shift = (uint32_t) io.eeprom.cell[io.eeprom.address & (EE_CELLS - 1)] << (32 - EE_DATA_BITS);
-			} else {
-				io.eeprom.shift = io.eeprom.shift << 1 | 1;
-			}
-		} else if (event == EE_CS_FALL) {
-			eeState(EE_IN_RESET);
-		}
-		break;
-	case EE_WAIT_FOR_DATA:
-		if (event == EE_CLK_RISE) {
-			io.eeprom.shift = io.eeprom.shift << 1 | io.eeprom.di;
-			if (++io.eeprom.bits == EE_DATA_BITS) {
-				eeWriteCommand();
-			}
-		} else if (event == EE_CS_FALL) {
-			eeState(EE_IN_RESET);
-		}
-		break;
-	case EE_WAIT_FOR_COMPLETION:
-		if (event == EE_CS_FALL) {
-			eeState(EE_IN_RESET);
-		}
-		break;
-	}
-}
-
-// DO: while it waits for a start bit, whether it is ready; while it reads, the bit it shifts out; else
-// high (it floats, pulled up).
 static int eeDataOut(void) {
-	if (io.eeprom.state == EE_WAIT_FOR_START_BIT) {
-		return eeReady();
-	}
-	if (io.eeprom.state == EE_READING_DATA) {
-		return io.eeprom.shift >> 31;
-	}
-	return 1;
+	return ee93c46DataOut(&io.eeprom, io.clock);
 }
 
-// In MAME's order: CLK, DI, then CS.
 static void eeLines(int clk, int di, int cs) {
-	if (clk != io.eeprom.clk) {
-		io.eeprom.clk = (uint8_t) clk;
-		eeEvent(clk ? EE_CLK_RISE : EE_CLK_FALL);
-	}
-	io.eeprom.di = (uint8_t) di;
-	if (cs != io.eeprom.cs) {
-		io.eeprom.cs = (uint8_t) cs;
-		if (cs) {
-			io.eeprom.csRise = io.clock;
-		}
-		eeEvent(cs ? EE_CS_RISE : EE_CS_FALL);
-	}
+	ee93c46Lines(&io.eeprom, io.clock, eeHz(), clk, di, cs);
 }
 
 // ---- The 315-5338A (MAME's sega_315_5338a_device, with model1io_device's or model1io2_device's port
@@ -853,15 +681,7 @@ bool model1ioPower(bool second, bool r360, const uint8_t* bios, uint32_t biosSiz
 	romSize = bios ? biosSize : 0;
 	shared = sharedRam;
 	memset(io.portValue, 0xff, sizeof(io.portValue));
-	// A blank EEPROM is all ones; a set's default is its cells, low byte first.
-	memset(io.eeprom.cell, 0xff, sizeof(io.eeprom.cell));
-	if (eeprom && eepromSize >= 2 * EE_CELLS) {
-		for (int i = 0; i < EE_CELLS; i++) {
-			io.eeprom.cell[i] = (uint16_t) (eeprom[2 * i] | eeprom[2 * i + 1] << 8);
-		}
-	}
-	io.eeprom.locked = 1;
-	io.eeprom.state = EE_IN_RESET;
+	ee93c46Power(&io.eeprom, eeprom, eepromSize);
 	// The TMPZ84C015's parts as MAME resets them: each CTC channel stopped with a time constant of 256,
 	// each PIO port an input with its mask set, the watchdog's mode register 0xfb.
 	for (int i = 0; i < 4; i++) {
@@ -932,16 +752,11 @@ uint8_t model1ioDrive(void) {
 }
 
 void model1ioEepromSave(uint8_t* data) {
-	for (int i = 0; i < EE_CELLS; i++) {
-		data[2 * i] = (uint8_t) io.eeprom.cell[i];
-		data[2 * i + 1] = (uint8_t) (io.eeprom.cell[i] >> 8);
-	}
+	ee93c46Save(&io.eeprom, data);
 }
 
 void model1ioEepromLoad(const uint8_t* data) {
-	for (int i = 0; i < EE_CELLS; i++) {
-		io.eeprom.cell[i] = (uint16_t) (data[2 * i] | data[2 * i + 1] << 8);
-	}
+	ee93c46Load(&io.eeprom, data);
 }
 
 size_t model1ioStateSize(void) {

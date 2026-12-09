@@ -34,6 +34,7 @@ import zlib
 DRIVERS = [
 	("src/mame/sega/model1.cpp", "MDL_MODEL1", r"\w+"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2O", r"model2o(_\w+)?_state"),
+	("src/mame/sega/model2.cpp", "MDL_MODEL2A", r"model2a(_\w+)?_state"),
 ]
 
 # Header files whose #define'd region names the drivers use.
@@ -483,6 +484,11 @@ class Driver:
 					flags = (["MDL_ROM_NODUMP"] if nodump else []) + (["MDL_ROM_BADDUMP"] if bad else [])
 					last = (string(args[0], self.defines), crc or 0, number(args[2], self.defines), group, skip, flags)
 					out.append(("MDL_STEP_LOAD", regions.index(region), last[0], last[1], number(args[1], self.defines), last[2], group, skip, flags))
+				elif name == "ROM_PARAMETER":
+					# The 315-5881's key (the only one Model 2's sets give).
+					if string(args[0], self.defines) != ":315_5881:key":
+						fail(game + ": a ROM_PARAMETER mksets.py doesn't read")
+					out.append(("MDL_STEP_KEY", 0, None, int(string(args[1], self.defines), 16), 0, 0, 0, 0, []))
 				elif name in ("ROM_START", "ROM_END"):
 					pass
 				else:
@@ -603,6 +609,8 @@ def main():
 			w("\t{ %s, %d, 0x%08x, 0, 0, 0, 0, 0, 0 },\n" % (op, region, zlib.crc32(name.lower().encode())))
 		elif op == "MDL_STEP_COPY":
 			w("\t{ %s, %d, %d, 0x%x, 0x%x, 0x%x, 0, 0, 0 },\n" % (op, region, name, crc, offset, length))
+		elif op == "MDL_STEP_KEY":
+			w("\t{ %s, 0, 0, 0x%08x, 0, 0, 0, 0, 0 },\n" % (op, crc))
 		elif op == "MDL_STEP_REGION":
 			w("\t{ %s, %d, 0, 0, 0, 0x%x, 0, 0, 0x%02x },\n" % (op, region, length, extra))
 		else:

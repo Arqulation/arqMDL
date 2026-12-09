@@ -34,6 +34,7 @@
 #include "model2.h"
 #include "model1io.h"
 #include "model1snd.h"
+#include "model2snd.h"
 #include "model1video.h"
 
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES  // mdlrun has its own crc32
@@ -275,6 +276,7 @@ int main(int argc, char** argv) {
 			model1TraceTgp(tgpTrace);
 			model2TraceTgp(tgpTrace);
 			model1sndTrace(sndTrace);
+			model2sndTrace(sndTrace);
 		}
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
@@ -304,7 +306,7 @@ int main(int argc, char** argv) {
 			printf("TGP: %llu cycles run, %llu halted; i960 halted %llu cycles\n", (unsigned long long) c->tgpCycles,
 				(unsigned long long) c->tgpHalted, (unsigned long long) c->i960Halted);
 			printf("I/O board: %llu Z80 instructions\n", (unsigned long long) model1ioInstructions);
-			printf("sound board: %llu 68000 instructions\n", (unsigned long long) model1sndInstructions);
+			printf("sound board: %llu 68000 instructions\n", (unsigned long long) (model1sndInstructions + model2sndInstructions));
 			if (c->fatal || *c->fatalText) {
 				printf("i960 stopped: %s\n", c->fatalText);
 			}
@@ -337,6 +339,7 @@ int main(int argc, char** argv) {
 	model1TraceTgp(NULL);
 	model2TraceTgp(NULL);
 	model1sndTrace(NULL);
+	model2sndTrace(NULL);
 	if (savePath && mdlSaveSize()) {
 		FILE* f = fopen(savePath, "wb");
 		if (!f || fwrite(mdlSaveData(), 1, mdlSaveSize(), f) != mdlSaveSize()) {

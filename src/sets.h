@@ -15,6 +15,7 @@
 enum MdlBoard {
 	MDL_MODEL1 = 1,
 	MDL_MODEL2O,  // the original Model 2 board
+	MDL_MODEL2A,  // Model 2A-CRX
 };
 
 // What a set's board has beside the board itself.
@@ -31,6 +32,7 @@ enum MdlStepOp {
 	MDL_STEP_REGION,  // a region of `length` bytes, filled with `flags`
 	MDL_STEP_LOAD,    // a file into the last region made
 	MDL_STEP_COPY,    // `length` bytes of region `name` from `crc` to `offset` in the last region made
+	MDL_STEP_KEY,     // the 315-5881 protection chip's key, in `crc`
 	MDL_STEP_ZIP,     // the files after it are a board's own (its I/O board's BIOS): looked for in that
 	                  // board's zip too, mdlDeviceZips[region], whose name's CRC-32 is `name`
 };
@@ -101,6 +103,7 @@ struct MdlGame {
 	struct MdlRegionData region[MDL_REGIONS];
 	int badDumps;  // files loaded that MAME marks as bad dumps
 	int renamed;   // files found by their name whose CRC differs from MAME's
+	uint32_t key5881;  // the 315-5881's key, 0 for none
 	char problem[512];  // why it didn't load, or what was odd about it
 };
 
