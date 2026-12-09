@@ -27,6 +27,8 @@ enum {
 };
 
 void model2Power(void);
+// Frees what a game kept after it ends (the recompiler).
+void model2Unload(void);
 void model2RunFrame(void);
 bool model2Stopped(void);
 

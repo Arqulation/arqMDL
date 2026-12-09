@@ -1876,23 +1876,33 @@ static I960_INLINE void i960_execute_op(uint32_t opcode) {
 
 // Runs for the cycles given (and on to the end of the instruction that crosses them): what's left of
 // them (0 or less).
-static int32_t i960Run(int32_t cycles) {
+// The start of a run: its cycles, and an interrupt that is waiting.
+static void i960RunStart(int32_t cycles) {
 	i960.icount += cycles;
 	// interrupts wait while a load or store of several words is stalled
 	if (!i960.stallState.burstMode) {
 		i960_check_immediate_irqs();
 	}
+}
+
+// One instruction, as the run loop runs it.
+static I960_INLINE void i960Step(void) {
+	i960.PIP = i960.IP;
+	I960_HOOK();
+	uint32_t const opcode = i960_fetch(i960.IP);
+	i960.IP += 4;
+	i960.stalled = false;
+	if (i960.stallState.burstMode) {
+		i960_execute_burst_stall_op(opcode);
+	} else {
+		i960_execute_op(opcode);
+	}
+}
+
+static int32_t i960Run(int32_t cycles) {
+	i960RunStart(cycles);
 	while (i960.icount > 0) {
-		i960.PIP = i960.IP;
-		I960_HOOK();
-		uint32_t const opcode = i960_fetch(i960.IP);
-		i960.IP += 4;
-		i960.stalled = false;
-		if (i960.stallState.burstMode) {
-			i960_execute_burst_stall_op(opcode);
-		} else {
-			i960_execute_op(opcode);
-		}
+		i960Step();
 	}
 	return i960.icount;
 }

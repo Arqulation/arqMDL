@@ -58,8 +58,9 @@ Next, in this order:
 - **Also:** the 315-5881 decryption or 315-5838 decompression chip on some sets; link, drive and
   force-feedback boards.
 
-The i960 is an interpreter. The SHARC and MB86235 are ported from MAME's interpreters, then given
-recompilers with Arqulators' emit/, since the ARM machines need them.
+The i960 is an interpreter, with a recompiler laid out as arqGBA's (`src/cpu/i960/jit.h`; x86-64
+only so far, built with `-DARQMDL_JIT=ON`). The SHARC and MB86235 are ported from MAME's interpreters,
+then given recompilers with Arqulators' emit/, since the ARM machines need them.
 
 Next, in this order (the original board and 2A first):
 
@@ -98,7 +99,12 @@ Next, in this order (the original board and 2A first):
    way). On the A510s the drawing is then what limits most (up to about 22 ms a frame on one core,
    against a field's 17.4); what is left on the board's thread is mostly the i960's interpreter, the
    2A sound board's SCSP (not yet on a thread: its timers interrupt the 68000) and the slices'
-   events.
+   events. The i960's recompiler agrees with the interpreter run by run on every set (registers and
+   cycles after each slice, the RAMs every 64 slices, over 1800 frames; pictures, sound and state
+   tests too), but isn't faster yet: the serial link's 500 kHz clock ends every slice after 25 of the
+   i960's cycles, and going into compiled code and back costs what it saves (16.7 s against the
+   interpreter's 16.2 s for one set's 1800 frames on an x86 laptop). With those edges not ending
+   slices (a test only: it isn't exact), the interpreter took 14.5 s and the recompiler 13.4 s.
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 

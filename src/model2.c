@@ -33,6 +33,7 @@
 #include "mdlthread.h"
 
 #include <setjmp.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct Model2Counts model2Counts;
@@ -1540,54 +1541,103 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 
 // ---- The i960's bus
 
+// ---- The i960's recompiler (cpu/i960/jit.h), when built with it: the bus tells it of stores to the RAM
+// it compiled code from, and of the exact CPU's accesses while it probes a waiting loop.
+
+#ifdef ARQMDL_JIT
+#include "cpu/i960/jit.h"
+
+static struct Jit* m2Jit;
+static const uint8_t* jitPages;  // jitCodePages(m2Jit)
+static bool jitProbe;            // jitIdleProbing(m2Jit), while the exact CPU steps for the recompiler
+static FILE* runLog;             // ARQMDL_RUNLOG (logRun)
+static uint64_t runCount;
+
+#define JIT_READ(a, size, v) \
+	do { \
+		if (jitProbe) \
+			jitIdleRead(m2Jit, (a), (size), (v)); \
+	} while (0)
+#define JIT_WRITE(a, v, size) \
+	do { \
+		if (jitProbe) \
+			jitIdleWrite(m2Jit, (a), (v), (size)); \
+	} while (0)
+#define JIT_STORED(a, size) \
+	do { \
+		if (jitPages && jitPages[(a) >> PAGE_SHIFT]) \
+			jitCodeWritten(m2Jit, (a), (size)); \
+	} while (0)
+#else
+#define JIT_READ(a, size, v) ((void) 0)
+#define JIT_WRITE(a, v, size) ((void) 0)
+#define JIT_STORED(a, size) ((void) 0)
+#endif
+
 static inline uint8_t rd8(uint32_t a) {
 	const uint8_t* p = readPage[a >> PAGE_SHIFT];
+	uint8_t v;
 	if (p) {
-		return p[a & 0xffff];
+		v = p[a & 0xffff];
+	} else {
+		v = (uint8_t) (regRead(a & ~3u, 0xffu << (8 * (a & 3))) >> (8 * (a & 3)));
 	}
-	return (uint8_t) (regRead(a & ~3u, 0xffu << (8 * (a & 3))) >> (8 * (a & 3)));
+	JIT_READ(a, 1, v);
+	return v;
 }
 
 static inline uint16_t rd16(uint32_t a) {
 	const uint8_t* p = readPage[a >> PAGE_SHIFT];
+	uint16_t v;
 	if (p) {
-		uint16_t v;
 		memcpy(&v, p + (a & 0xffff), 2);
-		return v;
+	} else {
+		v = (uint16_t) (regRead(a & ~3u, 0xffffu << (8 * (a & 2))) >> (8 * (a & 2)));
 	}
-	return (uint16_t) (regRead(a & ~3u, 0xffffu << (8 * (a & 2))) >> (8 * (a & 2)));
+	JIT_READ(a, 2, v);
+	return v;
 }
 
 static inline uint32_t rd32(uint32_t a) {
 	const uint8_t* p = readPage[a >> PAGE_SHIFT];
+	uint32_t v;
 	if (p) {
-		return le32(p + (a & 0xffff));
+		v = le32(p + (a & 0xffff));
+	} else {
+		v = regRead(a, 0xffffffff);
 	}
-	return regRead(a, 0xffffffff);
+	JIT_READ(a, 4, v);
+	return v;
 }
 
 static inline void wr8(uint32_t a, uint8_t v) {
+	JIT_WRITE(a, v, 1);
 	uint8_t* p = writePage[a >> PAGE_SHIFT];
 	if (p) {
 		p[a & 0xffff] = v;
+		JIT_STORED(a, 1);
 		return;
 	}
 	regWrite(a & ~3u, (uint32_t) v << (8 * (a & 3)), 0xffu << (8 * (a & 3)));
 }
 
 static inline void wr16(uint32_t a, uint16_t v) {
+	JIT_WRITE(a, v, 2);
 	uint8_t* p = writePage[a >> PAGE_SHIFT];
 	if (p) {
 		memcpy(p + (a & 0xffff), &v, 2);
+		JIT_STORED(a, 2);
 		return;
 	}
 	regWrite(a & ~3u, (uint32_t) v << (8 * (a & 2)), 0xffffu << (8 * (a & 2)));
 }
 
 static inline void wr32(uint32_t a, uint32_t v) {
+	JIT_WRITE(a, v, 4);
 	uint8_t* p = writePage[a >> PAGE_SHIFT];
 	if (p) {
 		memcpy(p + (a & 0xffff), &v, 4);
+		JIT_STORED(a, 4);
 		return;
 	}
 	regWrite(a, v, 0xffffffff);
@@ -1650,6 +1700,105 @@ static void traceLine(void) {
 void model2Trace(FILE* file) {
 	traceFile = file;
 }
+
+#ifdef ARQMDL_JIT
+// What the recompiler asks of the board (struct I960Board).
+
+static void jitStep(void) {
+	jitProbe = jitIdleProbing(m2Jit);
+	i960Step();
+	jitProbe = false;
+}
+
+static void jitExecute(uint32_t opcode) {
+	i960_execute_op(opcode);
+}
+
+static uint32_t jitRead(uint32_t a, int size) {
+	switch (size) {
+	case 4:
+		return i960_read_dword_unaligned(a);
+	case 2:
+		return i960_read_word_unaligned(a);
+	case -2:
+		return (uint32_t) (int32_t) (int16_t) i960_read_word_unaligned(a);
+	case -1:
+		return (uint32_t) (int32_t) (int8_t) I960_READ8(a);
+	default:
+		return I960_READ8(a);
+	}
+}
+
+static void jitWrite(uint32_t a, uint32_t v, int size) {
+	switch (size) {
+	case 4:
+		i960_write_dword_unaligned(a, v);
+		break;
+	case 2:
+		i960_write_word_unaligned(a, (uint16_t) v);
+		break;
+	default:
+		I960_WRITE8(a, (uint8_t) v);
+		break;
+	}
+}
+
+// The pages where every load or store of several words goes from word to word (burstAt).
+static uint8_t jitBurst[PAGES];
+
+// A recompiler for the i960 from power-on, unless ARQMDL_JIT is 0 in the environment. Code runs from the
+// program ROM, its mirror beside the low RAM, and the two RAMs.
+static void jitStart(void) {
+	if (m2Jit) {
+		jitDeinit(m2Jit);
+		m2Jit = NULL;
+		jitPages = NULL;
+	}
+	if (!runLog && getenv("ARQMDL_RUNLOG")) {
+		runLog = fopen(getenv("ARQMDL_RUNLOG"), "w");
+	}
+	runCount = 0;
+	const char* env = getenv("ARQMDL_JIT");
+	if (env && !strcmp(env, "0")) {
+		return;
+	}
+	for (uint32_t p = 0; p < PAGES; p++) {
+		uint32_t const a = p << PAGE_SHIFT;
+		// (Where burstAt changes within a page, it does so once.)
+		jitBurst[p] = burstPage[p] && burstAt(a) && burstAt(a + 0xfffc);
+	}
+	struct I960Board board = {
+		.cpu = &i960,
+		.readPage = readPage,
+		.writePage = writePage,
+		.burstPage = jitBurst,
+		.step = jitStep,
+		.execute = jitExecute,
+		.read = jitRead,
+		.write = jitWrite,
+		.frame = &m2.frame,
+	};
+	board.code[board.codeCount++] = (struct JitCodeMemory) {0x000000, 0x200000, mainRom, false};
+	board.code[board.codeCount++] = (struct JitCodeMemory) {0x200000, crx ? 0x40000 : 0x20000, m2.lowRam, true};
+	if (!crx) {
+		board.code[board.codeCount++] = (struct JitCodeMemory) {0x220000, 0x20000, mainRom + 0x20000, false};
+	}
+	board.code[board.codeCount++] = (struct JitCodeMemory) {0x500000, 0x100000, m2.workRam, true};
+	m2Jit = jitInit(&board);
+	jitPages = m2Jit ? jitCodePages(m2Jit) : NULL;
+}
+
+void model2Unload(void) {
+	if (m2Jit) {
+		jitDeinit(m2Jit);
+		m2Jit = NULL;
+		jitPages = NULL;
+	}
+}
+#else
+void model2Unload(void) {
+}
+#endif
 
 // ---- Power-on (MAME's device and machine resets, in its order)
 
@@ -1799,6 +1948,9 @@ void model2Power(void) {
 	running = RUN_NONE;
 	runCycles = 0;
 	i960Reset();
+#ifdef ARQMDL_JIT
+	jitStart();
+#endif
 	mb86233Power();
 	m2.i960Halt.at = m2.tgpHalt.at = m2.irqSyncAt = NEVER_AT;
 	m2.intEnaAt = NEVER_AT;
@@ -1852,10 +2004,49 @@ void model2Power(void) {
 
 // ---- Running
 
+#ifdef ARQMDL_JIT
+// ARQMDL_RUNLOG=file: for comparing the recompiler with the exact CPU, a line per run of the i960 with its
+// state (not PIP and stalled, which compiled code doesn't keep between instructions), its cycles and a
+// hash of the RAMs code runs from.
+static uint32_t ramHash(const uint8_t* p, size_t n) {
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < n; i += 4) {
+		h = (h ^ le32(p + i)) * 16777619u;
+	}
+	return h;
+}
+
+static void logRun(int32_t cycles) {
+	fprintf(runLog, "%llu %d %d %08X %08X %08X", (unsigned long long) runCount++, cycles, runCycles - i960.icount, i960.IP, i960.AC, i960.PC);
+	for (int r = 0; r < 32; r++) {
+		fprintf(runLog, " %08X", i960.r[r]);
+	}
+	// (The RAMs every 64 runs: hashing them is slow.)
+	if (!(runCount & 63)) {
+		fprintf(runLog, " %08X %08X", ramHash(m2.workRam, sizeof(m2.workRam)), ramHash(m2.lowRam, sizeof(m2.lowRam)));
+	}
+	fputc('\n', runLog);
+}
+#endif
+
 static OUT_OF_LINE int32_t i960RunCycles(int32_t cycles) {
 	running = RUN_I960;
 	runCycles = cycles;
 	i960.icount = 0;
+#ifdef ARQMDL_JIT
+	// (A trace is the exact CPU's, instruction by instruction.)
+	if (m2Jit && !traceFile) {
+		i960RunStart(cycles);
+		jitRunLoop(m2Jit);
+	} else {
+		i960Run(cycles);
+	}
+	running = RUN_NONE;
+	if (runLog) {
+		logRun(cycles);
+	}
+	return runCycles - i960.icount;
+#endif
 	i960Run(cycles);
 	running = RUN_NONE;
 	return runCycles - i960.icount;
@@ -2263,6 +2454,10 @@ bool model2StateLoad(const void* data, size_t size) {
 	}
 	p += sizeof(sizes);
 	memcpy(&m2, p, sizeof(m2));
+#ifdef ARQMDL_JIT
+	// The RAMs code runs from came back with the rest.
+	jitStateLoaded(m2Jit, true);
+#endif
 	texDirty = ~0ull;
 	fieldDrawn = false;
 	p += sizes[0];

@@ -21,6 +21,18 @@ add_subdirectory(arqulators)
 # 68000s, Model 1's YM3438 and 2A-CRX's SCSP are Arqulators' (cpu/z80, cpu/m68k, snd/opn, snd/scsp).
 add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c
 	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/driveboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
+# The i960's recompiler (src/cpu/i960/jit.h), laid out as arqGBA's, with a backend for x86-64; other hosts
+# get src/cpu/i960/nojit.c, which leaves the board to the exact CPU. Off until every set is checked the
+# same with it. ARQMDL_JIT=0 in the environment turns a build's off.
+option(ARQMDL_JIT "Build the i960 recompiler" OFF)
+if(ARQMDL_JIT)
+	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+		target_sources(arq_mdl PRIVATE src/cpu/i960/jit.c src/cpu/i960/decode.c src/cpu/i960/x64/backend.c)
+	else()
+		target_sources(arq_mdl PRIVATE src/cpu/i960/nojit.c)
+	endif()
+	target_compile_definitions(arq_mdl PRIVATE ARQMDL_JIT)
+endif()
 # The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
 set_source_files_properties(src/model1video.c src/model2video.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_include_directories(arq_mdl PUBLIC src

@@ -330,6 +330,7 @@ void mdlThreads(bool on) {
 
 void mdlUnload(void) {
 	mdlThreads(false);
+	model2Unload();
 	mdlGameFree(&mdlGame);
 	mdlBindingCount = 0;
 }
