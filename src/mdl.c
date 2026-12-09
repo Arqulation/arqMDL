@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "mdl.h"
+#include "driveboard.h"
 
 #include "model1.h"
 #include "model2.h"
@@ -32,7 +33,7 @@ static struct {
 
 // A save state: this header, the frontend's state, then the board's (model1StateSave). A state loads
 // only into the build and the set that saved it.
-enum { STATE_VERSION = 5 };
+enum { STATE_VERSION = 6 };
 struct StateHeader {
 	char magic[4];      // "AMDL"
 	uint32_t version;   // STATE_VERSION
@@ -283,6 +284,23 @@ static void applyPads(void) {
 		}
 	}
 	state.gearHeld = gearHeld;
+	// A drive board reads where the wheel is, here where the player steers it.
+	for (unsigned i = 0; i < set->controls; i++) {
+		if (c[i].kind == MDL_CTL_PADDLE) {
+			driveWheel(*analogInput(in, c[i].input));
+			break;
+		}
+	}
+}
+
+unsigned mdlRumble(bool jolts) {
+	// Jolts: the wheel's torque changing, 16 steps in a frame for the full strength (a ramp moves it
+	// about two); otherwise the torque itself.
+	unsigned const moved = driveJolts();
+	if (jolts) {
+		return moved >= 16 ? 0xffff : moved * 0xffffu / 16;
+	}
+	return driveTorque() * 0xffffu / 63;
 }
 
 bool mdlLoad(const char* path, char* problem, size_t size) {
@@ -316,6 +334,7 @@ void mdlPower(void) {
 	memset(&state, 0, sizeof(state));
 	memset(mdlVideo, 0, sizeof(mdlVideo));
 	mdlAudioCount = 0;
+	drivePower(M2_UNIT_HZ);  // (none on Model 1: this only clears it)
 	if (model1()) {
 		model1Power();
 		saveIn = true;

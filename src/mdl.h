@@ -77,6 +77,10 @@ bool mdlLoad(const char* path, char* problem, size_t size);
 void mdlUnload(void);
 void mdlPower(void);
 void mdlRunFrame(void);
+// What the set's drive board does to the steering wheel, as the first player's rumble, once a frame: 0
+// to 0xffff (0 for a set without one). With jolts, how fast the wheel's torque changes (its kicks);
+// otherwise the torque itself, steady pushes included.
+unsigned mdlRumble(bool jolts);
 
 // What the set's boards keep with their power off (battery-backed RAM, EEPROMs), for the frontend to
 // save between sessions and put back: mdlSaveSize bytes at mdlSaveData (0 and NULL for none), the

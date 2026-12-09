@@ -85,11 +85,14 @@ Next, in this order (the original board and 2A first):
    1's sound board where a set has it beside its own, and light guns (on 2A-CRX and on the original
    board's second I/O board). Every 2A-CRX set whose files are all there runs; drawing as 0.285 did,
    eight of nine parents match MAME 0.285's picture pixel for pixel at frame 1200, and the ninth parts
-   from it after frame 600, by a clock's wait on the TGP (`docs/OPEN-QUESTIONS.md`). The drive board
-   waits for step 5.
+   from it after frame 600, by a clock's wait on the TGP (`docs/OPEN-QUESTIONS.md`).
 5. Controls, options and speed, as for Model 1, with the drive board (its Z80, for the steering
-   wheel's force feedback, which nothing on the main board reads back) as rumble. Then 2B-CRX (the SHARC) and 2C-CRX (the
-   MB86235).
+   wheel's force feedback, which nothing on the main board reads back) as rumble. Then 2B-CRX (the
+   SHARC) and 2C-CRX (the MB86235). Done so far: the drive board runs its program, its I/O as MAME
+   0.285's over 5000 frames on both sets that have one, and its motor is the first pad's rumble (the
+   core's one option, Input: Wheel Rumble); every set's picture, sound and state test unchanged. Speed
+   so far, on a Retroid Pocket Nova in attract mode, one core and no threads: 2.4-5.2x real time on
+   its Cortex-X3, 0.52-0.74x on an A510.
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 

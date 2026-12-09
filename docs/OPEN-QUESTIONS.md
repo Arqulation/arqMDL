@@ -418,18 +418,30 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   keeps no copy of it. The status bit at 0x01d8400c changes at each read, as MAME's status read for these sets has it.
 - **Sets on more than one board:** clones on 2A-CRX whose parents are 2B-CRX sets need the parent's zip.
   The set with Model 1's sound board beside its own runs both on the one link, each answering on the
-  main board's RxD (where, as in MAME, the last to change the line counts), their samples added. A
-  set's drive board isn't run: nothing on the main board reads it back, and it only drives the wheel's
-  motor, for force feedback (roadmap step 5). MAME doesn't know what its motor commands mean either.
-  What MAME 0.285 shows of the board (its Z80's I/O logged on two sets, b3e245f8 and b82f6f5d): the
-  first 315-5296 gives the main board's command byte on ports G and H, and its port D echoes each
-  one, a reply MAME wires to nothing. The second's ports C and D are the board's two 7-segment LEDs,
-  showing the command in hex (segments active low: 0xc0 "0", 0xf9 "1", 0x8e "F"). Its port G is
-  likely the motor: after a command it steps down twice a frame, as though driving the wheel toward
-  a position, and the wheel's position comes back through the MSM6253, which MAME leaves
-  unconnected. On b82f6f5d the main board sends no command after its first, maybe waiting for the
-  echo. Supermodel's wheel board (Model 3's, read for behaviour only) takes its motor commands on
-  other ports, a control byte (0xfb to 0xff) and a value, so it doesn't settle Model 2's.
+  main board's RxD (where, as in MAME, the last to change the line counts), their samples added.
+- **The drive board** (`src/driveboard.c`, two sets and their clones, b3e245f8's on the original
+  board and b82f6f5d's on 2A-CRX): its Z80 runs its program as MAME's does, behind the main board
+  (nothing there reads it back), brought up to each command, each vertical blank and each frame's end.
+  Logged over 5000 frames with MAME's inputs (`mdlrun -tdrive`, and `-mamedrive` for MAME's
+  unconnected A/D converter), its I/O is MAME 0.285's, value for value in the same order; on
+  b3e245f8 20 of 418 changes fall a frame apart, all at a frame's edge, and on b82f6f5d only the
+  watchdog's port differs, its first write 0xff here and 0x00 in MAME (the Z80's A at power-on, which
+  the chip leaves undefined). From its program: the first 315-5296 gives the main board's command on
+  ports G and H, and its port D echoes each one, a reply MAME wires to nothing (the main boards' ports
+  for it read 0xff, here too; on b82f6f5d the main board sends no command after its first, in both,
+  maybe waiting for it). The second's ports C and D are the board's two 7-segment LEDs, showing the
+  command in hex (segments active low: 0xc0 "0", 0xf9 "1", 0x8e "F"), and its port G the motor,
+  active low: bits 0-5 the torque, bit 7 low one way and bit 6 low the other, both high for off. The
+  MSM6253's first channel reads the wheel's position, which MAME leaves unconnected (0xff, the wheel
+  hard over); here it reads where the player steers, as the main board does (a guess: the cabinet may
+  have a pot of its own for it, scaled otherwise), and b82f6f5d, which reads all four channels, gets
+  0xff on the other three. The torque then answers the wheel (steered left it falls, right it rises),
+  but in a race it holds a steady push one way, a pad having no wheel for the motor to turn. So the
+  rumble (Input: Wheel Rumble) is by default how fast the torque changes, sixteen steps in a frame for
+  the full strength (a ramp moves it two), or else the torque itself. The commands seen (0x2x, 0x3x,
+  0x4x, 0x5x, 0x7x) look like the family Supermodel's Model 3 wheel board documents (friction,
+  vibration, a power slide, turning the wheel, the steering's set-up), read for behaviour only; the
+  board's own program makes the torque from them here.
 - **Controls:** MAME's five gear buttons (neutral and gears 1 to 4, its gearbox read) are Gear Up
   and Gear Down here, from neutral; the bits the gear gives are MAME's. A light gun's off-screen bits
   are MAME's: a gun within 5% of its range's ends. A 2A-CRX gun set started and fired at the

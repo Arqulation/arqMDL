@@ -170,7 +170,12 @@ static uint8_t portIn(int port) {
 	return 0xff;  // port A, port E (no drive board), port F
 }
 
+static uint64_t unitsAt(uint64_t clock);
+
 static void portOut(int port, uint8_t data) {
+	if (port == 4 && model1ioDriveWrite) {
+		model1ioDriveWrite(data, unitsAt(io.clock));  // port E, on either kind: a drive board's command
+	}
 	if (io.second) {
 		switch (port) {
 		case 4:
@@ -691,9 +696,12 @@ static void portWrite(uint16_t a, uint8_t data) {
 
 // ---- Running
 
+void (*model1ioDriveWrite)(uint8_t data, uint64_t at);
+
 bool model1ioPower(bool second, bool r360, const uint8_t* bios, uint32_t biosSize, const uint8_t* eeprom, uint32_t eepromSize,
 	uint8_t* sharedRam) {
 	memset(&io, 0, sizeof(io));
+	model1ioDriveWrite = NULL;
 	io.second = second;
 	io.r360 = second && r360;
 	rom = bios;

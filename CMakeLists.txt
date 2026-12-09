@@ -20,7 +20,7 @@ add_subdirectory(arqulators)
 # (Arqulators' ZLIB::ZLIB); the I/O board's and the digital sound board's Z80s, the sound boards'
 # 68000s, Model 1's YM3438 and 2A-CRX's SCSP are Arqulators' (cpu/z80, cpu/m68k, snd/opn, snd/scsp).
 add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c
-	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
+	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/driveboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
 # The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
 set_source_files_properties(src/model1video.c src/model2video.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_include_directories(arq_mdl PUBLIC src

@@ -7,6 +7,7 @@
 #include "mdl.h"
 #include "files.h"
 #include "libretro.h"
+#include "options.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,35 @@ static retro_log_printf_t log_cb;
 static bool loaded;
 static bool bitmasks;  // the frontend gives the pad's buttons in one call
 static unsigned portDevice[MDL_PADS];  // RETRO_DEVICE_JOYPAD or RETRO_DEVICE_LIGHTGUN
+static struct retro_rumble_interface rumble;
+static unsigned rumbling;  // the strength the first pad was last given
+
+// ---- Options (arqulators/docs/OPTIONS.md's sections)
+
+static struct retro_core_option_v2_category categories[] = {
+	{ "input", "Input", "How the cabinet's steering wheel comes through to the pad." },
+	{ NULL, NULL, NULL },
+};
+
+static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_mdl_rumble", "Wheel Rumble", "Rumble",
+		"On a set with a drive board, the first player's pad rumbles with the steering wheel's motor. Jolts follows how fast "
+		"its force changes, as kicks; Torque follows the force itself, steady pushes included.",
+		NULL, "input", { { "jolts", "Jolts" }, { "torque", "Torque" }, { "disabled", "Off" }, { NULL, NULL } }, "jolts" },
+	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
+};
+static struct retro_core_options_v2 options = { categories, optionDefinitions };
+
+// The first pad's rumble: the drive board's torque on the wheel, while the option is on.
+static void updateRumble(void) {
+	unsigned const strength = optionIs(environ_cb, "arq_mdl_rumble", "disabled") ? (mdlRumble(true), 0)
+		: mdlRumble(!optionIs(environ_cb, "arq_mdl_rumble", "torque"));
+	if (strength != rumbling && rumble.set_rumble_state) {
+		rumble.set_rumble_state(0, RETRO_RUMBLE_STRONG, (uint16_t) strength);
+		rumble.set_rumble_state(0, RETRO_RUMBLE_WEAK, (uint16_t) strength);
+	}
+	rumbling = strength;
+}
 
 // Whether one of the set's controls is this button of this pad.
 static bool padBinds(unsigned pad, unsigned id) {
@@ -129,6 +159,7 @@ void retro_set_environment(retro_environment_t cb) {
 		{NULL, 0},
 	};
 	cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*) ports);
+	optionsGive(cb, &options);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) {
@@ -209,6 +240,10 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	loaded = true;
 	mdlThreads(true);
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble)) {
+		rumble.set_rumble_state = NULL;
+	}
+	rumbling = 0;
 	if (log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqMDL: a %s set%s%s%s\n", mdlBoardName(mdlGame.set->board), mdlGame.set->parent ? " (a clone)" : "",
 			problem[0] ? "; " : "", problem);
@@ -228,6 +263,11 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 }
 
 void retro_unload_game(void) {
+	if (rumbling && rumble.set_rumble_state) {
+		rumble.set_rumble_state(0, RETRO_RUMBLE_STRONG, 0);
+		rumble.set_rumble_state(0, RETRO_RUMBLE_WEAK, 0);
+	}
+	rumbling = 0;
 	loaded = false;
 	memset(mdlPads, 0, sizeof(mdlPads));
 	mdlUnload();
@@ -238,9 +278,11 @@ unsigned retro_get_region(void) {
 }
 
 void retro_run(void) {
+	optionsRefresh(environ_cb);
 	input_poll_cb();
 	readPads();
 	mdlRunFrame();
+	updateRumble();
 	video_cb(mdlVideo, MDL_VIDEO_WIDTH, MDL_VIDEO_HEIGHT, MDL_VIDEO_WIDTH * sizeof(uint32_t));
 	if (mdlAudioCount) {
 		audio_batch_cb(mdlAudio, mdlAudioCount);

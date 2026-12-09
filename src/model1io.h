@@ -63,6 +63,10 @@ void model1ioStep(void);
 uint8_t model1ioLamps(void);
 uint8_t model1ioDrive(void);
 
+// Called with each byte the board writes to port E (a drive board's command) and when, in the units
+// model1ioTime counts; none (NULL) after power-on until the main board sets it.
+extern void (*model1ioDriveWrite)(uint8_t data, uint64_t at);
+
 // The board's state, for save states: its size and a copy in or out.
 // The EEPROM's cells, for keeping with the power off: 128 bytes, each cell low byte first (as a set's
 // default is), out and in.

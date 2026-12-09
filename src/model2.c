@@ -24,6 +24,7 @@
 #include "eeprom93c46.h"
 #include "crypt5881.h"
 #include "crc32.h"
+#include "driveboard.h"
 #include "model2video.h"
 
 #include "cpu/i960/i960.h"
@@ -606,6 +607,9 @@ static void ioWrite(int offset, uint8_t data) {
 	switch (offset) {
 	case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06:
 		m2.ioPortValue[offset] = data;
+		if (offset == 4) {
+			driveCommand(data, nowAt());  // port E: the drive board's command (MAME's drive_board_w)
+		}
 		if (offset == 0) {
 			// MAME's eeprom_w
 			m2.ctrlMode = data & 1;
@@ -1636,6 +1640,11 @@ void model2Trace(FILE* file) {
 
 // ---- Power-on (MAME's device and machine resets, in its order)
 
+// The original board's I/O board writes port E: the drive board's command, at the I/O board's time.
+static void ioDriveWrite(uint8_t data, uint64_t at) {
+	driveCommand(data, at * M2_SUB_UNITS);
+}
+
 void model2Power(void) {
 	model2Active = true;
 	crx = mdlGame.set->board == MDL_MODEL2A;
@@ -1726,6 +1735,7 @@ void model2Power(void) {
 		m2.ioPortConfig = 0xff;  // the 315-5649's ports all inputs (its reset)
 	} else {
 		model1ioPower(mdlGame.set->features & MDL_IO2, false, bios->data, bios->size, eeprom->data, eeprom->size, m2.dpram);
+		model1ioDriveWrite = ioDriveWrite;  // its port E: the drive board's command
 	}
 	// The link: the sound board (made first), then the main board's end of it.
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReadyLine, uartReadyLine};
@@ -1887,6 +1897,7 @@ static void runLine(void) {
 		m2.blankEnds = false;
 		// The field is drawn as the blank ends (MAME's screen_update, before its frame number moves on).
 		model2VideoRender(&videoRam, m2.renderTest, m2.frame, mdlVideo);
+		driveRunTo(nowAt());
 		m2.frame++;
 		model2Counts.pc = i960.IP;
 		frameDone = true;
@@ -1899,6 +1910,7 @@ static void runLine(void) {
 			model2VideoGeoParse(&videoRam, m2.geoReadStart);
 		}
 		irqRequest(1);
+		driveVblank(nowAt());  // the drive board's Z80 too (MAME's irq0_line_hold on the screen's vblank)
 		// The link board's frame (MAME's m2comm check_vint_irq).
 		linkTick();
 	}
@@ -2096,10 +2108,10 @@ void model2NvramLoad(const uint8_t* data) {
 	}
 }
 
-// ---- Save states: the board, then Model 1's I/O and sound boards, the picture and 2A-CRX's sound board,
-// each part's size first
+// ---- Save states: the board, then Model 1's I/O and sound boards, the picture, 2A-CRX's sound board and
+// the drive board, each part's size first
 
-enum { STATE_PARTS = 5 };
+enum { STATE_PARTS = 6 };
 
 static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[0] = (uint32_t) sizeof(m2);
@@ -2107,12 +2119,13 @@ static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[2] = (uint32_t) model1sndStateSize();
 	sizes[3] = (uint32_t) model2VideoStateSize();
 	sizes[4] = crx ? (uint32_t) model2sndStateSize() : 0;
+	sizes[5] = (uint32_t) driveStateSize();
 }
 
 size_t model2StateSize(void) {
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
-	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
+	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] + sizes[5];
 }
 
 void model2StateSave(void* data) {
@@ -2132,6 +2145,8 @@ void model2StateSave(void* data) {
 	if (crx) {
 		model2sndStateSave(p);
 	}
+	p += sizes[4];
+	driveStateSave(p);
 }
 
 bool model2StateLoad(const void* data, size_t size) {
@@ -2157,6 +2172,8 @@ bool model2StateLoad(const void* data, size_t size) {
 	if (crx) {
 		model2sndStateLoad(p);
 	}
+	p += sizes[4];
+	driveStateLoad(p);
 	// What isn't state: a slice's bookkeeping (none runs between frames).
 	running = RUN_NONE;
 	runCycles = 0;

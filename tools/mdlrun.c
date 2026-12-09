@@ -28,7 +28,9 @@
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
 // as the core does. -pictures prints a hash of every frame's picture, one after another. -state writes
-// the whole machine's save state to a file once the frames are run.
+// the whole machine's save state to a file once the frames are run. -tdrive writes each change in a drive
+// board's I/O to a file, with the frame, as tools' MAME script for it does; -mamedrive has the drive board
+// read 0xff from its A/D converter, as MAME (with nothing wired to it) does, not the wheel's position.
 
 #include "mdl.h"
 #include "model1.h"
@@ -37,6 +39,7 @@
 #include "model1snd.h"
 #include "model2snd.h"
 #include "model1video.h"
+#include "driveboard.h"
 
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES  // mdlrun has its own crc32
 #include "miniz.h"
@@ -106,7 +109,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] set.zip\n";
+		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -157,6 +160,14 @@ int main(int argc, char** argv) {
 			pictures = true;
 		} else if (!strcmp(argv[i], "-mame285")) {
 			model1Mame285 = true;
+		} else if (!strcmp(argv[i], "-mamedrive")) {
+			driveMameAdc = true;
+		} else if (!strcmp(argv[i], "-tdrive") && i + 1 < argc) {
+			driveTrace = fopen(argv[++i], "w");
+			if (!driveTrace) {
+				fprintf(stderr, "mdlrun: can't write %s\n", argv[i]);
+				return 1;
+			}
 		} else if (argv[i][0] != '-' && !path) {
 			path = argv[i];
 		} else {
@@ -282,6 +293,7 @@ int main(int argc, char** argv) {
 			model1sndTrace(sndTrace);
 			model2sndTrace(sndTrace);
 		}
+		driveTraceFrame = (uint32_t) f;
 		mdlRunFrame();
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		if (pictures) {
