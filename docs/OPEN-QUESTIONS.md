@@ -421,6 +421,15 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   main board's RxD (where, as in MAME, the last to change the line counts), their samples added. A
   set's drive board isn't run: nothing on the main board reads it back, and it only drives the wheel's
   motor, for force feedback (roadmap step 5). MAME doesn't know what its motor commands mean either.
+  What MAME 0.285 shows of the board (its Z80's I/O logged on two sets, b3e245f8 and b82f6f5d): the
+  first 315-5296 gives the main board's command byte on ports G and H, and its port D echoes each
+  one, a reply MAME wires to nothing. The second's ports C and D are the board's two 7-segment LEDs,
+  showing the command in hex (segments active low: 0xc0 "0", 0xf9 "1", 0x8e "F"). Its port G is
+  likely the motor: after a command it steps down twice a frame, as though driving the wheel toward
+  a position, and the wheel's position comes back through the MSM6253, which MAME leaves
+  unconnected. On b82f6f5d the main board sends no command after its first, maybe waiting for the
+  echo. Supermodel's wheel board (Model 3's, read for behaviour only) takes its motor commands on
+  other ports, a control byte (0xfb to 0xff) and a value, so it doesn't settle Model 2's.
 - **Controls:** MAME's five gear buttons (neutral and gears 1 to 4, its gearbox read) are Gear Up
   and Gear Down here, from neutral; the bits the gear gives are MAME's. A light gun's off-screen bits
   are MAME's: a gun within 5% of its range's ends. A 2A-CRX gun set started and fired at the
