@@ -58,6 +58,11 @@ extern bool model2Active;
 // either way: where a frame ends moves only where the frontend's input comes in. Kept over power and
 // loads; set between frames.
 void model2SetDrawing(int lines, bool thread);
+// Balanced and Fast (mdlMode): the i960 runs on the recompiler, where the build has one, and the clock
+// edges of the serial link to the sound board run in a batch at the end of each slice (at each line, or
+// sooner) rather than each ending a slice of its own, so a byte between the boards can arrive up to a
+// line later than on the hardware. Off for Exact. Kept over power and loads; set between frames.
+void model2SetBatched(bool on);
 // The lines past the draw for a drawing thread: up to the line before the vertical blank, where the
 // next list is taken in (which must wait for the drawing), so the drawing has as long as it can.
 enum { M2_DRAW_LINES = M2_VBLANK_LINE - 1 };

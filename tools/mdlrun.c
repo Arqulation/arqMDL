@@ -6,7 +6,7 @@
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
 //          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-state file]
-//          set.zip
+//          [-mode exact|balanced|fast] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -27,7 +27,7 @@
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
-// as the core does. -pictures prints a hash of every frame's picture, one after another. -state writes
+// as the core does. -mode runs the boards in the core's Mode (mdlMode): exact by default. -pictures prints a hash of every frame's picture, one after another. -state writes
 // the whole machine's save state to a file once the frames are run. -tdrive writes each change in a drive
 // board's I/O to a file, with the frame, as tools' MAME script for it does; -mamedrive has the drive board
 // read 0xff from its A/D converter, as MAME (with nothing wired to it) does, not the wheel's position.
@@ -109,7 +109,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] set.zip\n";
+		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
 	const char* statePath = NULL;
 	bool quiet = false, drawThread = false, soundThread = false, pictures = false;
 	long frameLines = -1;
+	enum MdlMode mode = MDL_EXACT;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-f") && i + 1 < argc) {
 			frames = strtol(argv[++i], NULL, 0);
@@ -158,6 +159,10 @@ int main(int argc, char** argv) {
 			frameLines = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-pictures")) {
 			pictures = true;
+		} else if (!strcmp(argv[i], "-mode") && i + 1 < argc && (!strcmp(argv[i + 1], "exact") || !strcmp(argv[i + 1], "balanced") ||
+			!strcmp(argv[i + 1], "fast"))) {
+			i++;
+			mode = !strcmp(argv[i], "fast") ? MDL_FAST : !strcmp(argv[i], "balanced") ? MDL_BALANCED : MDL_EXACT;
 		} else if (!strcmp(argv[i], "-mame285")) {
 			model1Mame285 = true;
 		} else if (!strcmp(argv[i], "-mamedrive")) {
@@ -236,6 +241,7 @@ int main(int argc, char** argv) {
 		writeWavHeader(wav, 0);
 	}
 	char problem[512];
+	mdlMode(mode);
 	if (!mdlLoad(path, problem, sizeof(problem))) {
 		fprintf(stderr, "mdlrun: %s\n", problem);
 		return 1;

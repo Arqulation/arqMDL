@@ -328,6 +328,10 @@ void mdlThreads(bool on) {
 	model1sndThread(on);
 }
 
+void mdlMode(enum MdlMode mode) {
+	model2SetBatched(mode != MDL_EXACT);
+}
+
 void mdlUnload(void) {
 	mdlThreads(false);
 	model2Unload();

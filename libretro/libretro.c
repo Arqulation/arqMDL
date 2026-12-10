@@ -29,11 +29,18 @@ static unsigned rumbling;  // the strength the first pad was last given
 // ---- Options (arqulators/docs/OPTIONS.md's sections)
 
 static struct retro_core_option_v2_category categories[] = {
+	{ "system", "System", "How closely the boards follow the hardware." },
 	{ "input", "Input", "How the cabinet's steering wheel comes through to the pad." },
 	{ NULL, NULL, NULL },
 };
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_mdl_mode", "Mode", NULL,
+		"Exact runs the boards clock for clock. Balanced and Fast run Model 2's main CPU on a recompiler (on 64-bit x86 "
+		"and ARM) and its link to the sound board in batches: faster, with that link's timing a little different from the "
+		"hardware's. So far Balanced and Fast are the same, and Model 1 runs the same in every mode. Saved states load "
+		"in any mode.",
+		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_mdl_rumble", "Wheel Rumble", "Rumble",
 		"On a set with a drive board, the first player's pad rumbles with the steering wheel's motor. Jolts follows how fast "
 		"its force changes, as kicks; Torque follows the force itself, steady pushes included.",
@@ -41,6 +48,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { categories, optionDefinitions };
+
+// The Mode option, as the board runs (mdlMode).
+static void readMode(void) {
+	mdlMode(optionIs(environ_cb, "arq_mdl_mode", "Exact") ? MDL_EXACT
+		: optionIs(environ_cb, "arq_mdl_mode", "Balanced") ? MDL_BALANCED : MDL_FAST);
+}
 
 // The first pad's rumble: the drive board's torque on the wheel, while the option is on.
 static void updateRumble(void) {
@@ -234,6 +247,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		return false;
 	}
 	char problem[512];
+	readMode();
 	if (!mdlLoad(game->path, problem, sizeof(problem))) {
 		arqLoadError(environ_cb, log_cb, "arqMDL", "%s", problem);
 		return false;
@@ -279,6 +293,7 @@ unsigned retro_get_region(void) {
 
 void retro_run(void) {
 	optionsRefresh(environ_cb);
+	readMode();
 	input_poll_cb();
 	readPads();
 	mdlRunFrame();

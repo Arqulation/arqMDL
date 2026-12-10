@@ -36,6 +36,14 @@ extern struct MdlGame mdlGame;
 // another (model1sndThread). Off until asked for, and again after mdlUnload.
 void mdlThreads(bool on);
 
+// How closely the boards follow the hardware. Exact runs them clock for clock. Balanced and Fast run
+// Model 2's i960 on its recompiler, where the build has one, and the serial link to its sound board in
+// batches (model2SetBatched): faster, with timing a little different from the hardware's. So far
+// Balanced and Fast are the same, and Model 1 runs the same in every mode. Exact until asked for; kept
+// over loads. Set between frames; saved states load in any mode.
+enum MdlMode { MDL_EXACT, MDL_BALANCED, MDL_FAST };
+void mdlMode(enum MdlMode mode);
+
 // The players' pads, as the frontend reads them before each frame: libretro's RetroPad, its buttons as
 // bits numbered as libretro numbers them (MDL_PAD_B is RETRO_DEVICE_ID_JOYPAD_B), its left stick (-32768
 // to 32767, left and up negative), its analog triggers (0 to 32767) and its right stick (as the left).

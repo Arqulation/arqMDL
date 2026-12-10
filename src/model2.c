@@ -431,6 +431,7 @@ static void fifoSyncFull(struct Fifo* f, struct HaltLine* writer) {
 // as MAME's set_input_line queues them (model1.c's irqLine).
 
 static void i960SetInput(int irqline, int state);
+static void edgesToNow(void);
 
 static void irqLine(int line, int state) {
 	uint8_t const event = (uint8_t) (line << 1 | state);
@@ -1195,6 +1196,7 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 	case 0x1c8:
 		if ((a & 0xffff) == 0) {
 			uint32_t r = 0;
+			edgesToNow();
 			if (mask & 0xff) {
 				r |= i8251Read(&m2.uart, 0);
 			}
@@ -1466,6 +1468,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		break;
 	case 0x1c8:
 		if ((a & 0xffff) == 0) {
+			edgesToNow();
 			if (mask & 0xff) {
 				model2Counts.soundBytes++;
 				i8251Write(&m2.uart, 0, (uint8_t) data);
@@ -1544,11 +1547,16 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 // ---- The i960's recompiler (cpu/i960/jit.h), when built with it: the bus tells it of stores to the RAM
 // it compiled code from, and of the exact CPU's accesses while it probes a waiting loop.
 
+// Balanced and Fast (model2SetBatched): the recompiler runs the i960, and the clock edges of the serial
+// link to the sound board run in a batch at each slice's end (runEvents) rather than each ending a slice
+// of its own.
+static bool batched;
+
 #ifdef ARQMDL_JIT
 #include "cpu/i960/jit.h"
 
 static struct Jit* m2Jit;
-static const uint8_t* jitPages;  // jitCodePages(m2Jit)
+static const uint8_t* jitPages;  // jitCodePages(m2Jit), while the recompiler runs the i960 (jitOn)
 static bool jitProbe;            // jitIdleProbing(m2Jit), while the exact CPU steps for the recompiler
 static FILE* runLog;             // ARQMDL_RUNLOG (logRun)
 static uint64_t runCount;
@@ -1746,6 +1754,14 @@ static void jitWrite(uint32_t a, uint32_t v, int size) {
 // The pages where every load or store of several words goes from word to word (burstAt).
 static uint8_t jitBurst[PAGES];
 
+// ARQMDL_JIT in the environment: 0 for no recompiler, 1 for it in every mode (Exact too, where it does
+// just what the exact CPU does: for checking it against that), else -1: in Balanced and Fast.
+static int jitWanted = -1;
+
+static bool jitOn(void) {
+	return jitWanted < 0 ? batched : jitWanted > 0;
+}
+
 // A recompiler for the i960 from power-on, unless ARQMDL_JIT is 0 in the environment. Code runs from the
 // program ROM, its mirror beside the low RAM, and the two RAMs.
 static void jitStart(void) {
@@ -1759,7 +1775,8 @@ static void jitStart(void) {
 	}
 	runCount = 0;
 	const char* env = getenv("ARQMDL_JIT");
-	if (env && !strcmp(env, "0")) {
+	jitWanted = !env ? -1 : !strcmp(env, "0") ? 0 : !strcmp(env, "1") ? 1 : -1;
+	if (!jitWanted) {
 		return;
 	}
 	for (uint32_t p = 0; p < PAGES; p++) {
@@ -1785,7 +1802,19 @@ static void jitStart(void) {
 	}
 	board.code[board.codeCount++] = (struct JitCodeMemory) {0x500000, 0x100000, m2.workRam, true};
 	m2Jit = jitInit(&board);
-	jitPages = m2Jit ? jitCodePages(m2Jit) : NULL;
+	jitPages = m2Jit && jitOn() ? jitCodePages(m2Jit) : NULL;
+}
+
+// Turns the recompiler on or off for the mode. While it is off the bus doesn't tell it of stores, so
+// what it compiled from the RAMs may be stale when it comes back on: it starts again, as after a state
+// load.
+static void jitMode(void) {
+	if (m2Jit && jitOn() != (jitPages != NULL)) {
+		if (jitOn()) {
+			jitStateLoaded(m2Jit, true);
+		}
+		jitPages = jitOn() ? jitCodePages(m2Jit) : NULL;
+	}
 }
 
 void model2Unload(void) {
@@ -1881,6 +1910,13 @@ void model2SetDrawing(int lines, bool thread) {
 		mdlThreadStop(MDL_THREAD_DRAW);
 		drawThreaded = false;
 	}
+}
+
+void model2SetBatched(bool on) {
+	batched = on;
+#ifdef ARQMDL_JIT
+	jitMode();
+#endif
 }
 
 void model2Power(void) {
@@ -2035,7 +2071,7 @@ static OUT_OF_LINE int32_t i960RunCycles(int32_t cycles) {
 	i960.icount = 0;
 #ifdef ARQMDL_JIT
 	// (A trace is the exact CPU's, instruction by instruction.)
-	if (m2Jit && !traceFile) {
+	if (jitPages && !traceFile) {
 		i960RunStart(cycles);
 		jitRunLoop(m2Jit);
 	} else {
@@ -2148,7 +2184,7 @@ static uint64_t rareEventAt(void) {
 }
 
 static uint64_t nextEventAt(void) {
-	return earliest(earliest(m2.edgeAt, m2.lineAt), rareEventAt());
+	return earliest(batched ? m2.lineAt : earliest(m2.edgeAt, m2.lineAt), rareEventAt());
 }
 
 static void runTimers(uint64_t now) {
@@ -2253,12 +2289,9 @@ static void runSyncs(uint64_t now) {
 	}
 }
 
-static OUT_OF_LINE void runEvents(void) {
-	uint64_t const now = m2.time;
-	if (rareEventAt() <= now) {
-		runTimers(now);
-	}
-	if (m2.edgeAt <= now) {
+// The serial link's clock edges due by now: one at a time in Exact, every one batched.
+static void runEdges(uint64_t now) {
+	do {
 		int const level = (int) ((m2.edgeAt / M2_EDGE_UNITS) & 1);
 		m2.edgeAt += M2_EDGE_UNITS;
 		if (crx) {
@@ -2269,6 +2302,25 @@ static OUT_OF_LINE void runEvents(void) {
 		}
 		i8251Txc(&m2.uart, level);
 		i8251Rxc(&m2.uart, level);
+	} while (batched && m2.edgeAt <= now);
+}
+
+// Batched, the link's edges are brought up to the CPU's time before it reads or writes the link's chip,
+// so it sees the chip as it would be.
+static void edgesToNow(void) {
+	uint64_t const now = nowAt();
+	if (batched && m2.edgeAt <= now) {
+		runEdges(now);
+	}
+}
+
+static OUT_OF_LINE void runEvents(void) {
+	uint64_t const now = m2.time;
+	if (rareEventAt() <= now) {
+		runTimers(now);
+	}
+	if (m2.edgeAt <= now) {
+		runEdges(now);
 	}
 	if (m2.lineAt <= now) {
 		runLine();
