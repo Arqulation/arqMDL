@@ -67,6 +67,9 @@ static void midiOut(uint8_t byte);
 #define SCSP_NAME(x) m2Scsp##x
 #define SCSP_SOUND_IRQ(y, level) (snd.irq = (uint8_t) (level))
 #define SCSP_MIDI_OUT(y, byte) midiOut(byte)
+// The sets select the 18-bit DAC: its samples at the 16-bit level, as MAME's SCSP has them (Mednafen's
+// shift left two would make them four times as loud, and wrap past a quarter of full scale).
+#define SCSP_DAC18_SHIFT 0
 #include "scsp.inc"
 
 static void sampleTo(uint64_t clock) {

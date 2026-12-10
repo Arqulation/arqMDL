@@ -359,8 +359,9 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
 - **Panning 3**, which the Z80 never writes, plays silence here; MAME moves the update's later
   samples up in its place. What bit 7 of the volume does isn't known (MAME's note).
 - **On Model 2C-CRX** one set and its three clones carry the same board, listening in on the main
-  board's TxD to its sound board, as in MAME. Its sound there isn't yet compared with
-  MAME's.
+  board's TxD to its sound board, as in MAME. Against MAME 0.289 over a minute of attract mode, the
+  mix's loudness is MAME's to within 1% and its waveform correlates at 0.95-0.96 (MAME's libretro
+  output is 35 ms behind ours on every set, the digital board's or not).
 
 ## The second digital sound board
 
@@ -373,8 +374,9 @@ has it.
 - **The stream's FIFO** takes MAME's commands: start, end, play and stop, each with the player's
   number in its low bit (MAME plays one stream). A window outside the ROM, or empty, isn't played
   (MAME's guard). Volume and panning are MAME's defaults, which nothing writes.
-- **Not checked against MAME yet**: its samples. Its state test passes, and the main board's
-  picture is MAME's.
+- **Against MAME 0.289** over the 17 seconds MAME's libretro core runs the set before it crashes:
+  the loudness, second by second, is MAME's (its envelope correlating at 0.999), and the waveforms
+  correlate at 0.96-0.97, ours 1.4 ms later. MAME's output clips more often than ours.
 
 ## The original Model 2 board
 
@@ -412,11 +414,17 @@ has it.
   from MAME's device_serial_interface by up to a bit's time, and the samples are not MAME's. The 68000
   waits a clock on each access to the RAM and the SCSP, as MAME's map has it (its before_delay; the
   Saturn's figures, which MAME says it took, are longer). Against MAME 0.285's recording of the same
-  seconds of attract mode, a set's music starts in the same second and rises and falls with MAME's,
-  about four times as loud (12 dB): Mednafen's SCSP gives its 16-bit mix as it is, and MAME's, in the
-  chip's 16-bit DAC mode, shifts it down two more bits. Mednafen's is kept; no set compared clips. The
-  sound program's RAM is MAME's to within a few bytes until the music starts. One set (8b22b1e7) is
-  silent in attract mode in both.
+  seconds of attract mode, a set's music starts in the same second and rises and falls with MAME's.
+  The sets select the chip's 18-bit DAC, for which Mednafen's SCSP shifts its 16-bit mix left two bits
+  and still hands it on as 16 bits: four times as loud as MAME's (12 dB), and wrapping round past a
+  quarter of full scale. MAME keeps the 18-bit DAC at the 16-bit mix's level, as any DAC on the chip's
+  output would be (its top 16 bits are the mix itself), so Model 2 has Arqulators' SCSP leave the
+  shift out (SCSP_DAC18_SHIFT). Against MAME 0.289's libretro core over 30 seconds of attract mode,
+  2A, 2B and 2C sets are then 0.8 to 1.05 times MAME's loudness, their waveforms correlating at 0.92
+  to 0.98. One 2A set is about a third of MAME's: it keeps the master volume at its top, so that isn't
+  MVOL's curve (Mednafen's 3 dB steps against MAME's straight line); not found yet. The sound
+  program's RAM is MAME's to within a few bytes until the music starts. One set (8b22b1e7) is silent
+  in attract mode in both.
 - **One set's attract mode** (d076e69d) shows other teams and another stadium than MAME's from about
   frame 800. Its RAM is MAME's at frame 59; in frame 59 the i960 waits on the TGP's full input FIFO,
   and MAME 0.285 has it run again a clock earlier than here, as after a wait on the TGP's empty output
@@ -511,6 +519,12 @@ has it.
   MAME's picture at frame 600, or 1200, or the frame before it, to within 100 pixels, single texels
   scattered over the polygons (rounding, as on 2B). Why most sets are a frame behind MAME's count
   isn't known. MAME's run of one set stopped after frame 600, where its picture and ours match.
+- **One set's attract music** stops after two seconds here and plays on in MAME. Its main board
+  sends a MIDI System Reset (0xff) while the sound program is still setting up; the byte waits in
+  the SCSP's input FIFO, as in MAME, and when the program enables interrupts its handler restarts the
+  program. Here that comes at 2.9 seconds, and a click is heard; MAME is silent until 8.7 seconds, and
+  its music then plays on. Where the two part isn't found yet. The other 2C sets' sound is MAME's:
+  silent in attract mode in both, or rising and falling with MAME's.
 
 ## The MB86235
 
