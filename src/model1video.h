@@ -39,9 +39,12 @@ void model1VideoRender(const struct Model1VideoRam* ram, uint32_t* out);
 
 // The tile layers alone, for the original Model 2 board (the same tile chip): Begin once a field, with
 // the board's tile and character RAM in ram (the rest unused) and its 0x1000 pens (XRGB8888); then each
-// drawing, as MAME's segas24_tile draw (layer: the map times 2, plus 1 for its second drawing).
+// drawing, as MAME's segas24_tile draw (layer: the map times 2, plus 1 for its second drawing), on the
+// rows from first, every step-th. Rows can be drawn by several threads at once once TilesAll has worked
+// out what the field's rows share.
 void model1VideoTilesBegin(const struct Model1VideoRam* ram, const uint32_t* tilePens);
-void model1VideoDrawLayer(uint32_t* out, int layer, bool opaque);
+void model1VideoTilesAll(void);
+void model1VideoDrawLayer(uint32_t* out, int layer, bool opaque, int first, int step);
 // The one change the drawing makes to the board, to the list control register (which list it draws: MAME's
 // set_current_render_list), made as the field is drawn. With it made first, the drawing changes the
 // register no further, so it can be done from a copy of the board's memory, elsewhere.

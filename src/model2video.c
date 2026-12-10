@@ -1489,7 +1489,7 @@ static void render3d(struct Poly* poly) {
 }
 
 // The polygons made ready, on the band's rows, then the band's rows of the picture over out.
-static void drawBand(const struct Rows* rows, uint32_t* out) {
+static void drawPolygons(const struct Rows* rows, uint32_t* out) {
 	for (int i = 0; i < readyCount; i++) {
 		const struct Ready* const r = &ready[i];
 		const struct Poly* const poly = r->poly;
@@ -1511,11 +1511,6 @@ static void drawBand(const struct Rows* rows, uint32_t* out) {
 
 // Two bands, the even rows on a thread of their own (model2VideoBands), the odd ones here.
 static bool twoBands;
-static uint32_t* bandOut;
-
-static void evenBand(void) {
-	drawBand(&(struct Rows) {0, 2}, bandOut);
-}
 
 void model2VideoBands(bool on) {
 	twoBands = on && mdlThreadStart(MDL_THREAD_DRAW2);
@@ -1532,21 +1527,16 @@ static void project(struct Poly* poly) {
 	}
 }
 
-static void overlay(uint32_t* out) {
-	for (int i = 0; i < WIDTH * HEIGHT; i++) {
-		if (v.dest[i]) {
-			out[i] = v.dest[i] & 0xffffff;
-		}
-	}
-}
+// What a field does with the polygons (preparePolygons): nothing, the last list's picture again, or a new
+// list's, made ready.
+enum { POLYS_NONE, POLYS_AGAIN, POLYS_NEW };
 
-static void renderPolygons(uint32_t* out) {
+static int preparePolygons(void) {
 	if (v.renderDone) {
-		overlay(out);  // no new list: the last one's picture again
-		return;
+		return POLYS_AGAIN;  // no new list: the last one's picture again
 	}
 	if (v.polyCount == 0) {
-		return;
+		return POLYS_NONE;
 	}
 	memset(v.dest, 0, sizeof(v.dest));
 	memset(fill, 0, sizeof(fill));
@@ -1561,15 +1551,7 @@ static void renderPolygons(uint32_t* out) {
 			}
 		}
 	}
-	if (twoBands) {
-		bandOut = out;
-		mdlThreadRun(MDL_THREAD_DRAW2, evenBand);
-		drawBand(&(struct Rows) {1, 2}, out);
-		mdlThreadWait(MDL_THREAD_DRAW2);
-	} else {
-		drawBand(&(struct Rows) {0, 1}, out);
-	}
-	v.renderDone = true;
+	return POLYS_NEW;
 }
 
 // The frame buffer, drawn straight (the render mode's test bit)
@@ -1600,24 +1582,67 @@ void model2VideoDrawBegin(const struct Model2VideoRam* ram) {
 	d.rendY = v.rendY;
 }
 
+// The field's rows from rows->first, every rows->step-th: the back tile layers, the polygons (polys, from
+// preparePolygons) or the frame buffer, then the front tile layers.
+static struct {
+	uint32_t* out;
+	int polys;
+	bool renderTest;
+	uint64_t frame;
+} field;
+
+static void drawRows(const struct Rows* rows) {
+	uint32_t* const out = field.out;
+	for (int y = rows->first; y < HEIGHT; y += rows->step) {
+		for (int x = 0; x < WIDTH; x++) {
+			out[y * WIDTH + x] = d.pens[0];
+		}
+	}
+	model1VideoDrawLayer(out, 6, true, rows->first, rows->step);
+	model1VideoDrawLayer(out, 4, true, rows->first, rows->step);
+	model1VideoDrawLayer(out, 2, false, rows->first, rows->step);
+	model1VideoDrawLayer(out, 0, false, rows->first, rows->step);
+	if (field.renderTest) {
+		drawFramebuffer(out, field.frame);  // (all rows: never in two bands)
+	} else if (field.polys == POLYS_NEW) {
+		drawPolygons(rows, out);
+	} else if (field.polys == POLYS_AGAIN) {
+		for (int y = rows->first; y < HEIGHT; y += rows->step) {
+			for (int x = 0; x < WIDTH; x++) {
+				uint32_t const c = v.dest[y * WIDTH + x];
+				if (c) {
+					out[y * WIDTH + x] = c & 0xffffff;
+				}
+			}
+		}
+	}
+	model1VideoDrawLayer(out, 7, false, rows->first, rows->step);
+	model1VideoDrawLayer(out, 5, false, rows->first, rows->step);
+	model1VideoDrawLayer(out, 3, false, rows->first, rows->step);
+	model1VideoDrawLayer(out, 1, false, rows->first, rows->step);
+}
+
+static void evenRows(void) {
+	drawRows(&(struct Rows) {0, 2});
+}
+
 void model2VideoDraw(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out) {
 	D = ram;
-	for (int i = 0; i < WIDTH * HEIGHT; i++) {
-		out[i] = d.pens[0];
-	}
 	struct Model1VideoRam tiles = {.tile = ram->tile, .chars = ram->chars};
 	model1VideoTilesBegin(&tiles, d.pens);
-	model1VideoDrawLayer(out, 6, true);
-	model1VideoDrawLayer(out, 4, true);
-	model1VideoDrawLayer(out, 2, false);
-	model1VideoDrawLayer(out, 0, false);
-	if (renderTest) {
-		drawFramebuffer(out, frame);
+	field.out = out;
+	field.renderTest = renderTest;
+	field.frame = frame;
+	field.polys = renderTest ? POLYS_NONE : preparePolygons();
+	if (twoBands && !renderTest) {
+		model1VideoTilesAll();
+		mdlThreadRun(MDL_THREAD_DRAW2, evenRows);
+		drawRows(&(struct Rows) {1, 2});
+		mdlThreadWait(MDL_THREAD_DRAW2);
 	} else {
-		renderPolygons(out);
+		drawRows(&(struct Rows) {0, 1});
 	}
-	model1VideoDrawLayer(out, 7, false);
-	model1VideoDrawLayer(out, 5, false);
-	model1VideoDrawLayer(out, 3, false);
-	model1VideoDrawLayer(out, 1, false);
+	if (field.polys == POLYS_NEW) {
+		v.renderDone = true;
+	}
 }

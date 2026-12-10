@@ -349,7 +349,7 @@ static uint64_t windowBlocks(uint32_t maskBase, int y, bool win) {
 
 // MAME's segas24_tile_device::draw_common for layer (0 to 7: the map's number times two, plus which
 // of its two drawings).
-static void drawLayer(uint32_t* out, int layer, bool opaque) {
+static void drawLayer(uint32_t* out, int layer, bool opaque, int first, int step) {
 	uint16_t hscr = tileWord(0x5000 + (layer >> 1));
 	uint16_t vscr = tileWord(0x5004 + (layer >> 1));
 	uint16_t const ctrl = tileWord(0x5004 + ((layer >> 1) & 2));
@@ -376,13 +376,13 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 				if (!((-vscr) & 0x200)) {
 					l ^= 1;
 				}
-				for (int y = 0; y < HEIGHT; y++) {
+				for (int y = first; y < HEIGHT; y += step) {
 					int const l1 = y >= v ? l ^ 1 : l;
 					int const h = tileWord(hscrtb + y) & 0x1ff;
 					specialSpan(out + y * WIDTH, l1, (y + sy0) & 511, -h, 0, WIDTH, tpri, opaque);
 				}
 			} else {
-				for (int y = 0; y < HEIGHT; y++) {
+				for (int y = first; y < HEIGHT; y += step) {
 					uint16_t const hs = tileWord(hscrtb + y);
 					int const h = hs & 0x1ff;
 					int const l1 = hs & 0x200 ? layer : layer ^ 1;
@@ -396,13 +396,13 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 			if (mode == 1) {
 				int const v = (-vscr) & 0x1ff;
 				int const l = (-vscr) & 0x200 ? layer : layer ^ 1;
-				for (int y = 0; y < HEIGHT; y++) {
+				for (int y = first; y < HEIGHT; y += step) {
 					specialSpan(out + y * WIDTH, y < v ? l : l ^ 1, (y + sy0) & 511, -h, 0, WIDTH, tpri, opaque);
 				}
 			} else {
 				int const l = hscr & 0x200 ? layer : layer ^ 1;
 				int const split = h < WIDTH ? h : WIDTH;
-				for (int y = 0; y < HEIGHT; y++) {
+				for (int y = first; y < HEIGHT; y += step) {
 					specialSpan(out + y * WIDTH, l, (y + sy0) & 511, -h, 0, split, tpri, opaque);
 					specialSpan(out + y * WIDTH, l ^ 1, (y + sy0) & 511, -h, split, WIDTH, tpri, opaque);
 				}
@@ -416,7 +416,7 @@ static void drawLayer(uint32_t* out, int layer, bool opaque) {
 	bool const win = layer & 1;
 	uint32_t const hscrtb = 0x4000 + 0x200 * (uint32_t) layer;
 	int const sy0 = vscr & 0x1ff;
-	for (int y = 0; y < HEIGHT; y++) {
+	for (int y = first; y < HEIGHT; y += step) {
 		uint64_t const allow = windowBlocks(maskBase, y, win);
 		if (allow) {
 			// With bit 15 of the scroll, each line has its own (the vertical scroll still counts lines).
@@ -1498,15 +1498,15 @@ void model1VideoRender(const struct Model1VideoRam* ram, uint32_t* out) {
 	}
 	// The second pair's first drawings opaque, then the first pair's; the polygons under the HUD; the
 	// four second drawings (the HUD: a cockpit's struts, a radar's screen).
-	drawLayer(out, 6, true);
-	drawLayer(out, 4, true);
-	drawLayer(out, 2, false);
-	drawLayer(out, 0, false);
+	drawLayer(out, 6, true, 0, 1);
+	drawLayer(out, 4, true, 0, 1);
+	drawLayer(out, 2, false, 0, 1);
+	drawLayer(out, 0, false, 0, 1);
 	bool const above = listRender(out, BELOW_HUD);
-	drawLayer(out, 7, false);
-	drawLayer(out, 5, false);
-	drawLayer(out, 3, false);
-	drawLayer(out, 1, false);
+	drawLayer(out, 7, false, 0, 1);
+	drawLayer(out, 5, false, 0, 1);
+	drawLayer(out, 3, false, 0, 1);
+	drawLayer(out, 1, false, 0, 1);
 
 	// The objects over the HUD show only through its dark pixels (MAME's stencil: any channel above 8
 	// is the HUD's). Without any, the second pass would leave the picture as it is.
@@ -1533,6 +1533,14 @@ void model1VideoTilesBegin(const struct Model1VideoRam* ram, const uint32_t* til
 	}
 }
 
-void model1VideoDrawLayer(uint32_t* out, int layer, bool opaque) {
-	drawLayer(out, layer, opaque);
+void model1VideoDrawLayer(uint32_t* out, int layer, bool opaque, int first, int step) {
+	drawLayer(out, layer, opaque, first, step);
+}
+
+void model1VideoTilesAll(void) {
+	for (int map = 0; map < 4; map++) {
+		for (int r = 0; r < 64; r++) {
+			rowPriority(map, r);
+		}
+	}
 }
