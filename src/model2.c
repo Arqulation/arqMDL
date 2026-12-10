@@ -35,6 +35,7 @@
 #include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 struct Model2Counts model2Counts;
 bool model2Active;
@@ -1910,6 +1911,8 @@ void model2SetDrawing(int lines, bool thread) {
 		mdlThreadStop(MDL_THREAD_DRAW);
 		drawThreaded = false;
 	}
+	// With four cores or more, one more for the polygons' even rows.
+	model2VideoBands(drawThreaded && sysconf(_SC_NPROCESSORS_ONLN) >= 4);
 }
 
 void model2SetBatched(bool on) {

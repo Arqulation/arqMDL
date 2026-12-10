@@ -44,6 +44,9 @@ void model2VideoGeoParse(const struct Model2VideoRam* ram, uint32_t readStart);
 // MAME's frame_number then, renderTest the render mode register's test bit.
 void model2VideoDrawBegin(const struct Model2VideoRam* ram);
 void model2VideoDraw(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out);
+// The polygons drawn in two bands, the even rows on a thread of their own (MDL_THREAD_DRAW2) and the odd
+// ones by the caller, where a thread can be had; the same picture either way. Set between fields.
+void model2VideoBands(bool on);
 
 // The board's writes the video follows: a palette word (its index, 0-0x1fff), a word of the color
 // table (its index), the z clip register, the tile chip's sync registers.

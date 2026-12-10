@@ -30,6 +30,7 @@
 #include "inline.h"
 #include "model1.h"
 #include "model1video.h"
+#include "mdlthread.h"
 #include <float.h>
 #include <math.h>
 #include <string.h>
@@ -1230,18 +1231,40 @@ static int32_t roundCoordinate(float value) {
 	return toInt(ipart) + (fpart > 0.5f ? 1 : 0);
 }
 
-static int renderer;  // the polygon's: bit 1 textured, bit 0 translucent
-static struct Obj obj;
+// A polygon ready to draw: projected, its viewport and texture worked out (render3d), so that each band
+// of rows (drawBand) can draw it on its own.
+struct Ready {
+	struct Rect vp;
+	struct Obj obj;
+	int renderer;  // bit 1 textured, bit 0 translucent
+	const struct Poly* poly;
+};
+static struct Ready ready[MAX_POLYGONS];
+static int readyCount;
 
-static inline void span(int y, int startx, int stopx, const float* start, const float* dpdx) {
-	if (renderer & 2) {
-		drawTex(y, startx, stopx, start[0], start[1], start[2], dpdx[0], dpdx[1], dpdx[2], &obj, renderer & 1);
+// The rows a band draws: from its first, every step-th. Each row of a polygon is worked out from its y
+// alone, so the rows can be shared between threads with the same picture.
+struct Rows {
+	int first, step;
+};
+
+// The first row from y on that is the band's.
+static inline int32_t bandStart(int32_t y, const struct Rows* rows) {
+	int32_t const m = (y - rows->first) % rows->step;
+	return m == 0 ? y : y + (m > 0 ? rows->step - m : -m);
+}
+
+static inline void span(const struct Ready* r, int y, int startx, int stopx, const float* start, const float* dpdx) {
+	if (r->renderer & 2) {
+		drawTex(y, startx, stopx, start[0], start[1], start[2], dpdx[0], dpdx[1], dpdx[2], &r->obj, r->renderer & 1);
 	} else {
-		drawSolid(y, startx, stopx, &obj, renderer & 1);
+		drawSolid(y, startx, stopx, &r->obj, r->renderer & 1);
 	}
 }
 
-static void renderTriangle(const struct Rect* clip, const struct Vtx* a, const struct Vtx* b, const struct Vtx* c) {
+static void renderTriangle(const struct Ready* r, const struct Rows* rows, const struct Vtx* a, const struct Vtx* b,
+		const struct Vtx* c) {
+	const struct Rect* const clip = &r->vp;
 	const struct Vtx *v1 = a, *v2 = b, *v3 = c, *t;
 	if (v2->y < v1->y) {
 		t = v1, v1 = v2, v2 = t;
@@ -1281,7 +1304,7 @@ static void renderTriangle(const struct Rect* clip, const struct Vtx* a, const s
 		}
 	}
 
-	for (int32_t y = v1yclip; y < v3yclip; y++) {
+	for (int32_t y = bandStart(v1yclip, rows); y < v3yclip; y += rows->step) {
 		float const fully = (float) y + 0.5f;
 		float const startx = v1->x + (fully - v1->y) * dxdy13;
 		float const stopx = fully < v2->y ? v1->x + (fully - v1->y) * dxdy12 : v2->x + (fully - v2->y) * dxdy23;
@@ -1301,7 +1324,7 @@ static void renderTriangle(const struct Rect* clip, const struct Vtx* a, const s
 		for (int i = 0; i < 3; i++) {
 			start[i] = pstart[i] + fullstartx * pdx[i] + fully * pdy[i];
 		}
-		span(y, istartx, istopx, start, pdx);
+		span(r, y, istartx, istopx, start, pdx);
 	}
 }
 
@@ -1311,7 +1334,8 @@ struct Edge {
 	float dpdy[3];
 };
 
-static void renderPolygon(const struct Rect* clip, const struct Vtx* vs, int n) {
+static void renderPolygon(const struct Ready* r, const struct Rows* rows, const struct Vtx* vs, int n) {
+	const struct Rect* const clip = &r->vp;
 	float minx = vs[0].x, maxx = vs[0].x;
 	int minv = 0, maxv = 0;
 	for (int i = 1; i < n; i++) {
@@ -1374,7 +1398,7 @@ static void renderPolygon(const struct Rect* clip, const struct Vtx* vs, int n) 
 		ledge = bedges;
 		redge = fedges;
 	}
-	for (int32_t y = minyclip; y < maxyclip; y++) {
+	for (int32_t y = bandStart(minyclip, rows); y < maxyclip; y += rows->step) {
 		float const fully = (float) y + 0.5f;
 		while (fully > ledge->v2->y && fully < vs[maxv].y) {
 			++ledge;
@@ -1411,13 +1435,16 @@ static void renderPolygon(const struct Rect* clip, const struct Vtx* vs, int n) 
 		if (istartx >= istopx) {
 			istartx = istopx = 0;
 		}
-		span(y, istartx, istopx, start, dpdx);
+		span(r, y, istartx, istopx, start, dpdx);
 	}
 }
 
-// One polygon (MAME's model2_3d_render), projected already.
+// One polygon (MAME's model2_3d_render), projected already, made ready to draw.
 static void render3d(struct Poly* poly) {
-	renderer = (poly->texheader[0] >> 13) & 3;
+	struct Ready* const r = &ready[readyCount++];
+	r->poly = poly;
+	r->renderer = (poly->texheader[0] >> 13) & 3;
+	int const renderer = r->renderer;
 	struct Rect vp = {
 		poly->viewport[0] + d.rendX, poly->viewport[2] + d.rendX,
 		(384 - poly->viewport[3]) + d.rendY, (384 - poly->viewport[1]) + d.rendY,
@@ -1428,6 +1455,8 @@ static void render3d(struct Poly* poly) {
 	vp.minY = vp.minY > 0 ? vp.minY : 0;
 	vp.maxY = vp.maxY < HEIGHT - 1 ? vp.maxY : HEIGHT - 1;
 
+	r->vp = vp;
+	struct Obj obj;
 	memset(&obj, 0, sizeof(obj));
 	obj.checker = (poly->texheader[0] >> 15) & 1;
 	obj.lumabase = (uint32_t) (poly->texheader[1] & 0xff) << 7;
@@ -1456,10 +1485,42 @@ static void render3d(struct Poly* poly) {
 			p->PV = p->PV * p->PZ * (1.0f / 8.0f);
 		}
 	}
-	if (poly->n == 3) {
-		renderTriangle(&vp, &poly->v[0], &poly->v[1], &poly->v[2]);
-	} else {
-		renderPolygon(&vp, poly->v, poly->n);
+	r->obj = obj;
+}
+
+// The polygons made ready, on the band's rows, then the band's rows of the picture over out.
+static void drawBand(const struct Rows* rows, uint32_t* out) {
+	for (int i = 0; i < readyCount; i++) {
+		const struct Ready* const r = &ready[i];
+		const struct Poly* const poly = r->poly;
+		if (poly->n == 3) {
+			renderTriangle(r, rows, &poly->v[0], &poly->v[1], &poly->v[2]);
+		} else {
+			renderPolygon(r, rows, poly->v, poly->n);
+		}
+	}
+	for (int y = rows->first; y < HEIGHT; y += rows->step) {
+		for (int x = 0; x < WIDTH; x++) {
+			uint32_t const c = v.dest[y * WIDTH + x];
+			if (c) {
+				out[y * WIDTH + x] = c & 0xffffff;
+			}
+		}
+	}
+}
+
+// Two bands, the even rows on a thread of their own (model2VideoBands), the odd ones here.
+static bool twoBands;
+static uint32_t* bandOut;
+
+static void evenBand(void) {
+	drawBand(&(struct Rows) {0, 2}, bandOut);
+}
+
+void model2VideoBands(bool on) {
+	twoBands = on && mdlThreadStart(MDL_THREAD_DRAW2);
+	if (!twoBands) {
+		mdlThreadStop(MDL_THREAD_DRAW2);
 	}
 }
 
@@ -1489,6 +1550,7 @@ static void renderPolygons(uint32_t* out) {
 	}
 	memset(v.dest, 0, sizeof(v.dest));
 	memset(fill, 0, sizeof(fill));
+	readyCount = 0;
 	for (int window = v.curWindow; window >= 0; window--) {
 		for (int32_t z = v.minZ; z <= v.maxZ; z++) {
 			for (int32_t k = sorted[z]; k != NO_POLY; k = polys[k].next) {
@@ -1499,7 +1561,14 @@ static void renderPolygons(uint32_t* out) {
 			}
 		}
 	}
-	overlay(out);
+	if (twoBands) {
+		bandOut = out;
+		mdlThreadRun(MDL_THREAD_DRAW2, evenBand);
+		drawBand(&(struct Rows) {1, 2}, out);
+		mdlThreadWait(MDL_THREAD_DRAW2);
+	} else {
+		drawBand(&(struct Rows) {0, 1}, out);
+	}
 	v.renderDone = true;
 }
 
