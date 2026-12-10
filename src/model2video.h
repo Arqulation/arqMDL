@@ -48,6 +48,51 @@ void model2VideoDraw(const struct Model2VideoRam* ram, bool renderTest, uint64_t
 // ones by the caller, where a thread can be had; the same picture either way. Set between fields.
 void model2VideoBands(bool on);
 
+// ---- For a GPU renderer (src/gpu/m2gpu.c)
+
+// One corner of a polygon to draw, in the field's pixels (x right, y down), with its 1/z, u/z and v/z
+// (for the GPU's interpolation to be MAME's: across the screen in a straight line), and the polygon's
+// words, the same at each corner: a[0] the texture's layout (M2_TEX_ bits, below), a[1] its x and y in
+// the sheet, a[2] the micro texture's, a[3] its level of detail; b[0] and b[1] the viewport's x and y
+// range (low and high halves), b[2] the color (an index into colors) and the luma table's base (high
+// half), b[3] the polygon's luma.
+struct Model2Corner {
+	float x, y, z, u, v;
+	uint32_t a[4], b[4];
+};
+enum {
+	M2_TEX_WIDTH = 0,      // 3 bits: log2 of the width over 32
+	M2_TEX_HEIGHT = 3,     // 3 bits: log2 of the height over 32
+	M2_TEX_WRAP_X = 6, M2_TEX_WRAP_Y = 7, M2_TEX_MIRROR_X = 8, M2_TEX_MIRROR_Y = 9,
+	M2_TEX_MICRO = 10,     // a micro texture: 1 bit, then its smallest level in 2 bits
+	M2_TEX_MICRO_LOD = 11,
+	M2_TEX_SHEET = 13,     // which of the two sheets is the first level's
+	M2_TEX_CHECKER = 14,
+	M2_TEX_RENDERER = 15,  // 2 bits: textured (2), translucent (1)
+};
+// A field as the GPU draws it: the tile layers behind the polygons (back) and in front of them (front,
+// 0xff000000 where none is drawn), both XRGB8888; the polygons, as triangles (corners, three a
+// triangle, in the order they are drawn: a pixel keeps the first drawn on it); each color's 64 shades
+// (a color's luma 0 to 63, XRGB8888) for the colors the polygons use; and the memory the GPU reads:
+// the luma table and the two texture sheets, with the 64 KB pages of them written since the GPU last
+// read them (bits 0-31 sheet 0's, 32-63 sheet 1's). polys is what to draw: none, the last field's again,
+// or these.
+enum { M2_POLYS_NONE, M2_POLYS_AGAIN, M2_POLYS_NEW };
+struct Model2Scene {
+	uint32_t back[496 * 384], front[496 * 384];
+	int polys;
+	struct Model2Corner* corners;
+	uint32_t cornerCount, cornerSpace;
+	uint32_t colors[1024 * 64];
+	uint32_t colorFirst, colorEnd;  // the colors the polygons use are among colorFirst to colorEnd - 1
+	const uint8_t* luma;
+	const uint8_t* texture[2];
+	uint64_t textureDirty;
+};
+// Fields drawn into scene, for the GPU, instead of pictures (NULL: pictures again). Set between fields.
+// textureDirty is added to by the board (model2.c), and cleared by the renderer.
+void model2VideoScene(struct Model2Scene* scene);
+
 // The board's writes the video follows: a palette word (its index, 0-0x1fff), a word of the color
 // table (its index), the z clip register, the tile chip's sync registers.
 void model2VideoPaletteWrite(const struct Model2VideoRam* ram, uint32_t index);

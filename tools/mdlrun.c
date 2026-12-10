@@ -6,7 +6,7 @@
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
 //          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-state file]
-//          [-mode exact|balanced|fast] set.zip
+//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -27,7 +27,10 @@
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
-// as the core does. -mode runs the boards in the core's Mode (mdlMode): exact by default. -pictures prints a hash of every frame's picture, one after another. -state writes
+// as the core does. -mode runs the boards in the core's Mode (mdlMode): exact by default. -gpu draws each frame on
+// the GPU too (src/gpu: Model 2's polygons, from the board's scene), with Vulkan or GL (a GLES 3.0 context of EGL's
+// own, no window), at -scale times the boards' resolution; -shot is then the GPU's picture, read back, and its
+// CRC is printed (the frames' "picture" hash is then of Model 2's tile layers alone, the CPU's part). -pictures prints a hash of every frame's picture, one after another. -state writes
 // the whole machine's save state to a file once the frames are run. -tdrive writes each change in a drive
 // board's I/O to a file, with the frame, as tools' MAME script for it does; -mamedrive has the drive board
 // read 0xff from its A/D converter, as MAME (with nothing wired to it) does, not the wheel's position.
@@ -48,6 +51,70 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint32_t crc32(uint32_t crc, const void* data, size_t size);
+
+#ifdef ARQ_MDL_GPU
+#include "gfx-egl.h"
+#include "gfx-vulkan.h"
+#include "gpu/m2gpu.h"
+#include "model2video.h"
+
+static void gfxSaid(void* user, const char* message) {
+	(void) user;
+	fprintf(stderr, "mdlrun: gfx: %s\n", message);
+}
+
+static GfxDevice* device;
+static struct GfxEgl* egl;
+static struct M2Gpu* gpu;
+static struct Model2Scene* scene;
+static bool sceneOn;
+static int gpuScale = 1;
+static GfxTexture* gpuPicture;
+
+// The frame's picture drawn on the GPU (a Model 2 set's scene, or Model 1's picture)
+static void gpuFrame(void) {
+	if (sceneOn) {
+		m2gpuDraw(gpu, scene, gpuPicture);
+	} else {
+		m2gpuPixels(gpu, mdlVideo, gpuPicture);
+	}
+	gfxFlush(device);
+}
+
+// The GPU's last picture as an RGB PNG, with its CRC-32 (of the RGB bytes) printed
+static bool writeGpuShot(const char* path) {
+	int const w = MDL_VIDEO_WIDTH * gpuScale, h = MDL_VIDEO_HEIGHT * gpuScale;
+	GfxReadback* readback = gfxCreateReadback(device, (size_t) w * h * 4);
+	const uint8_t* rgba = NULL;
+	if (readback) {
+		gfxReadTexture(device, readback, gpuPicture, 0, 0, w, h);
+		rgba = gfxReadbackWait(device, readback);
+	}
+	uint8_t* rgb = rgba ? malloc((size_t) w * h * 3) : NULL;
+	bool ok = false;
+	if (rgb) {
+		for (size_t i = 0; i < (size_t) w * h; i++) {
+			memcpy(rgb + 3 * i, rgba + 4 * i, 3);
+		}
+		printf("GPU picture: %dx%d, crc %08x\n", w, h, crc32(0, rgb, (size_t) w * h * 3));
+		size_t size = 0;
+		void* png = path ? tdefl_write_image_to_png_file_in_memory_ex(rgb, w, h, 3, &size, 6, MZ_FALSE) : NULL;
+		FILE* f = png ? fopen(path, "wb") : NULL;
+		ok = !path || (f && fwrite(png, 1, size, f) == size);
+		if (f && fclose(f)) {
+			ok = false;
+		}
+		mz_free(png);
+		free(rgb);
+	}
+	if (readback) {
+		gfxDestroyReadback(device, readback);
+	}
+	return ok;
+}
+#endif
 
 static uint32_t table[256];
 
@@ -109,7 +176,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] set.zip\n";
+		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -118,6 +185,8 @@ int main(int argc, char** argv) {
 	const char* sndTracePath = NULL;
 	const char* wavPath = NULL;
 	const char* shotPath = NULL;
+	const char* gpuName = NULL;
+	int scaleAsked = 1;
 	const char* inputPath = NULL;
 	const char* savePath = NULL;
 	const char* statePath = NULL;
@@ -157,6 +226,10 @@ int main(int argc, char** argv) {
 			soundThread = true;
 		} else if (!strcmp(argv[i], "-frameline") && i + 1 < argc) {
 			frameLines = strtol(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "-gpu") && i + 1 < argc) {
+			gpuName = argv[++i];
+		} else if (!strcmp(argv[i], "-scale") && i + 1 < argc) {
+			scaleAsked = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "-pictures")) {
 			pictures = true;
 		} else if (!strcmp(argv[i], "-mode") && i + 1 < argc && (!strcmp(argv[i + 1], "exact") || !strcmp(argv[i + 1], "balanced") ||
@@ -253,6 +326,33 @@ int main(int argc, char** argv) {
 	if (mdlGame.badDumps) {
 		printf("note: %d of its files are dumps MAME marks as bad\n", mdlGame.badDumps);
 	}
+	if (gpuName) {
+#ifdef ARQ_MDL_GPU
+		char error[512] = "";
+		gpuScale = scaleAsked < 1 ? 1 : scaleAsked > 8 ? 8 : scaleAsked;
+		if (!strcmp(gpuName, "vulkan")) {
+			device = gfxVkCreate(&(struct GfxVkOptions) { .application = "mdlrun", .log = gfxSaid }, error, sizeof(error));
+		} else if (!strcmp(gpuName, "gl")) {
+			egl = gfxEglCreate(false, error, sizeof(error));
+			device = egl ? gfxEglDevice(egl, &(struct GfxGlOptions) { .log = gfxSaid }, error, sizeof(error)) : NULL;
+		} else {
+			snprintf(error, sizeof(error), "-gpu takes vulkan or gl");
+		}
+		scene = calloc(1, sizeof(*scene));
+		gpu = device && scene ? m2gpuCreate(device, gpuScale, error, sizeof(error)) : NULL;
+		gpuPicture = gpu ? gfxCreateTexture(device, &(struct GfxTextureInfo) { MDL_VIDEO_WIDTH * gpuScale, MDL_VIDEO_HEIGHT * gpuScale,
+			GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 }) : NULL;
+		if (!gpuPicture) {
+			fprintf(stderr, "mdlrun: no GPU renderer: %s\n", error[0] ? error : gfxError(device));
+			return 1;
+		}
+		sceneOn = mdlScene(scene);
+		printf("GPU: %s, at %dx%s\n", gfxCaps(device)->renderer, gpuScale, sceneOn ? "" : " (Model 1: the CPU's pictures)");
+#else
+		fprintf(stderr, "mdlrun: built without the GPU renderer (ARQ_MDL_GPU)\n");
+		return 1;
+#endif
+	}
 	for (int r = 0; r < MDL_REGIONS && !quiet; r++) {
 		if (mdlGame.region[r].data) {
 			printf("region %-16s 0x%07x bytes, crc %08x\n", mdlRegionTags[r], mdlGame.region[r].size,
@@ -303,6 +403,11 @@ int main(int argc, char** argv) {
 		}
 		driveTraceFrame = (uint32_t) f;
 		mdlRunFrame();
+#ifdef ARQ_MDL_GPU
+		if (gpu) {
+			gpuFrame();
+		}
+#endif
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		if (pictures) {
 			everyPicture = crc32(everyPicture, mdlVideo, sizeof(mdlVideo));
@@ -352,6 +457,15 @@ int main(int argc, char** argv) {
 			printf("V60 stopped: %s", c->fatalText);
 		}
 		}
+#ifdef ARQ_MDL_GPU
+		if (gpu && !writeGpuShot(shotPath)) {
+			fprintf(stderr, "mdlrun: no picture from the GPU%s\n", shotPath ? ", or it couldn't be written" : "");
+			return 1;
+		}
+		if (gpu) {
+			shotPath = NULL;
+		}
+#endif
 		if (shotPath && !writeShot(shotPath)) {
 			fprintf(stderr, "mdlrun: %s couldn't be written\n", shotPath);
 			return 1;
@@ -449,6 +563,15 @@ int main(int argc, char** argv) {
 	if (ioTrace) {
 		fclose(ioTrace);
 	}
+#ifdef ARQ_MDL_GPU
+	if (gpu) {
+		mdlScene(NULL);
+		gfxDestroyTexture(device, gpuPicture);
+		m2gpuDestroy(gpu);
+		gfxDestroy(device);
+		gfxEglDestroy(egl);
+	}
+#endif
 	mdlUnload();
 	return status;
 }

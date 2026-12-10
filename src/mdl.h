@@ -44,6 +44,12 @@ void mdlThreads(bool on);
 enum MdlMode { MDL_EXACT, MDL_BALANCED, MDL_FAST };
 void mdlMode(enum MdlMode mode);
 
+// For a GPU renderer: a Model 2 set's fields drawn into scene (model2video.h) after each frame, instead
+// of into mdlVideo; NULL for pictures again. False for a Model 1 set, whose pictures stay in mdlVideo.
+// Set after a load and between frames; mdlUnload sets it back.
+struct Model2Scene;
+bool mdlScene(struct Model2Scene* scene);
+
 // The players' pads, as the frontend reads them before each frame: libretro's RetroPad, its buttons as
 // bits numbered as libretro numbers them (MDL_PAD_B is RETRO_DEVICE_ID_JOYPAD_B), its left stick (-32768
 // to 32767, left and up negative), its analog triggers (0 to 32767) and its right stick (as the left).

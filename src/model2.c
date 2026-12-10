@@ -1866,9 +1866,18 @@ static void drawWait(void) {
 	}
 }
 
+// Where fields go for a GPU renderer (model2SetScene), or NULL.
+static struct Model2Scene* scene;
+
 static void drawField(void) {
 	model2VideoDrawBegin(&videoRam);
+	if (scene) {
+		scene->textureDirty |= texDirty;  // (the pages the copy below takes, or the RAM itself)
+	}
 	if (!drawThreaded) {
+		if (scene) {
+			texDirty = 0;
+		}
 		model2VideoDraw(&videoRam, m2.renderTest, m2.frame, mdlVideo);
 		return;
 	}
@@ -1913,6 +1922,16 @@ void model2SetDrawing(int lines, bool thread) {
 	}
 	// With four cores or more, one more for the polygons' even rows.
 	model2VideoBands(drawThreaded && sysconf(_SC_NPROCESSORS_ONLN) >= 4);
+}
+
+void model2SetScene(struct Model2Scene* s) {
+	drawWait();
+	scene = s;
+	model2VideoScene(s);
+	texDirty = ~0ull;
+	if (s) {
+		s->textureDirty = ~0ull;
+	}
 }
 
 void model2SetBatched(bool on) {

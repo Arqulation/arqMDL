@@ -58,8 +58,8 @@ Next, in this order:
 - **Also:** the 315-5881 decryption or 315-5838 decompression chip on some sets; link, drive and
   force-feedback boards.
 
-The i960 is an interpreter, with a recompiler laid out as arqGBA's (`src/cpu/i960/jit.h`; x86-64
-only so far, built with `-DARQMDL_JIT=ON`). The SHARC and MB86235 are ported from MAME's interpreters,
+The i960 is an interpreter, with a recompiler laid out as arqGBA's (`src/cpu/i960/jit.h`; x86-64 and
+AArch64, built where there is a backend unless `-DARQMDL_JIT=OFF`). The SHARC and MB86235 are ported from MAME's interpreters,
 then given recompilers with Arqulators' emit/, since the ARM machines need them.
 
 Next, in this order (the original board and 2A first):
@@ -101,10 +101,30 @@ Next, in this order (the original board and 2A first):
    2A sound board's SCSP (not yet on a thread: its timers interrupt the 68000) and the slices'
    events. The i960's recompiler agrees with the interpreter run by run on every set (registers and
    cycles after each slice, the RAMs every 64 slices, over 1800 frames; pictures, sound and state
-   tests too), but isn't faster yet: the serial link's 500 kHz clock ends every slice after 25 of the
-   i960's cycles, and going into compiled code and back costs what it saves (16.7 s against the
-   interpreter's 16.2 s for one set's 1800 frames on an x86 laptop). With those edges not ending
-   slices (a test only: it isn't exact), the interpreter took 14.5 s and the recompiler 13.4 s.
+   tests too). It only pays where the serial link's 500 kHz clock doesn't end a slice every 25 of the
+   i960's cycles, so the core's Mode option (System: Mode) chooses: Exact runs the interpreter and ends
+   slices at those edges, as MAME does; Fast and Balanced (the same, for now) run the recompiler and
+   take the edges at each slice's end, catching them up whenever the i960 reads or writes the link's
+   UART. Fast is the default; every set runs in it with its state test the same, and all but one end
+   their attract mode on Exact's picture (the other's demo drifts). Then the polygons are made ready
+   for a field first and drawn in two bands of rows (even rows on a thread of their own, odd rows on
+   the drawing's), and the tile layers likewise, with the same pictures. On the Nova's three A510s, in
+   Fast with both: 0.89-1.90x real time in attract mode (from 0.64-1.59x before the bands), and 0.64-1.17x
+   on the RG353M's A55s (from 0.41-0.84x).
+
+   The GPU renderer (`src/gpu`, Arqulators' gfx: Vulkan, or GL and GLES 3.0; Video: Renderer and
+   Resolution, 1x to 8x) takes Model 2's polygons off the CPU. The board hands each field over as a
+   scene (`struct Model2Scene`): the tile layers drawn by the CPU behind and in front of the polygons,
+   and the polygons as triangles in the order the rasterizer draws them, with each color's shades.
+   The GPU draws a pixel as `drawTex` does (the level from 1/z, bilinear 4-bit texels with the sheets'
+   layout, wrap, mirror and clamp, the next level or micro texture blended in, the luma table), keeps
+   the first polygon drawn on each pixel with the stencil, and puts the three pictures together. Its
+   pictures are the CPU's but for rounding: on the sets checked, 0-20% of pixels differ, nearly all by
+   a few levels of one channel (a texel's position or a level's edge a fraction apart), a few along
+   polygons' edges and the edges of see-through texels. Model 1 stays on the CPU. On the Nova's A510s
+   (three of them, Fast) it gives 1.58-2.38x real time on the four sets timed (0.90-1.93x drawing on
+   the CPU), and 1.02-1.49x on the RG353M (0.62-1.19x). `mdlrun -gpu gl` checks it headless (EGL with
+   no window); the core's GL path is checked with lrshot, its Vulkan path not yet.
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 
@@ -124,8 +144,8 @@ Estimates from the clock rates, not measured yet:
 
 - Model 1 (measured, step 8): interpreters run it at full speed on an RK3566 handheld's A55 cores,
   using two of them; no recompiler is needed.
-- Model 2's original board and 2A as interpreters look right for the Pi 5 and tight on the RK3566;
-  2B and 2C need their recompilers on both. Textured polygons are drawn on the GPU.
+- Model 2's original board and 2A (measured, step 5): full speed on the Nova's A510s in Fast with the
+  GPU renderer, and about full speed on the RK3566; 2B and 2C need their recompilers on both.
 - Model 3 needs the PowerPC recompiler everywhere. Steps 1.0 and 1.5 look possible on the Pi 5;
   Step 2.x is unknown until measured.
 

@@ -328,12 +328,21 @@ void mdlThreads(bool on) {
 	model1sndThread(on);
 }
 
+bool mdlScene(struct Model2Scene* scene) {
+	if (model1()) {
+		return false;
+	}
+	model2SetScene(scene);
+	return true;
+}
+
 void mdlMode(enum MdlMode mode) {
 	model2SetBatched(mode != MDL_EXACT);
 }
 
 void mdlUnload(void) {
 	mdlThreads(false);
+	model2SetScene(NULL);
 	model2Unload();
 	mdlGameFree(&mdlGame);
 	mdlBindingCount = 0;

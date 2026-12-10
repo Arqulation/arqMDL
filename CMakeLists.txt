@@ -92,23 +92,53 @@ foreach(fuzz i960fuzz i960fuzz-mame)
 endforeach()
 target_compile_definitions(i960fuzz-mame PRIVATE I960FUZZ_MAME)
 
+# Model 2's GPU renderer (src/gpu), on Arqulators' gfx: Vulkan, or GL and GLES 3.0. Its shaders are compiled
+# to SPIR-V, and to GLSL for GL, as it builds. gfx needs C++ for AMD's Vulkan Memory Allocator, so what
+# links it links as C++. mdlrun draws with it with -gpu (needs EGL), so a static mdlrun is built without.
+option(ARQ_MDL_GPU "Build the GPU renderer" ON)
+set(ARQ_MDL_LINKER_LANGUAGE C)
+if(ARQ_MDL_GPU)
+	enable_language(CXX)
+	arqulators_gfx()
+	add_library(arq_mdl_gpu STATIC src/gpu/m2gpu.c)
+	target_link_libraries(arq_mdl_gpu PUBLIC arq_mdl arqulators-gfx)
+	target_compile_options(arq_mdl_gpu PRIVATE -O2)
+	target_compile_definitions(arq_mdl_gpu PUBLIC ARQ_MDL_GPU)
+	arqulators_spirv(arq_mdl_gpu src/gpu/shaders/m2poly.vert src/gpu/shaders/m2poly.frag src/gpu/shaders/m2layer.vert
+		src/gpu/shaders/m2layer.frag)
+	set(ARQ_MDL_LINKER_LANGUAGE CXX)
+endif()
+
 # mdlrun runs a set without a frontend.
 add_executable(mdlrun tools/mdlrun.c)
 target_link_libraries(mdlrun PRIVATE arq_mdl)
 target_include_directories(mdlrun PRIVATE arqulators/deps/libchdr/deps/miniz-3.1.1)
+if(ARQ_MDL_GPU)
+	target_link_libraries(mdlrun PRIVATE arq_mdl_gpu)
+	target_include_directories(mdlrun PRIVATE arqulators/libretro)  # (gfx-vulkan.h's libretro_vulkan.h)
+endif()
+set_target_properties(mdlrun PROPERTIES LINKER_LANGUAGE ${ARQ_MDL_LINKER_LANGUAGE})
 
 # The libretro core, with Arqulators' libretro pieces.
 add_library(arq_mdl_libretro SHARED libretro/libretro.c)
 target_link_libraries(arq_mdl_libretro PRIVATE arq_mdl arqulators-libretro)
-set_target_properties(arq_mdl_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+if(ARQ_MDL_GPU)
+	target_link_libraries(arq_mdl_libretro PRIVATE arq_mdl_gpu)
+endif()
+set_target_properties(arq_mdl_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARQ_MDL_LINKER_LANGUAGE})
 target_link_options(arq_mdl_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 
 # arq_mdl, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake.
 option(ARQ_MDL_APP "Build arq_mdl, the standalone SDL2 app" OFF)
 if(ARQ_MDL_APP)
+	set(APP_LIBS arq_mdl arqulators-libretro)
+	if(ARQ_MDL_GPU)
+		list(APPEND APP_LIBS arq_mdl_gpu)
+	endif()
 	arqulators_app(arq_mdl-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
-		LIBS arq_mdl arqulators-libretro)
+		LIBS ${APP_LIBS} VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
+	set_target_properties(arq_mdl-app PROPERTIES LINKER_LANGUAGE ${ARQ_MDL_LINKER_LANGUAGE})
 endif()
 
 # Link-time optimization for the machine and what runs it: the boards call each other's small functions

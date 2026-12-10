@@ -33,6 +33,7 @@
 #include "mdlthread.h"
 #include <float.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
@@ -1529,7 +1530,10 @@ static void project(struct Poly* poly) {
 
 // What a field does with the polygons (preparePolygons): nothing, the last list's picture again, or a new
 // list's, made ready.
-enum { POLYS_NONE, POLYS_AGAIN, POLYS_NEW };
+enum { POLYS_NONE = M2_POLYS_NONE, POLYS_AGAIN = M2_POLYS_AGAIN, POLYS_NEW = M2_POLYS_NEW };
+
+// Where fields go for the GPU (model2VideoScene), or NULL.
+static struct Model2Scene* gpuScene;
 
 static int preparePolygons(void) {
 	if (v.renderDone) {
@@ -1538,8 +1542,10 @@ static int preparePolygons(void) {
 	if (v.polyCount == 0) {
 		return POLYS_NONE;
 	}
-	memset(v.dest, 0, sizeof(v.dest));
-	memset(fill, 0, sizeof(fill));
+	if (!gpuScene) {
+		memset(v.dest, 0, sizeof(v.dest));
+		memset(fill, 0, sizeof(fill));
+	}
 	readyCount = 0;
 	for (int window = v.curWindow; window >= 0; window--) {
 		for (int32_t z = v.minZ; z <= v.maxZ; z++) {
@@ -1626,10 +1632,110 @@ static void evenRows(void) {
 	drawRows(&(struct Rows) {0, 2});
 }
 
+void model2VideoScene(struct Model2Scene* scene) {
+	gpuScene = scene;
+}
+
+// The polygons made ready, as triangles for the GPU, with the shades of the colors they use.
+static void sceneCorners(struct Model2Scene* s) {
+	static uint32_t shaded[1024 / 32];  // the colors whose shades are in s->colors this field
+	memset(shaded, 0, sizeof(shaded));
+	s->cornerCount = 0;
+	s->colorFirst = 1024;
+	s->colorEnd = 0;
+	for (int i = 0; i < readyCount; i++) {
+		const struct Ready* const r = &ready[i];
+		const struct Poly* const poly = r->poly;
+		if (r->renderer == 1 || poly->n < 3) {
+			continue;  // translucent and untextured: nothing drawn
+		}
+		const struct Obj* const o = &r->obj;
+		uint32_t const color = o->colorbase & 0x3ff;
+		if (!(shaded[color >> 5] & 1u << (color & 31))) {
+			shaded[color >> 5] |= 1u << (color & 31);
+			uint32_t const c = le16(D->palette + 2 * ((o->colorbase + 0x1000) & 0x1fff));
+			uint32_t const cr = 0x0000 / 2 + (((c >> 0) & 0x1f) << 8);
+			uint32_t const cg = 0x4000 / 2 + (((c >> 5) & 0x1f) << 8);
+			uint32_t const cb = 0x8000 / 2 + (((c >> 10) & 0x1f) << 8);
+			for (uint32_t l = 0; l < 64; l++) {
+				s->colors[color * 64 + l] = outColor(cr, cg, cb, l);
+			}
+			s->colorFirst = color < s->colorFirst ? color : s->colorFirst;
+			s->colorEnd = color + 1 > s->colorEnd ? color + 1 : s->colorEnd;
+		}
+		uint32_t const need = s->cornerCount + 3 * (uint32_t) (poly->n - 2);
+		if (need > s->cornerSpace) {
+			uint32_t const space = need * 2 > 4096 ? need * 2 : 4096;
+			struct Model2Corner* const grown = realloc(s->corners, space * sizeof(*grown));
+			if (!grown) {
+				return;
+			}
+			s->corners = grown;
+			s->cornerSpace = space;
+		}
+		uint32_t const wlog = (uint32_t) __builtin_ctz(o->texwidth ? o->texwidth >> 5 : 1);
+		uint32_t const hlog = (uint32_t) __builtin_ctz(o->texheight ? o->texheight >> 5 : 1);
+		uint32_t const a0 = wlog << M2_TEX_WIDTH | hlog << M2_TEX_HEIGHT | (uint32_t) o->texwrapx << M2_TEX_WRAP_X |
+			(uint32_t) o->texwrapy << M2_TEX_WRAP_Y | (uint32_t) o->texmirrorx << M2_TEX_MIRROR_X |
+			(uint32_t) o->texmirrory << M2_TEX_MIRROR_Y | (uint32_t) o->utex << M2_TEX_MICRO |
+			(uint32_t) o->utexminlod << M2_TEX_MICRO_LOD | o->sheet[0] << M2_TEX_SHEET | (uint32_t) o->checker << M2_TEX_CHECKER |
+			(uint32_t) r->renderer << M2_TEX_RENDERER;
+		struct Model2Corner c = {
+			.a = {a0, o->texx | o->texy << 16, o->utexx | o->utexy << 16, (uint32_t) o->texlod},
+			.b = {(uint32_t) r->vp.minX | (uint32_t) r->vp.maxX << 16, (uint32_t) r->vp.minY | (uint32_t) r->vp.maxY << 16,
+				color | o->lumabase << 16, o->luma},
+		};
+		for (int t = 1; t + 1 < poly->n; t++) {
+			int const at[3] = {0, t, t + 1};
+			for (int k = 0; k < 3; k++) {
+				const struct Vtx* const p = &poly->v[at[k]];
+				c.x = p->x;
+				c.y = p->y;
+				c.z = p->p[0];
+				c.u = p->p[1];
+				c.v = p->p[2];
+				s->corners[s->cornerCount++] = c;
+			}
+		}
+	}
+}
+
+// A field for the GPU (gpuScene): the tile layers behind and in front of the polygons, and the polygons.
+static void drawScene(bool renderTest, uint64_t frame) {
+	struct Model2Scene* const s = gpuScene;
+	for (int i = 0; i < WIDTH * HEIGHT; i++) {
+		s->back[i] = d.pens[0];
+		s->front[i] = 0xff000000u;
+	}
+	model1VideoDrawLayer(s->back, 6, true, 0, 1);
+	model1VideoDrawLayer(s->back, 4, true, 0, 1);
+	model1VideoDrawLayer(s->back, 2, false, 0, 1);
+	model1VideoDrawLayer(s->back, 0, false, 0, 1);
+	if (renderTest) {
+		drawFramebuffer(s->back, frame);
+	}
+	model1VideoDrawLayer(s->front, 7, false, 0, 1);
+	model1VideoDrawLayer(s->front, 5, false, 0, 1);
+	model1VideoDrawLayer(s->front, 3, false, 0, 1);
+	model1VideoDrawLayer(s->front, 1, false, 0, 1);
+	s->polys = renderTest ? POLYS_NONE : preparePolygons();
+	if (s->polys == POLYS_NEW) {
+		sceneCorners(s);
+		v.renderDone = true;
+	}
+	s->luma = D->luma;
+	s->texture[0] = D->texture[0];
+	s->texture[1] = D->texture[1];
+}
+
 void model2VideoDraw(const struct Model2VideoRam* ram, bool renderTest, uint64_t frame, uint32_t* out) {
 	D = ram;
 	struct Model1VideoRam tiles = {.tile = ram->tile, .chars = ram->chars};
 	model1VideoTilesBegin(&tiles, d.pens);
+	if (gpuScene) {
+		drawScene(renderTest, frame);
+		return;
+	}
 	field.out = out;
 	field.renderTest = renderTest;
 	field.frame = frame;
