@@ -798,6 +798,7 @@ void model1ioStateSave(void* data) {
 void model1ioStateLoad(const void* data) {
 	memcpy(&io, data, sizeof(io));
 	z80UnpackFlags();
+	z80Loaded();
 	ctcZeros();
 }
 

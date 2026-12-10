@@ -328,4 +328,5 @@ void dsbStateSave(void* data) {
 void dsbStateLoad(const void* data) {
 	memcpy(&dsb, data, sizeof(dsb));
 	z80UnpackFlags();
+	z80Loaded();
 }

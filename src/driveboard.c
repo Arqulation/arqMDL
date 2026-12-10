@@ -292,6 +292,7 @@ void driveStateLoad(const void* data) {
 	if (present) {
 		memcpy(&drv, data, sizeof(drv));
 		z80UnpackFlags();
+		z80Loaded();
 		motorLast = motorTorque();
 		jolts = 0;
 	}

@@ -335,5 +335,6 @@ void model2sndStateSave(void* data) {
 
 void model2sndStateLoad(const void* data) {
 	memcpy(&snd, data, sizeof(snd));
+	m68kLoaded();
 	m2ScspLoaded(&snd.scsp);
 }

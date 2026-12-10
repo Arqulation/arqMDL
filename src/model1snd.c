@@ -553,6 +553,8 @@ void model1sndStateLoad(const void* data) {
 	mdlThreadWait(MDL_THREAD_SOUND);
 	logCount = 0;
 	memcpy(&snd, data, sizeof(snd));
+	m68kLoaded();
+	sndYmLoaded(&snd.ym);
 	memcpy(chips.pcm, snd.pcm, sizeof(snd.pcm));
 	memcpy(chips.pcmBank, snd.pcmBank, sizeof(snd.pcmBank));
 	chips.pcmAt = snd.pcmAt;
