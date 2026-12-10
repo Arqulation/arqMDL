@@ -552,6 +552,31 @@ has it.
   std::abs, undefined there, compiled by GCC or Clang). SCALB's exponent sum wraps, as MAME's does.
   Not covered: the host's DMA and the flag inputs, whose timing is the board's.
 
+## The PowerPC 603e
+
+- **What the manuals leave undefined** is given as follows: divw by 0, or of 0x80000000 by -1, gives
+  -1 for a negative dividend and 0 otherwise, and divwu by 0 gives 0; mffs's and fctiw's high words
+  are 0xfff80000, as a 750's are; fctiw leaves FPRF as it was. Each is a
+  guess until a game shows otherwise.
+- **fres and frsqrte** give the correctly rounded result, not the 603e's estimates (to 1 part in 4096
+  and 32), whose exact bits Motorola doesn't publish. A game that checks them would see a difference.
+- **rfi copies SRR1's bit 0 to the MSR**, a reserved bit the PEM says is kept; after a TLB-miss
+  handler, whose SRR1 holds CR0 in bits 0-3, it is CR0's LT. Whether a 603e keeps it is unknown.
+- **Checked against qemu-ppc** (10.2.1, `-cpu 603e_v1.3`), on random user code (`tools/ppcfuzz`):
+  100,000 programs over twenty seeds, no differences. Where qemu parts from the PEM, the fuzz build
+  takes qemu's way or leaves the bits out: qemu sets FX at every exception, not only when an exception
+  bit goes from 0 to 1, but not at mtfsb1; it doesn't keep FR; it clears FI and sets FPRF's C bit at
+  an invalid compare; it doesn't set FI at an overflow; it sets VXIMZ alone where a multiply-add has
+  both an SNaN and infinity times zero (the PEM allows both); its mffs and fctiw high words differ; it
+  keeps XER's reserved bits. Programs that compute with the bits left out are skipped. It found seven
+  bugs, all fixed: mtfsf and mtfsfi setting FX by the usual rule, a writable reserved FPSCR bit, FR and
+  FI left set by a NaN result, a single-precision multiply-add's exact zero signed by the wrong
+  rounding mode, fctiw of an infinity, VXIMZ missed when frB was a NaN, a zero divide raised for
+  infinity over zero. `ppctest` found a machine check's wrong SRR1 bit and its MSR[ME] left set.
+- **Not checked against anything but the manuals:** the supervisor side (`ppctest`), the cycle
+  counts (MAME's front end's, unchecked until a trace of a game can be compared), and little-endian
+  mode.
+
 ## The TGP
 
 - **Timing.** Every instruction takes a cycle, and two when its ALU operation is a floating-point one:

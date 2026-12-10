@@ -164,6 +164,21 @@ MAME's PowerPC has no interpreter (only its recompiler), so arqMDL's is written 
 Motorola's manuals, then given a recompiler (AArch64 and x86-64). Supermodel, the fullest record of
 the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or translated.
 
+1. **The PowerPC 603e** (done): an interpreter written from Motorola's PEM and 603e manual
+   (`src/cpu/ppc`), with the 603e's software-loaded TLBs, BATs, exceptions, time base and decrementer
+   and the power-saving modes, cycles counted as MAME's front end counts them. `tools/ppcfuzz` checks
+   it against qemu-ppc on random user code (100,000 programs of up to 12 instructions, no
+   differences left but qemu's own, `docs/OPEN-QUESTIONS.md`); `ppctest` checks what qemu-ppc can't.
+2. **The board, to the BIOS's own screens:** the memory map, the MPC105 or MPC106 bridge, the
+   53C810's DMA, the interrupt controller, the real-time clock and EEPROM, the inputs; the tile
+   generator's layers and palette.
+3. **The sound board:** the 68000 and two of Arqulators' SCSPs, the MIDI link from the PowerPC, and
+   the DSB on the sets that have one.
+4. **The Real3D Pro-1000:** its display lists, matrices, textures and polygons, from MAME's driver
+   and Supermodel's behaviour; drawn in software first, then on the GPU as Model 2 is.
+5. **Protection and checks:** the 315-5881 (`src/crypt5881.c`), the Real3D's JTAG check.
+6. **The PowerPC recompiler**, laid out as arqGBA's, once the interpreter's results are known good.
+
 ## On ARM handhelds
 
 Estimates from the clock rates, not measured yet:

@@ -143,6 +143,20 @@ if(ARQMDL_MB86235FUZZ)
 	set_target_properties(mb86235fuzz PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 
+# The PowerPC 603e, Model 3's main processor, written from Motorola's manuals (src/cpu/ppc). ppcfuzz
+# checks it against qemu-ppc on random code (it writes a Linux program for qemu-ppc to run, then runs the
+# same program itself and compares: tools/ppcfuzz.c).
+add_executable(ppcfuzz tools/ppcfuzz.c)
+target_include_directories(ppcfuzz PRIVATE src/cpu/ppc)
+target_link_libraries(ppcfuzz PRIVATE m)
+target_compile_options(ppcfuzz PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+# ppctest runs it on its own, for what qemu-ppc can't check (exceptions, translation, the decrementer).
+add_executable(ppctest tests/ppctest.c)
+target_include_directories(ppctest PRIVATE src/cpu/ppc)
+target_link_libraries(ppctest PRIVATE m)
+target_compile_options(ppctest PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+add_test(NAME ppctest COMMAND ppctest)
+
 # The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its
 # own, on programs written from Intel's manual.
 add_executable(i960test tests/i960test.c)
