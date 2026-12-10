@@ -29,6 +29,7 @@
 
 #include "cpu/i960/i960.h"
 #include "cpu/mb86233/mb86233.h"
+#include "cpu/sharc/sharc.h"
 #include "mdl.h"
 #include "mdlthread.h"
 
@@ -50,11 +51,15 @@ struct HaltLine {
 
 // One of the 8-word FIFOs between the i960 and the TGP (MAME's generic_fifo_u32_device, as model2.cpp
 // sets them up): as Model 1's, but half as deep.
-enum { FIFO_DEPTH = 8 };
+// (8 words on the TGP's boards, 16 on 2B-CRX's; MAME keeps any number pushed while one is full, which
+// only the SHARC can do in numbers, as nothing stops it: a block of its results, a hundred words or
+// more, comes out faster than the i960 reads it. 2048 are kept here; any more are counted as lost.)
+enum { FIFO_DEPTH = 16, FIFO_EXTRA = 2048 };  // (FIFO_EXTRA a power of two)
 struct Fifo {
 	uint32_t data[FIFO_DEPTH];
-	uint32_t extra[FIFO_DEPTH];  // pushed while it was full
-	uint8_t head, count, extraCount;
+	uint32_t extra[FIFO_EXTRA];  // pushed while it was full: a ring, from extraHead
+	uint8_t size, head, count;
+	uint16_t extraHead, extraCount;
 	bool emptyTriggered, fullTriggered;
 	uint64_t syncEmptyAt, syncFullAt;
 };
@@ -105,6 +110,12 @@ static struct {
 	uint32_t sincosBase, invBase, isqrtBase, atanBase[4];
 	uint32_t coproCtl, coproCnt;
 	struct Fifo fifoIn, fifoOut;
+
+	// 2B-CRX's SHARC in the TGP's place (its internal memory in its struct), and its flag inputs' changes
+	// waiting for a sync (MAME's m_flag_pending): bit n for flag n, and the values they take.
+	struct SHARC dsp;
+	uint64_t flagSyncAt;
+	uint8_t flagPending, flagPendingVal;
 
 	// Interrupts: those requested and those enabled (a write to the enables takes 80 ns: MAME's
 	// irq_mask_delayed_update), and the four timers, which count down at 25 MHz.
@@ -163,15 +174,19 @@ static uint64_t texDirty = ~0ull;
 
 #define i960 (m2.cpu)
 #define tgp (m2.tgp)
+#define sharc (m2.dsp)
 
 // ---- What is read from the set at power-on (not state)
 
-static bool crx;  // a 2A-CRX board, not the original
+static bool crx;  // a 2A-CRX or 2B-CRX board, not the original
+static bool sharcBoard;  // 2B-CRX: a SHARC in the TGP's place
+static int64_t coproFine = M2_TGP_FINE;  // the geometry processor's cycle, in fine units
 static uint32_t cryptKey;  // the 315-5881's key, 0 for none
 static bool comp5838;      // the 315-5838
 static bool sndBoth;       // Model 1's sound board beside 2A-CRX's
 static bool fourPlayers;   // players 3 and 4 on ports C and D when port F's bit 7 is set
 static bool serialGuns;    // light guns on the 315-5649's second serial channel
+static bool driveEcho;     // MAME's stand-in for a motion board on ports D and E
 static uint8_t compText[50];  // what it gives (compFind)
 static const uint8_t* mainRom;      // 2 MB
 static const uint8_t* mainData;     // 32 MB
@@ -243,6 +258,12 @@ static void mapMemory(void) {
 	mapRam(0x11600000, 0x80000, m2.frameBuffer[0]);
 	mapRam(0x11680000, 0x80000, m2.frameBuffer[1]);
 	for (int t = 0; t < 2; t++) {
+		if (sharcBoard) {
+			// Read as RAM, written through regWrite (texDirty), each sheet's megabyte twice.
+			mapRead(0x11000000 + 0x200000 * (uint32_t) t, 0x100000, m2.texture[t]);
+			mapRead(0x11100000 + 0x200000 * (uint32_t) t, 0x100000, m2.texture[t]);
+			continue;
+		}
 		// Read as RAM; a write puts its low half in half of a word (MAME's tex0_w and tex1_w).
 		mapRead(0x12000000 + 0x400000 * (uint32_t) t, 0x200000, m2.texture[t]);
 		mapRead(0x12200000 + 0x400000 * (uint32_t) t, 0x200000, m2.texture[t]);
@@ -252,7 +273,11 @@ static void mapMemory(void) {
 	burstPage[0x1800000 >> PAGE_SHIFT] = burstPage[0x1810000 >> PAGE_SHIFT] = 1;
 	burstPage[0x1d00000 >> PAGE_SHIFT] = 1;
 	burstPage[0x1a00000 >> PAGE_SHIFT] = burstPage[0x1a10000 >> PAGE_SHIFT] = 1;
-	burstPage[0x12800000 >> PAGE_SHIFT] = burstPage[0x12810000 >> PAGE_SHIFT] = 1;
+	if (sharcBoard) {
+		burstPage[0x11400000 >> PAGE_SHIFT] = 1;
+	} else {
+		burstPage[0x12800000 >> PAGE_SHIFT] = burstPage[0x12810000 >> PAGE_SHIFT] = 1;
+	}
 }
 
 // Within a page, MAME's BURST flag is per range.
@@ -260,9 +285,9 @@ static bool burstAt(uint32_t a) {
 	if (!burstPage[a >> PAGE_SHIFT]) {
 		switch (a >> PAGE_SHIFT) {
 		case 0x80:
-			return a >= 0x804000;  // the geometrizer's program port, not its registers
+			return a >= 0x804000 && !sharcBoard;  // the geometrizer's program port, not its registers
 		case 0x88:
-			return a < 0x884000;   // the function port, not the FIFO
+			return a < 0x884000 && !sharcBoard;   // the function port, not the FIFO
 		case 0x101:
 		case 0x111:
 			return false;
@@ -296,13 +321,26 @@ static inline void rareChanged(void) {
 	rareStale = true;
 }
 
-// The TGP's time after n cycles, in units, rounded down (n cycles are 24n units less 12n/25,000,000).
+// The TGP's time after n cycles, in units, rounded down (n cycles are 24n units less 12n/25,000,000);
+// the SHARC's, at 32 MHz, 12.5n units.
 static inline uint64_t tgpUnits(uint64_t n) {
+	if (sharcBoard) {
+		return 25 * n / 2;
+	}
 	return 24 * n - (12 * n + M2_FINE_PER_UNIT - 1) / M2_FINE_PER_UNIT;
 }
 
+// The fine units from n cycles to a time.
 static inline int64_t tgpFineTo(uint64_t time, uint64_t n) {
+	if (sharcBoard) {
+		return ((int64_t) (2 * time) - (int64_t) (25 * n)) * (M2_FINE_PER_UNIT / 2);
+	}
 	return ((int64_t) time - (int64_t) (24 * n)) * M2_FINE_PER_UNIT + (int64_t) (12 * n);
+}
+
+// The geometry processor's cycles left in its slice.
+static inline int32_t* coproIcount(void) {
+	return sharcBoard ? &sharc.icount : &tgp.icount;
 }
 
 static uint64_t nowAt(void) {
@@ -310,7 +348,7 @@ static uint64_t nowAt(void) {
 	case RUN_I960:
 		return (m2.i960Total + (uint64_t) (int64_t) (runCycles - i960.icount)) * M2_I960_UNITS;
 	case RUN_TGP:
-		return tgpUnits(m2.tgpTotal + (uint64_t) (int64_t) (runCycles - tgp.icount));
+		return tgpUnits(m2.tgpTotal + (uint64_t) (int64_t) (runCycles - *coproIcount()));
 	}
 	return m2.time;
 }
@@ -325,8 +363,8 @@ static uint64_t syncNow(void) {
 			i960.icount = 0;
 			break;
 		case RUN_TGP:
-			runCycles -= tgp.icount;
-			tgp.icount = 0;
+			runCycles -= *coproIcount();
+			*coproIcount() = 0;
 			break;
 		}
 	}
@@ -334,6 +372,9 @@ static uint64_t syncNow(void) {
 }
 
 static void haltLine(struct HaltLine* line, bool state) {
+	if (!line) {
+		return;  // (MAME's callback that does nothing)
+	}
 	if (line->at == NEVER_AT) {
 		line->at = syncNow();
 		rareChanged();
@@ -346,10 +387,27 @@ static void haltLine(struct HaltLine* line, bool state) {
 static void i960StallNow(void);
 static inline void mb86233Stall(void);
 
-static void fifoReset(struct Fifo* f) {
+static void fifoReset(struct Fifo* f, uint8_t size) {
 	memset(f, 0, sizeof(*f));
+	f->size = size;
 	f->syncEmptyAt = f->syncFullAt = NEVER_AT;
 	rareChanged();
+}
+
+static void fifoMoved(struct Fifo* f);
+
+// The TGP's side of the FIFOs halts it when it waits on one; the SHARC's side does nothing (MAME's
+// model2b_state::machine_start), as its program tests its flags first.
+static inline struct HaltLine* fifoTgpHalt(void) {
+	return sharcBoard ? NULL : &m2.tgpHalt;
+}
+
+// The oldest word pushed while the FIFO was full.
+static inline uint32_t fifoExtraTake(struct Fifo* f) {
+	uint32_t const v = f->extra[f->extraHead];
+	f->extraHead = (f->extraHead + 1) & (FIFO_EXTRA - 1);
+	f->extraCount--;
+	return v;
 }
 
 static uint32_t fifoPop(struct Fifo* f, bool readerIsI960, struct HaltLine* writer) {
@@ -359,8 +417,8 @@ static uint32_t fifoPop(struct Fifo* f, bool readerIsI960, struct HaltLine* writ
 		if (readerIsI960) {
 			model2Counts.fifoEmptyReads++;
 			i960StallNow();
-		} else {
-			mb86233Stall();
+		} else if (!sharcBoard) {
+			mb86233Stall();  // (the SHARC reads a 0 and goes on)
 		}
 		return 0;
 	}
@@ -368,37 +426,43 @@ static uint32_t fifoPop(struct Fifo* f, bool readerIsI960, struct HaltLine* writ
 	f->head = (f->head + 1) % FIFO_DEPTH;
 	f->count--;
 	if (f->extraCount) {
-		f->data[(f->head + f->count) % FIFO_DEPTH] = f->extra[0];
+		f->data[(f->head + f->count) % FIFO_DEPTH] = fifoExtraTake(f);
 		f->count++;
-		f->extraCount--;
-		memmove(f->extra, f->extra + 1, f->extraCount * sizeof(*f->extra));
 		if (!f->extraCount && f->fullTriggered) {
 			f->fullTriggered = false;
 			haltLine(writer, false);
 		}
 	}
+	if (sharcBoard) {
+		fifoMoved(f);
+	}
 	return v;
 }
 
 static void fifoPush(struct Fifo* f, uint32_t v, bool writerIsI960, struct HaltLine* reader) {
-	if (f->extraCount || f->count == FIFO_DEPTH) {
+	if (f->extraCount || f->count >= f->size) {
 		if (writerIsI960) {
 			model2Counts.fifoFullWrites++;
 		}
-		if (f->extraCount < FIFO_DEPTH) {
-			f->extra[f->extraCount++] = v;
+		if (f->extraCount < FIFO_EXTRA) {
+			f->extra[(f->extraHead + f->extraCount++) & (FIFO_EXTRA - 1)] = v;
+		} else {
+			model2Counts.fifoLost++;
 		}
 		if (f->extraCount == 1) {
 			f->syncFullAt = syncNow();
 			rareChanged();
 		}
-		return;
+	} else {
+		f->data[(f->head + f->count) % FIFO_DEPTH] = v;
+		f->count++;
+		if (f->emptyTriggered) {
+			f->emptyTriggered = false;
+			haltLine(reader, false);
+		}
 	}
-	f->data[(f->head + f->count) % FIFO_DEPTH] = v;
-	f->count++;
-	if (f->emptyTriggered) {
-		f->emptyTriggered = false;
-		haltLine(reader, false);
+	if (sharcBoard) {
+		fifoMoved(f);
 	}
 }
 
@@ -414,11 +478,9 @@ static void fifoSyncEmpty(struct Fifo* f, struct HaltLine* reader) {
 static void fifoSyncFull(struct Fifo* f, struct HaltLine* writer) {
 	f->syncFullAt = NEVER_AT;
 	rareChanged();
-	while (f->extraCount && f->count < FIFO_DEPTH) {
-		f->data[(f->head + f->count) % FIFO_DEPTH] = f->extra[0];
+	while (f->extraCount && f->count < f->size) {
+		f->data[(f->head + f->count) % FIFO_DEPTH] = fifoExtraTake(f);
 		f->count++;
-		f->extraCount--;
-		memmove(f->extra, f->extra + 1, f->extraCount * sizeof(*f->extra));
 	}
 	if (f->extraCount && !f->fullTriggered) {
 		f->fullTriggered = true;
@@ -593,8 +655,20 @@ static uint8_t ioRead(int offset) {
 			uint8_t const in0 = (uint8_t) (model1ioInputs.digital[0] | (otherPlayers ? 0x30 : 0));
 			return m2.ctrlMode ? (uint8_t) (0xc0 | eeDataOut() << 5 | 0x10 | (in0 & 0x0f)) : in0;
 		}
-		case 2:
 		case 3:
+			if (driveEcho) {
+				// MAME's stand-in for one set's motion board (rchase2_drive_board_r): a bit low for each
+				// of four commands written to port E
+				uint8_t const cmd = m2.ioPortValue[4];
+				uint8_t r = 0xff;
+				r &= (uint8_t) ~(cmd == 0xe0 || cmd == 0x0e ? 1 : 0);
+				r &= (uint8_t) ~(cmd == 0xd0 || cmd == 0x0d ? 2 : 0);
+				r &= (uint8_t) ~(cmd == 0xb0 || cmd == 0x0b ? 4 : 0);
+				r &= (uint8_t) ~(cmd == 0x70 || cmd == 0x07 ? 8 : 0);
+				return r;
+			}
+			// fall through
+		case 2:
 			return otherPlayers ? 0xff : model1ioInputs.digital[offset - 1];  // IN1 and IN2
 		case 6:
 			return model1ioInputs.dsw[0];  // SW
@@ -671,6 +745,75 @@ static void timerWrite(int i, uint32_t data, uint32_t mask) {
 	rareChanged();
 }
 
+// ---- 2B-CRX's SHARC (MAME's copro_sharc_map, and model2b_state's FIFO callbacks)
+
+// Its data bus outside its own memory: the FIFO from the i960, the FIFO to it, the buffer RAM and the
+// data ROM, each over a range of addresses (the buffer RAM's 32 KB repeated).
+static uint32_t sharcDmRead(uint32_t a) {
+	if (a >= 0x400000 && a < 0xc00000) {
+		return fifoPop(&m2.fifoIn, false, &m2.i960Halt);
+	}
+	if (a >= 0x1400000 && a < 0x1c00000) {
+		return le32(m2.bufferRam + 4 * (a & 0x7fff));
+	}
+	if (a >= 0x1c00000 && a < 0x1e00000) {
+		return coproData ? le32(coproData + 4 * ((a - 0x1c00000) & (coproDataWords - 1))) : 0;
+	}
+	model2Counts.unmapped++;
+	model2Counts.unmappedAt = a;
+	return 0;
+}
+
+static void sharcDmWrite(uint32_t a, uint32_t v) {
+	if (a >= 0xc00000 && a < 0x1400000) {
+		fifoPush(&m2.fifoOut, v, false, &m2.i960Halt);
+		return;
+	}
+	if (a >= 0x1400000 && a < 0x1c00000) {
+		memcpy(m2.bufferRam + 4 * (a & 0x7fff), &v, 4);
+		return;
+	}
+	model2Counts.unmapped++;
+	model2Counts.unmappedAt = a;
+}
+
+// What MAME logs of the SHARC, on the standard error when ARQMDL_SHARCLOG is set (the first 200 lines).
+static int sharcLogLeft;
+#define SHARC_LOG(...) (sharcLogLeft > 0 ? (sharcLogLeft--, fprintf(stderr, __VA_ARGS__)) : 0)
+#define SHARC_DM_READ(a) sharcDmRead(a)
+#define SHARC_DM_WRITE(a, v) sharcDmWrite((a), (v))
+
+#include "cpu/sharc/sharc.inc"
+
+// Its flag inputs, set as MAME's set_flag_input sets them: at once while the SHARC runs (or nothing
+// does), or else when the board next syncs, as is any change to a flag already waiting for it.
+static void sharcFlag(int n, bool state) {
+	uint8_t const bit = (uint8_t) (1u << n);
+	if (running == RUN_I960 || (m2.flagPending & bit)) {
+		if ((m2.flagPending & bit) || (sharc.flag[n] != 0) != state) {  // (MAME's m_core->flag)
+			m2.flagPendingVal = (uint8_t) ((m2.flagPendingVal & ~bit) | (state ? bit : 0));
+			m2.flagPending |= bit;
+			if (m2.flagSyncAt == NEVER_AT) {
+				m2.flagSyncAt = syncNow();
+				rareChanged();
+			}
+		}
+	} else {
+		sharcSetFlagInput(n, state);
+	}
+}
+
+// A push to a FIFO or a pop from one: flag 0 says whether the FIFO to the SHARC is empty, flag 1 whether
+// it is full (in MAME, as here, flag 1 follows the FIFO to the SHARC, though it is set when the one from
+// it moves).
+static void fifoMoved(struct Fifo* f) {
+	if (f == &m2.fifoIn) {
+		sharcFlag(0, !m2.fifoIn.count);
+	} else {
+		sharcFlag(1, m2.fifoIn.count >= m2.fifoIn.size);
+	}
+}
+
 // ---- The TGP's side (MAME's copro_* for model2_tgp_state)
 
 static inline void tgpHaltNow(bool state) {
@@ -678,15 +821,18 @@ static inline void tgpHaltNow(bool state) {
 }
 
 // The i960 starts an upload of the TGP's program (bit 31 set, the TGP halted) or ends it (bit 31 clear:
-// the TGP let go and reset), when only bit 31 changes.
+// the TGP let go and reset), when only bit 31 changes. The SHARC is halted only at reset, and let go
+// (not reset) at the end of its program's upload, which it takes in as a host's DMA.
 static void coproCtlWrite(uint32_t data, uint32_t mask) {
 	if ((data ^ m2.coproCtl) == 0x80000000) {
 		if (data & 0x80000000) {
 			m2.coproCnt = 0;
-			tgpHaltNow(true);
+			if (!sharcBoard) {
+				tgpHaltNow(true);
+			}
 		} else {
 			tgpHaltNow(false);
-			m2.tgpResetDue = true;
+			m2.tgpResetDue = !sharcBoard;
 		}
 	}
 	m2.coproCtl = (m2.coproCtl & ~mask) | (data & mask);
@@ -694,10 +840,14 @@ static void coproCtlWrite(uint32_t data, uint32_t mask) {
 
 static void coproFifoWrite(uint32_t data) {
 	if (m2.coproCtl & 0x80000000) {
-		m2.tgpProgram[m2.coproCnt & 0xfff] = data;
+		if (sharcBoard) {
+			sharcExternalDmaWrite(m2.coproCnt, data & 0xffff);
+		} else {
+			m2.tgpProgram[m2.coproCnt & 0xfff] = data;
+		}
 		m2.coproCnt++;
 	} else {
-		fifoPush(&m2.fifoIn, data, true, &m2.tgpHalt);
+		fifoPush(&m2.fifoIn, data, true, fifoTgpHalt());
 	}
 }
 
@@ -1119,7 +1269,7 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		break;
 	case 0x88:
 		if (a >= 0x884000 && a < 0x888000) {
-			return fifoPop(&m2.fifoOut, true, &m2.tgpHalt);
+			return fifoPop(&m2.fifoOut, true, fifoTgpHalt());
 		}
 		break;
 	case 0x98:
@@ -1128,6 +1278,16 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 			return m2.coproCtl;
 		case 0x4:
 			return m2.fifoOut.count ? 0 : 1;
+		case 0x14:
+			if (sharcBoard) {
+				return m2.coproCnt ? 0 : 0xffffffff;  // MAME's copro_status_r
+			}
+			break;
+		case 0x20:
+			if (sharcBoard) {
+				return 0;  // the bank of the SHARC's upload (MAME's noprw)
+			}
+			break;
 		case 0xc: {
 			uint32_t const f = m2.renderMode ? (uint32_t) (m2.frameNum & 1) << 2 : (uint32_t) (m2.frameNum & 2) << 1;
 			return f | (m2.videoControl & 3);
@@ -1194,8 +1354,15 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 			return m2.dpram[o & 0x7fe] | (uint32_t) m2.dpram[(o & 0x7fe) | 1] << 16;
 		}
 		break;
+	case 0x9c:
+		if (sharcBoard && (a & 0xffff) < 8) {
+			// 2B-CRX's link to the sound board: the 8251's two registers a word apart, in the low byte
+			edgesToNow();
+			return (mask & 0xff) ? i8251Read(&m2.uart, (int) (a >> 2) & 1) : 0;
+		}
+		break;
 	case 0x1c8:
-		if ((a & 0xffff) == 0) {
+		if ((a & 0xffff) == 0 && !sharcBoard) {
 			uint32_t r = 0;
 			edgesToNow();
 			if (mask & 0xff) {
@@ -1242,13 +1409,23 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		}
 		break;
 	case 0x1080:
-		if (a < 0x10800004) {
+		if (a < 0x10800004 && !sharcBoard) {
 			return 0;  // the polygon count's other address (MAME's nopr)
+		}
+		break;
+	case 0x1140:
+		if (sharcBoard) {
+			// 2B-CRX's luma RAM: a byte in the low half of each 16 bits
+			uint32_t const o = (a & 0xfffc) >> 1;
+			return m2.luma[o] | (uint32_t) m2.luma[o | 1] << 16;
 		}
 		break;
 	case 0x1280:
 	case 0x1281:
-		return m2.luma[(a >> 2) & 0x7fff];
+		if (!sharcBoard) {
+			return m2.luma[(a >> 2) & 0x7fff];
+		}
+		break;
 	}
 	if (a >= 0x10000000 && a < 0x10200000) {
 		return (uint32_t) m2.renderUnk << 14 | (uint32_t) m2.renderMode << 2 | m2.renderTest;
@@ -1307,10 +1484,16 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			}
 		}
 		return;
+	case 0x8c:
+		if (sharcBoard && (a & 0xffff) < 0x1000) {
+			sharcExternalIopWrite((a & 0xfff) >> 2, data);  // the SHARC's I/O processor's registers
+			return;
+		}
+		break;
 	case 0x88:
 		if (a < 0x884000) {
 			uint32_t const d = (data & 0x800fffff) | ((a >> 4) & 0xff) << 23;
-			fifoPush(&m2.fifoIn, d, true, &m2.tgpHalt);
+			fifoPush(&m2.fifoIn, d, true, fifoTgpHalt());
 		} else if (a < 0x888000) {
 			coproFifoWrite(data);
 		}
@@ -1329,6 +1512,11 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		case 0xc:
 			m2.videoControl = (m2.videoControl & ~mask) | (data & mask);
 			return;
+		case 0x20:
+			if (sharcBoard) {
+				return;  // the bank of the SHARC's upload, which the sets leave at 0
+			}
+			break;
 		}
 		break;
 	case 0xe0:
@@ -1467,8 +1655,19 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			return;
 		}
 		break;
+	case 0x9c:
+		if (sharcBoard && (a & 0xffff) < 8) {
+			edgesToNow();
+			if (mask & 0xff) {
+				int const r = (int) (a >> 2) & 1;
+				model2Counts.soundBytes += r == 0;
+				i8251Write(&m2.uart, r, (uint8_t) data);
+			}
+			return;
+		}
+		break;
 	case 0x1c8:
-		if ((a & 0xffff) == 0) {
+		if ((a & 0xffff) == 0 && !sharcBoard) {
 			edgesToNow();
 			if (mask & 0xff) {
 				model2Counts.soundBytes++;
@@ -1515,8 +1714,23 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 			return;
 		}
 		break;
+	case 0x1140:
+		if (sharcBoard) {
+			uint32_t const o = (a & 0xfffc) >> 1;
+			if (mask & 0xff) {
+				m2.luma[o] = (uint8_t) data;
+			}
+			if (mask & 0xff0000) {
+				m2.luma[o | 1] = (uint8_t) (data >> 16);
+			}
+			return;
+		}
+		break;
 	case 0x1280:
 	case 0x1281:
+		if (sharcBoard) {
+			break;
+		}
 		if (mask & 0xff) {
 			m2.luma[(a >> 2) & 0x7fff] = (uint8_t) data;
 		}
@@ -1528,7 +1742,17 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		m2.renderUnk = (data >> 14) & 1;
 		return;
 	}
-	if (a >= 0x12000000 && a < 0x12800000) {
+	if (sharcBoard && a >= 0x11000000 && a < 0x11400000) {
+		// 2B-CRX's texture RAM, written as words: each sheet's megabyte twice.
+		int const t = (a >> 21) & 1;
+		uint32_t const byte = a & 0xffffc;
+		uint32_t v = le32(m2.texture[t] + byte);
+		v = (v & ~mask) | (data & mask);
+		memcpy(m2.texture[t] + byte, &v, 4);
+		texDirty |= 1ull << (t * 32 + (byte >> 16));
+		return;
+	}
+	if (!sharcBoard && a >= 0x12000000 && a < 0x12800000) {
 		// Texture RAM: a word's low half goes to half of the word at half the offset.
 		int const t = (a >> 22) & 1;
 		uint32_t const offset = (a & 0x1fffff) >> 2;
@@ -1946,11 +2170,14 @@ void model2Power(void) {
 	fieldDrawn = false;
 	texDirty = ~0ull;
 	model2Active = true;
-	crx = mdlGame.set->board == MDL_MODEL2A;
+	crx = mdlGame.set->board == MDL_MODEL2A || mdlGame.set->board == MDL_MODEL2B;
+	sharcBoard = mdlGame.set->board == MDL_MODEL2B;
+	coproFine = sharcBoard ? M2_SHARC_FINE : M2_TGP_FINE;
 	cryptKey = mdlGame.key5881;
 	comp5838 = (mdlGame.set->features & MDL_COMP5838) && !cryptKey;
 	fourPlayers = mdlGame.set->features & MDL_FOUR_PLAYERS;
 	serialGuns = mdlGame.set->features & MDL_SERIAL_GUNS;
+	driveEcho = mdlGame.set->features & MDL_DRIVE_ECHO;
 	if (comp5838) {
 		compFind();
 	}
@@ -2054,10 +2281,20 @@ void model2Power(void) {
 		uint32_t const v = 0x07800f0f;
 		memcpy(m2.bufferRam + i, &v, 4);
 	}
-	fifoReset(&m2.fifoIn);
-	fifoReset(&m2.fifoOut);
+	fifoReset(&m2.fifoIn, sharcBoard ? 16 : 8);
+	fifoReset(&m2.fifoOut, sharcBoard ? 16 : 8);
 	irqUpdate();
 	m2.tgpHalted = true;
+	m2.flagSyncAt = NEVER_AT;
+	if (sharcBoard) {
+		// The SHARC waits for its program from the i960 (MAME's host boot), told its input FIFO is
+		// empty and its output FIFO not full.
+		sharcLogLeft = getenv("ARQMDL_SHARCLOG") ? 200 : 0;
+		sharcPower();
+		sharcReset(SHARC_BOOT_HOST);
+		sharcSetFlagInput(0, 1);
+		sharcSetFlagInput(1, 0);
+	}
 }
 
 // ---- Running
@@ -2133,6 +2370,12 @@ static uint64_t runI960(uint64_t target) {
 static OUT_OF_LINE int32_t tgpRunCycles(int32_t cycles) {
 	running = RUN_TGP;
 	runCycles = cycles;
+	if (sharcBoard) {
+		sharc.icount = 0;
+		sharcRun(cycles);
+		running = RUN_NONE;
+		return runCycles - sharc.icount;
+	}
 	tgp.icount = cycles;
 	mb86233Run();
 	running = RUN_NONE;
@@ -2141,10 +2384,13 @@ static OUT_OF_LINE int32_t tgpRunCycles(int32_t cycles) {
 
 static void tgpPass(uint64_t target) {
 	int64_t const left = tgpFineTo(target, m2.tgpTotal);
-	if (left >= M2_TGP_FINE) {
-		uint64_t const n = (uint64_t) left / M2_TGP_FINE;
+	if (left >= coproFine) {
+		uint64_t const n = (uint64_t) left / coproFine;
 		model2Counts.tgpHalted += n;
 		m2.tgpTotal += n;
+		if (sharcBoard) {
+			sharcAdvanceHalted((int) n);
+		}
 	}
 }
 
@@ -2158,19 +2404,22 @@ static inline void tgpCatchUp(void) {
 static uint64_t runTgp(uint64_t target) {
 	tgpCatchUp();
 	int64_t const left = tgpFineTo(target, m2.tgpTotal);
-	if (left < M2_TGP_FINE) {
+	if (left < coproFine) {
 		return target;
 	}
-	int32_t const cycles = (int32_t) ((uint64_t) left / M2_TGP_FINE);
+	int32_t const cycles = (int32_t) ((uint64_t) left / coproFine);
 	int32_t ran = cycles;
 	if (!m2.tgpHalted) {
 		ran = tgpRunCycles(cycles);
 		model2Counts.tgpCycles += (uint64_t) ran;
 	} else {
 		model2Counts.tgpHalted += (uint64_t) ran;
+		if (sharcBoard) {
+			sharcAdvanceHalted(ran);
+		}
 	}
 	m2.tgpTotal += (uint64_t) ran;
-	if (left - (int64_t) ran * M2_TGP_FINE > 0) {
+	if (left - (int64_t) ran * coproFine > 0) {
 		uint64_t const now = tgpUnits(m2.tgpTotal);
 		return now > m2.time ? now : m2.time;
 	}
@@ -2198,6 +2447,7 @@ static uint64_t rareEventAt(void) {
 		at = earliest(at, m2.fifoOut.syncFullAt);
 		at = earliest(at, m2.i960Halt.at);
 		at = earliest(at, m2.tgpHalt.at);
+		at = earliest(at, m2.flagSyncAt);
 		at = earliest(at, m2.irqSyncAt);
 		rareAt = at;
 		rareStale = false;
@@ -2266,7 +2516,7 @@ static void runSyncs(uint64_t now) {
 	for (bool again = true; again;) {
 		again = false;
 		if (m2.fifoIn.syncEmptyAt <= now) {
-			fifoSyncEmpty(&m2.fifoIn, &m2.tgpHalt);
+			fifoSyncEmpty(&m2.fifoIn, fifoTgpHalt());
 			again = true;
 		}
 		if (m2.fifoIn.syncFullAt <= now) {
@@ -2278,7 +2528,7 @@ static void runSyncs(uint64_t now) {
 			again = true;
 		}
 		if (m2.fifoOut.syncFullAt <= now) {
-			fifoSyncFull(&m2.fifoOut, &m2.tgpHalt);
+			fifoSyncFull(&m2.fifoOut, fifoTgpHalt());
 			again = true;
 		}
 		if (m2.i960Halt.at <= now) {
@@ -2298,6 +2548,18 @@ static void runSyncs(uint64_t now) {
 				m2.tgpResetAt = m2.tgpTotal;
 				mb86233Power();
 			}
+			again = true;
+		}
+		if (m2.flagSyncAt <= now) {
+			// The SHARC's flags (MAME's sharc_update_inputs)
+			m2.flagSyncAt = NEVER_AT;
+			rareChanged();
+			for (int n = 0; n < 4; n++) {
+				if (m2.flagPending >> n & 1) {
+					sharcSetFlagInput(n, m2.flagPendingVal >> n & 1);
+				}
+			}
+			m2.flagPending = 0;
 			again = true;
 		}
 		if (m2.irqSyncAt <= now) {
@@ -2369,7 +2631,7 @@ static void runSliceCpus(void) {
 		target = runTgp(target);
 	}
 	if (target < end && headAt == end && nextEventAt() == end && m2.i960Total * M2_I960_UNITS + M2_I960_UNITS > end &&
-		tgpFineTo(end, m2.tgpTotal) < M2_TGP_FINE) {
+		tgpFineTo(end, m2.tgpTotal) < coproFine) {
 		target = end;
 	}
 	m2.cpuAt = target;

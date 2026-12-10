@@ -35,6 +35,7 @@ DRIVERS = [
 	("src/mame/sega/model1.cpp", "MDL_MODEL1", r"\w+"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2O", r"model2o(_\w+)?_state"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2A", r"model2a(_\w+)?_state"),
+	("src/mame/sega/model2.cpp", "MDL_MODEL2B", r"model2b(_\w+)?_state"),
 ]
 
 # Header files whose #define'd region names the drivers use.
@@ -68,6 +69,15 @@ CONTROLS = [
 	(r"IPT_JOYSTICK_DOWN", "MDL_CTL_DOWN"),
 	(r"IPT_JOYSTICK_LEFT", "MDL_CTL_LEFT"),
 	(r"IPT_JOYSTICK_RIGHT", "MDL_CTL_RIGHT"),
+	# Twin sticks: the left one as a joystick, the right one as a second
+	(r"IPT_JOYSTICKLEFT_UP", "MDL_CTL_UP"),
+	(r"IPT_JOYSTICKLEFT_DOWN", "MDL_CTL_DOWN"),
+	(r"IPT_JOYSTICKLEFT_LEFT", "MDL_CTL_LEFT"),
+	(r"IPT_JOYSTICKLEFT_RIGHT", "MDL_CTL_RIGHT"),
+	(r"IPT_JOYSTICKRIGHT_UP", "MDL_CTL_UP2"),
+	(r"IPT_JOYSTICKRIGHT_DOWN", "MDL_CTL_DOWN2"),
+	(r"IPT_JOYSTICKRIGHT_LEFT", "MDL_CTL_LEFT2"),
+	(r"IPT_JOYSTICKRIGHT_RIGHT", "MDL_CTL_RIGHT2"),
 	(r"IPT_AD_STICK_X", "MDL_CTL_STICK_X"),
 	(r"IPT_AD_STICK_Y", "MDL_CTL_STICK_Y"),
 	(r"IPT_PADDLE", "MDL_CTL_PADDLE"),
@@ -272,6 +282,8 @@ class Driver:
 			f.append("MDL_FOUR_PLAYERS")
 		if "lightgun_mux_r" in body:
 			f.append("MDL_SERIAL_GUNS")
+		if "rchase2_drive_board_r" in body:
+			f.append("MDL_DRIVE_ECHO")
 		if re.search(r"drive_write_callback\(\)\.set\(\s*FUNC\(\s*\w+::r360_w\s*\)\s*\)", body):
 			f.append("MDL_R360")
 		return f
@@ -648,7 +660,7 @@ def main():
 		hashes_seen[s["hash"]] = True
 
 	w = sys.stdout.write
-	w("// Made by tools/mksets.py from MAME 0.289's ROM lists (%s); don't edit it by hand.\n" % ", ".join(p for p, _, _ in DRIVERS))
+	w("// Made by tools/mksets.py from MAME 0.289's ROM lists (%s); don't edit it by hand.\n" % ", ".join(dict.fromkeys(p for p, _, _ in DRIVERS)))
 	w("// Sets and files are known by the CRC-32 of their names, not by the names.\n\n")
 	w("enum MdlRegion {\n")
 	for i, r in enumerate(regions):

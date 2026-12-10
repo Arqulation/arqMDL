@@ -52,7 +52,8 @@ Next, in this order:
 - **Geometry**, by board (the i960 uploads its program at start):
   - the original Model 2: MB86234 TGP at 50 MHz, with Model 1's sound and I/O boards;
   - 2A-CRX: the MB86234; sound from a 68000 at 11.3 MHz and an SCSP; a 315-5649 I/O chip;
-  - 2B-CRX: an Analog Devices ADSP-21062 SHARC at 32 MHz (MAME runs it only through its recompiler);
+  - 2B-CRX: an Analog Devices ADSP-21062 SHARC at 32 MHz (MAME runs it through its recompiler unless
+    told not to);
   - 2C-CRX: an MB86235 "TGPx4" at 20 MHz (also a recompiler in MAME).
 - **Video:** textured polygons over the System 24 tile layers, Model 1's timing.
 - **Also:** the 315-5881 decryption or 315-5838 decompression chip on some sets; link, drive and
@@ -125,6 +126,17 @@ Next, in this order (the original board and 2A first):
    (three of them, Fast) it gives 1.58-2.38x real time on the four sets timed (0.90-1.93x drawing on
    the CPU), and 1.02-1.49x on the RG353M (0.62-1.19x). `mdlrun -gpu gl` checks it headless (EGL with
    no window); the core's GL path is checked with lrshot, its Vulkan path not yet.
+
+   2B-CRX runs, with the SHARC (`src/cpu/sharc`: MAME 0.289's interpreter in C, checked against
+   MAME's own source in lockstep on random code by `tools/sharcfuzz.cpp`), its FIFOs and flags and
+   its program's upload as MAME's, its texture and luma RAM, the 8251 link to its sound board, and
+   twin sticks (the right one on the face buttons, or the right analog stick past half way). Against
+   MAME 0.289 at frame 1200 of attract mode, five of the fifteen parents match pixel for pixel, eight
+   show the same scene a frame or more apart, and two run their attract mode where MAME stops on the
+   coprocessor's error screen (`docs/OPEN-QUESTIONS.md`); Fast's pictures are Exact's. On three of
+   the Nova's middle cores (its A715s and an A710), Fast with the drawing and sound on threads of their
+   own: 0.96-1.56x real time on the four sets timed. The SHARC is an interpreter, which spends much of
+   its 32 MHz testing its FIFO's flags; the small cores haven't been timed.
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 

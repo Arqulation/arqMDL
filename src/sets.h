@@ -16,6 +16,7 @@ enum MdlBoard {
 	MDL_MODEL1 = 1,
 	MDL_MODEL2O,  // the original Model 2 board
 	MDL_MODEL2A,  // Model 2A-CRX
+	MDL_MODEL2B,  // Model 2B-CRX
 };
 
 // What a set's board has beside the board itself.
@@ -28,6 +29,7 @@ enum {
 	MDL_COMP5838 = 1 << 5,  // the 315-5838 (317-0229) compression chip
 	MDL_FOUR_PLAYERS = 1 << 6,  // four players' controls, two at a time, picked by the 315-5649's port F
 	MDL_SERIAL_GUNS = 1 << 7,   // light guns, read through the 315-5649's second serial channel
+	MDL_DRIVE_ECHO = 1 << 8,    // a cabinet's motion board on ports D and E, as MAME stands in for it
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
 };
 
@@ -67,6 +69,7 @@ enum MdlControlKind {
 	MDL_CTL_STICK_X, MDL_CTL_STICK_Y, MDL_CTL_PADDLE, MDL_CTL_PEDAL, MDL_CTL_PEDAL2, MDL_CTL_PEDAL3,
 	MDL_CTL_GUN_X, MDL_CTL_GUN_Y,          // a light gun's axes, on the board's gun input `input`
 	MDL_CTL_GEAR_DOWN, MDL_CTL_GEAR_UP,    // a gearbox (MAME's gear buttons), on bits `bit` to `bit` + 2
+	MDL_CTL_UP2, MDL_CTL_DOWN2, MDL_CTL_LEFT2, MDL_CTL_RIGHT2,  // twin sticks' right one
 };
 // Where an analog control is read when it isn't one of the eight analog inputs: an R360 cabinet's
 // throttle, or a whole digital port (MDL_INPUT_DIGITAL plus the port).

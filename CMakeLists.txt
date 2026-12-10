@@ -74,6 +74,40 @@ target_link_libraries(mb86233test PRIVATE m)
 target_compile_options(mb86233test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 add_test(NAME mb86233test COMMAND mb86233test)
 
+# The Analog Devices ADSP-21062 SHARC, Model 2B-CRX's geometry processor: a port of MAME's interpreter
+# (src/cpu/sharc). sharctest runs it on its own, on small programs whose results were worked out from MAME's.
+add_executable(sharctest tests/sharctest.c)
+target_include_directories(sharctest PRIVATE src/cpu/sharc)
+target_link_libraries(sharctest PRIVATE m)
+target_compile_options(sharctest PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+add_test(NAME sharctest COMMAND sharctest)
+# sharcfuzz checks it against MAME 0.289's own interpreter, in lockstep, on random code (tools/sharcfuzz.cpp).
+# It compiles MAME's source, so it is built only when told where that is:
+#   cmake -DARQMDL_SHARCFUZZ=<MAME 0.289>/src/devices/cpu/sharc
+set(ARQMDL_SHARCFUZZ "" CACHE PATH "MAME 0.289's src/devices/cpu/sharc, to build sharcfuzz against")
+if(ARQMDL_SHARCFUZZ)
+	enable_language(CXX)
+	file(READ tools/sharcfuzz/functions SHARCFUZZ_FUNCTIONS)
+	string(STRIP "${SHARCFUZZ_FUNCTIONS}" SHARCFUZZ_FUNCTIONS)
+	set(SHARCFUZZ_DIR ${CMAKE_CURRENT_BINARY_DIR}/sharcfuzz-mame)
+	file(MAKE_DIRECTORY ${SHARCFUZZ_DIR})
+	add_custom_command(OUTPUT ${SHARCFUZZ_DIR}/sharcfuzz-mame.ipp
+		COMMAND awk -v "names=${SHARCFUZZ_FUNCTIONS}" -v "out=${SHARCFUZZ_DIR}/sharcfuzz-mame.ipp"
+			-f ${CMAKE_CURRENT_SOURCE_DIR}/tools/sharcfuzz/extract.awk ${ARQMDL_SHARCFUZZ}/sharc.cpp
+		DEPENDS ${ARQMDL_SHARCFUZZ}/sharc.cpp tools/sharcfuzz/extract.awk tools/sharcfuzz/functions
+		VERBATIM)
+	add_executable(sharcfuzz tools/sharcfuzz.cpp tools/sharcfuzz-arq.c)
+	set_source_files_properties(tools/sharcfuzz.cpp PROPERTIES
+		OBJECT_DEPENDS ${SHARCFUZZ_DIR}/sharcfuzz-mame.ipp
+		INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/tools/sharcfuzz;${ARQMDL_SHARCFUZZ};${SHARCFUZZ_DIR}"
+		COMPILE_OPTIONS "-std=c++20;-fno-strict-aliasing;-Wno-unused-parameter;-Wno-sign-compare")
+	set_source_files_properties(tools/sharcfuzz-arq.c PROPERTIES
+		INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/sharc)
+	target_link_libraries(sharcfuzz PRIVATE m)
+	target_compile_options(sharcfuzz PRIVATE -O3 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+	set_target_properties(sharcfuzz PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+
 # The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its
 # own, on programs written from Intel's manual.
 add_executable(i960test tests/i960test.c)

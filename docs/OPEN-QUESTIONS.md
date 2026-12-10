@@ -451,6 +451,47 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   further. The four-player set reads players 3 and 4, and
   their start buttons, at rest (two pads), as MAME does with the cabinet set for two players.
 
+## The 2B-CRX board
+
+- **Its FIFOs and the SHARC's flags** are MAME's (model2b_state::machine_start): 16 words each way;
+  the i960 halts on a full FIFO to the SHARC or an empty one from it, as on the other boards, while
+  the SHARC reads a 0 from an empty FIFO and writes past a full one without stopping, its program
+  testing its flags first. Flag 0 says the FIFO to the SHARC is empty. Flag 1 is said, in MAME's
+  reset, to be the FIFO from it being full, but MAME sets it from the FIFO *to* it, whenever the FIFO
+  from it moves; kept as MAME has it. A change of flag the i960 makes waits for the next sync, as
+  MAME's set_flag_input defers one made from another device.
+- **Words written past a full FIFO.** MAME keeps any number; arqMDL keeps 2048. A block of the
+  SHARC's results, a hundred words or more, comes out faster than the i960 reads them: with room for
+  64, one set lost a few of a block's words and its i960 waited on them for good, its fights drawn
+  with no polygons.
+- **Timing.** MAME runs this SHARC through its recompiler by default, whose DMA moves a block at once
+  after a quarter of its words' cycles, and which defers the core's write stall; arqMDL ports the
+  interpreter, which moves a word a cycle (MAME's own interpreter, run with -nodrc, draws the sets
+  checked as its recompiler does). The 18000 Hz quantum MAME sets for the board never binds
+  here: the board's slices already end at each line (41 µs) or sooner.
+- **Against MAME 0.289** (its libretro core on the test machine, which is that version), at frame
+  1200 of attract mode: five of the fifteen parents' pictures match pixel for pixel. Eight more show
+  the same scene a frame or more apart (one, whose box behind a line of text is drawn every other
+  frame, a frame out of step), and two show their attract mode where MAME stops on the coprocessor's
+  error screen.
+- **One set's motion board** (MAME's rchase2_drive_board_r): port D answers each of four commands
+  written to port E with a bit low, as MAME's stand-in does; the cabinet's own Z80 board and its
+  CXD1095, which MAME runs connected to nothing, aren't run.
+
+## The SHARC
+
+- **MAME's interpreter**, with what looks wrong in it kept as it is (`src/cpu/sharc/sharc.inc` lists
+  each): host boot starts at 0x20005 though it sets 0x20004; an interrupt is chosen from all those
+  pending, masked or not, once an unmasked one is; the status stack holds four, not five; RTI pops it
+  even when its condition fails; register-form ASHIFT and BTGL aren't there (MAME stops on them).
+- **A float out of an integer's range** (or NaN) converts to 0x80000000, as MAME does on x86-64.
+- **Checked against MAME 0.289's interpreter** in lockstep, on random code (`tools/sharcfuzz.cpp`,
+  which builds MAME's own source beside the port): 16 million tests over eight seeds, no differences.
+  It found two, both now MAME's: a write to MR0 from a register clears all of MR (MAME's mask is a
+  32-bit constant, complemented to 0), and ABS of 0x80000000 gives 0x80000000 with no flags (MAME's
+  std::abs, undefined there, compiled by GCC or Clang). SCALB's exponent sum wraps, as MAME's does.
+  Not covered: the host's DMA and the flag inputs, whose timing is the board's.
+
 ## The TGP
 
 - **Timing.** Every instruction takes a cycle, and two when its ALU operation is a floating-point one:

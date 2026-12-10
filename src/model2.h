@@ -19,6 +19,7 @@ enum {
 	M2_SUB_UNITS = 5,        // Model 1's I/O and sound boards count in 80 MHz units
 	M2_FINE_PER_UNIT = 25000000,  // the TGP's cycle in 1/M2_FINE_PER_UNIT of a unit (100 as)
 	M2_TGP_FINE = 599999988,      // 50 MHz / 3 as MAME's scheduler has it: 59,999,998,800 as
+	M2_SHARC_FINE = 312500000,    // 2B-CRX's SHARC at 32 MHz: 31,250,000,000 as
 	M2_EDGE_UNITS = 400,          // the serial link's 500 kHz clock changes every microsecond
 	M2_LINE_TICKS = 656,
 	M2_LINE_UNITS = M2_LINE_TICKS * 25,  // 16 MHz pixels
@@ -76,6 +77,7 @@ struct Model2Counts {
 	uint32_t pc;               // the i960's at the end of the last field
 	uint64_t fifoEmptyReads;   // the i960 read the TGP's empty output FIFO
 	uint64_t fifoFullWrites;   // the i960 wrote its full input FIFO
+	uint64_t fifoLost;         // words pushed past a full FIFO's room for more
 	uint64_t tgpCycles;        // the TGP's cycles run
 	uint64_t tgpHalted;        // and let pass while it was halted
 	uint64_t i960Halted;       // the i960's cycles let pass while it was halted

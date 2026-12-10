@@ -46,7 +46,8 @@ static bool model1(void) {
 }
 
 static bool model2(void) {
-	return mdlGame.set && (mdlGame.set->board == MDL_MODEL2O || mdlGame.set->board == MDL_MODEL2A);
+	return mdlGame.set && (mdlGame.set->board == MDL_MODEL2O || mdlGame.set->board == MDL_MODEL2A ||
+		mdlGame.set->board == MDL_MODEL2B);
 }
 
 // ---- What is kept with the power off
@@ -82,7 +83,8 @@ static void bindControls(void) {
 		mdlBindings[i] = (struct MdlBinding) {MDL_UNBOUND, 0, NULL};
 	}
 	for (int pad = 0; pad < MDL_PADS; pad++) {
-		// The buttons left to each player: the triggers less those a pedal has.
+		// The buttons left to each player: the triggers less those a pedal has, and the face buttons when a
+		// second stick (twin sticks' right one) is on them.
 		uint8_t left[] = {MDL_PAD_B, MDL_PAD_A, MDL_PAD_Y, MDL_PAD_X, MDL_PAD_L, MDL_PAD_R, MDL_PAD_L2, MDL_PAD_R2};
 		unsigned leftCount = 0;
 		for (unsigned f = 0; f < sizeof(left); f++) {
@@ -91,7 +93,8 @@ static void bindControls(void) {
 				taken |= c[i].player == pad + 1 && ((c[i].kind == MDL_CTL_PEDAL && left[f] == MDL_PAD_R2) ||
 					(c[i].kind == MDL_CTL_PEDAL2 && left[f] == MDL_PAD_L2) ||
 					(c[i].kind == MDL_CTL_GEAR_DOWN && left[f] == MDL_PAD_L) ||
-					(c[i].kind == MDL_CTL_GEAR_UP && left[f] == MDL_PAD_R));
+					(c[i].kind == MDL_CTL_GEAR_UP && left[f] == MDL_PAD_R) ||
+					(c[i].kind >= MDL_CTL_UP2 && c[i].kind <= MDL_CTL_RIGHT2 && f < 4));
 			}
 			if (!taken) {
 				left[leftCount++] = left[f];
@@ -140,6 +143,10 @@ static void bindControls(void) {
 			[MDL_CTL_GUN_Y] = {MDL_PAD_STICK_Y, "Gun Up/Down"},
 			[MDL_CTL_GEAR_DOWN] = {MDL_PAD_L, "Gear Down"},
 			[MDL_CTL_GEAR_UP] = {MDL_PAD_R, "Gear Up"},
+			[MDL_CTL_UP2] = {MDL_PAD_X, "Right Stick Up"},
+			[MDL_CTL_DOWN2] = {MDL_PAD_B, "Right Stick Down"},
+			[MDL_CTL_LEFT2] = {MDL_PAD_Y, "Right Stick Left"},
+			[MDL_CTL_RIGHT2] = {MDL_PAD_A, "Right Stick Right"},
 		};
 		if (c[i].kind == MDL_CTL_BUTTON || c[i].kind == MDL_CTL_PEDAL3) {
 			continue;
@@ -262,7 +269,23 @@ static void applyPads(void) {
 			}
 			break;
 		}
-		if (pad->buttons >> b->id & 1) {
+		// A second stick's direction: its face button, or the right analog stick pushed past half way.
+		bool pressed = pad->buttons >> b->id & 1;
+		switch (c[i].kind) {
+		case MDL_CTL_UP2:
+			pressed |= pad->ry < -16384;
+			break;
+		case MDL_CTL_DOWN2:
+			pressed |= pad->ry > 16384;
+			break;
+		case MDL_CTL_LEFT2:
+			pressed |= pad->rx < -16384;
+			break;
+		case MDL_CTL_RIGHT2:
+			pressed |= pad->rx > 16384;
+			break;
+		}
+		if (pressed) {
 			uint8_t const mask = (uint8_t) (1u << c[i].bit);
 			in->digital[c[i].input] = (uint8_t) ((in->digital[c[i].input] & ~mask) | (c[i].on ? mask : 0));
 		}

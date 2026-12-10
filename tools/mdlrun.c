@@ -427,9 +427,10 @@ int main(int argc, char** argv) {
 		}
 		if (model2Active) {
 			const struct Model2Counts* c = &model2Counts;
-			printf("i960: at %08x; TGP FIFO: %llu empty reads, %llu full writes; %llu bytes to the sound board, %llu "
-				"words to the geometrizer; %llu unmapped accesses (last %08x)\n", c->pc,
+			printf("i960: at %08x; TGP FIFO: %llu empty reads, %llu full writes, %llu words lost; %llu bytes to the "
+				"sound board, %llu words to the geometrizer; %llu unmapped accesses (last %08x)\n", c->pc,
 				(unsigned long long) c->fifoEmptyReads, (unsigned long long) c->fifoFullWrites,
+				(unsigned long long) c->fifoLost,
 				(unsigned long long) c->soundBytes, (unsigned long long) c->geoWords, (unsigned long long) c->unmapped,
 				c->unmappedAt);
 			printf("TGP: %llu cycles run, %llu halted; i960 halted %llu cycles\n", (unsigned long long) c->tgpCycles,

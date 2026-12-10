@@ -1,0 +1,1 @@
+CHANGE_PC CHANGE_PC_DELAYED sharc_iop_delayed_w pm_r pm_w dm_short_r dm_short_se_r dm_short_w iop_r iop_w build_opcode_table external_iop_write external_dma_write check_interrupts execute_run device_post_load execute_set_input
