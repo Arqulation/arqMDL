@@ -59,7 +59,7 @@ struct I8251Lines {
 	void (*rxrdy)(int state);
 	void (*txrdy)(int state);
 };
-enum { I8251_UNITS = 3 };
+enum { I8251_UNITS = 4 };
 extern struct I8251Lines i8251Lines[I8251_UNITS];
 
 // Power-on (MAME's device_start) and the reset line (device_reset).

@@ -36,6 +36,7 @@ DRIVERS = [
 	("src/mame/sega/model2.cpp", "MDL_MODEL2O", r"model2o(_\w+)?_state"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2A", r"model2a(_\w+)?_state"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2B", r"model2b(_\w+)?_state"),
+	("src/mame/sega/model2.cpp", "MDL_MODEL2C", r"model2c(_\w+)?_state"),
 ]
 
 # Header files whose #define'd region names the drivers use.
@@ -272,6 +273,8 @@ class Driver:
 			f.append("MDL_LINK")
 		if "DSBZ80(" in body:
 			f.append("MDL_DSB")
+		if "DSB2(" in body:
+			f.append("MDL_DSB2")
 		if "SEGA_MODEL1IO2(" in body:
 			f.append("MDL_IO2")
 		if "I386SX(" in body:

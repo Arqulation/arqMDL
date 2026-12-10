@@ -17,6 +17,7 @@ enum MdlBoard {
 	MDL_MODEL2O,  // the original Model 2 board
 	MDL_MODEL2A,  // Model 2A-CRX
 	MDL_MODEL2B,  // Model 2B-CRX
+	MDL_MODEL2C,  // Model 2C-CRX
 };
 
 // What a set's board has beside the board itself.
@@ -30,6 +31,7 @@ enum {
 	MDL_FOUR_PLAYERS = 1 << 6,  // four players' controls, two at a time, picked by the 315-5649's port F
 	MDL_SERIAL_GUNS = 1 << 7,   // light guns, read through the 315-5649's second serial channel
 	MDL_DRIVE_ECHO = 1 << 8,    // a cabinet's motion board on ports D and E, as MAME stands in for it
+	MDL_DSB2 = 1 << 9,          // the second digital sound board (a 68000 and MPEG audio)
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
 };
 

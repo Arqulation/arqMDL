@@ -10,6 +10,8 @@
 
 #include "m68k.h"
 #include "scsp.h"
+#include "dsb.h"
+#include "dsb2.h"
 
 #include <string.h>
 
@@ -90,13 +92,31 @@ unsigned model2sndAudio(int16_t* out, unsigned max, unsigned rate) {
 		snd.outPushed = snd.samples * M1_UNIT_HZ * rate / SAMPLE_RATE;
 	}
 	unsigned n = snd.out.count < max ? snd.out.count : max;
+	// A digital sound board's samples go on top, both at 1, as MAME mixes its speaker.
+	bool const dsb = dsbPresent(), dsb2 = dsb2Present();
+	if (dsb) {
+		unsigned const d = dsbAudioCount(rate);
+		n = d < n ? d : n;
+	}
+	if (dsb2) {
+		unsigned const d = dsb2AudioCount(rate);
+		n = d < n ? d : n;
+	}
 	for (unsigned i = 0; i < n; i++) {
 		const int32_t* p = resamplePeek(&snd.out, i);
+		const int32_t* d = dsb ? dsbAudioPeek(i) : dsb2 ? dsb2AudioPeek(i) : NULL;
 		for (int c = 0; c < 2; c++) {
-			out[i * 2 + c] = (int16_t) (p[c] < -32768 ? -32768 : p[c] > 32767 ? 32767 : p[c]);
+			int32_t const v = p[c] + (d ? d[c] / DSB_OUT_SCALE : 0);
+			out[i * 2 + c] = (int16_t) (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
 		}
 	}
 	resampleDrop(&snd.out, n);
+	if (dsb) {
+		dsbAudioDrop(n);
+	}
+	if (dsb2) {
+		dsb2AudioDrop(n);
+	}
 	return n;
 }
 

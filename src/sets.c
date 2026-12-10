@@ -65,6 +65,7 @@ const char* mdlBoardName(int board) {
 	case MDL_MODEL2O: return "Model 2";
 	case MDL_MODEL2A: return "Model 2A-CRX";
 	case MDL_MODEL2B: return "Model 2B-CRX";
+	case MDL_MODEL2C: return "Model 2C-CRX";
 	default: return "an unknown board";
 	}
 }

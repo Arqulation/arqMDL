@@ -20,6 +20,7 @@ enum {
 	M2_FINE_PER_UNIT = 25000000,  // the TGP's cycle in 1/M2_FINE_PER_UNIT of a unit (100 as)
 	M2_TGP_FINE = 599999988,      // 50 MHz / 3 as MAME's scheduler has it: 59,999,998,800 as
 	M2_SHARC_FINE = 312500000,    // 2B-CRX's SHARC at 32 MHz: 31,250,000,000 as
+	M2_TGPX4_FINE = 500000000,    // 2C-CRX's MB86235 at 20 MHz: 20 units
 	M2_EDGE_UNITS = 400,          // the serial link's 500 kHz clock changes every microsecond
 	M2_LINE_TICKS = 656,
 	M2_LINE_UNITS = M2_LINE_TICKS * 25,  // 16 MHz pixels

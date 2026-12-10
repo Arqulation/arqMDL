@@ -25,11 +25,14 @@
 #include "crypt5881.h"
 #include "crc32.h"
 #include "driveboard.h"
+#include "dsb.h"
+#include "dsb2.h"
 #include "model2video.h"
 
 #include "cpu/i960/i960.h"
 #include "cpu/mb86233/mb86233.h"
 #include "cpu/sharc/sharc.h"
+#include "cpu/mb86235/mb86235.h"
 #include "mdl.h"
 #include "mdlthread.h"
 
@@ -117,6 +120,11 @@ static struct {
 	uint64_t flagSyncAt;
 	uint8_t flagPending, flagPendingVal;
 
+	// 2C-CRX's MB86235 (TGPx4) in the TGP's place, with its two internal RAMs in its struct, and its
+	// program of 64-bit words, which the i960 uploads 32 bits at a time, the low half first.
+	struct MB86235 tgpx4;
+	uint64_t tgpx4Program[MB86235_PROGRAM_WORDS];
+
 	// Interrupts: those requested and those enabled (a write to the enables takes 80 ns: MAME's
 	// irq_mask_delayed_update), and the four timers, which count down at 25 MHz.
 	uint32_t intReq, intEna, intEnaNext;
@@ -175,15 +183,19 @@ static uint64_t texDirty = ~0ull;
 #define i960 (m2.cpu)
 #define tgp (m2.tgp)
 #define sharc (m2.dsp)
+#define mb86235 (m2.tgpx4)
 
 // ---- What is read from the set at power-on (not state)
 
 static bool crx;  // a 2A-CRX or 2B-CRX board, not the original
 static bool sharcBoard;  // 2B-CRX: a SHARC in the TGP's place
+static bool tgpx4Board;  // 2C-CRX: an MB86235 (TGPx4) in the TGP's place
+static bool newMap;      // 2B- or 2C-CRX: texture RAM at 0x11000000, luma RAM at 0x11400000
 static int64_t coproFine = M2_TGP_FINE;  // the geometry processor's cycle, in fine units
 static uint32_t cryptKey;  // the 315-5881's key, 0 for none
 static bool comp5838;      // the 315-5838
 static bool sndBoth;       // Model 1's sound board beside 2A-CRX's
+static bool extraSnd;      // a digital sound board (the Z80 one or the 68000 one) beside 2A-CRX's
 static bool fourPlayers;   // players 3 and 4 on ports C and D when port F's bit 7 is set
 static bool serialGuns;    // light guns on the 315-5649's second serial channel
 static bool driveEcho;     // MAME's stand-in for a motion board on ports D and E
@@ -258,7 +270,7 @@ static void mapMemory(void) {
 	mapRam(0x11600000, 0x80000, m2.frameBuffer[0]);
 	mapRam(0x11680000, 0x80000, m2.frameBuffer[1]);
 	for (int t = 0; t < 2; t++) {
-		if (sharcBoard) {
+		if (newMap) {
 			// Read as RAM, written through regWrite (texDirty), each sheet's megabyte twice.
 			mapRead(0x11000000 + 0x200000 * (uint32_t) t, 0x100000, m2.texture[t]);
 			mapRead(0x11100000 + 0x200000 * (uint32_t) t, 0x100000, m2.texture[t]);
@@ -273,7 +285,7 @@ static void mapMemory(void) {
 	burstPage[0x1800000 >> PAGE_SHIFT] = burstPage[0x1810000 >> PAGE_SHIFT] = 1;
 	burstPage[0x1d00000 >> PAGE_SHIFT] = 1;
 	burstPage[0x1a00000 >> PAGE_SHIFT] = burstPage[0x1a10000 >> PAGE_SHIFT] = 1;
-	if (sharcBoard) {
+	if (newMap) {
 		burstPage[0x11400000 >> PAGE_SHIFT] = 1;
 	} else {
 		burstPage[0x12800000 >> PAGE_SHIFT] = burstPage[0x12810000 >> PAGE_SHIFT] = 1;
@@ -285,9 +297,9 @@ static bool burstAt(uint32_t a) {
 	if (!burstPage[a >> PAGE_SHIFT]) {
 		switch (a >> PAGE_SHIFT) {
 		case 0x80:
-			return a >= 0x804000 && !sharcBoard;  // the geometrizer's program port, not its registers
+			return a >= 0x804000 && !newMap;  // the geometrizer's program port, not its registers
 		case 0x88:
-			return a < 0x884000 && !sharcBoard;   // the function port, not the FIFO
+			return a < 0x884000 && !newMap;   // the function port, not the FIFO
 		case 0x101:
 		case 0x111:
 			return false;
@@ -327,6 +339,9 @@ static inline uint64_t tgpUnits(uint64_t n) {
 	if (sharcBoard) {
 		return 25 * n / 2;
 	}
+	if (tgpx4Board) {
+		return 20 * n;
+	}
 	return 24 * n - (12 * n + M2_FINE_PER_UNIT - 1) / M2_FINE_PER_UNIT;
 }
 
@@ -335,12 +350,15 @@ static inline int64_t tgpFineTo(uint64_t time, uint64_t n) {
 	if (sharcBoard) {
 		return ((int64_t) (2 * time) - (int64_t) (25 * n)) * (M2_FINE_PER_UNIT / 2);
 	}
+	if (tgpx4Board) {
+		return ((int64_t) time - (int64_t) (20 * n)) * M2_FINE_PER_UNIT;
+	}
 	return ((int64_t) time - (int64_t) (24 * n)) * M2_FINE_PER_UNIT + (int64_t) (12 * n);
 }
 
 // The geometry processor's cycles left in its slice.
 static inline int32_t* coproIcount(void) {
-	return sharcBoard ? &sharc.icount : &tgp.icount;
+	return sharcBoard ? &sharc.icount : tgpx4Board ? &mb86235.icount : &tgp.icount;
 }
 
 static uint64_t nowAt(void) {
@@ -386,6 +404,7 @@ static void haltLine(struct HaltLine* line, bool state) {
 
 static void i960StallNow(void);
 static inline void mb86233Stall(void);
+static void mb86235Stall(void);
 
 static void fifoReset(struct Fifo* f, uint8_t size) {
 	memset(f, 0, sizeof(*f));
@@ -417,6 +436,8 @@ static uint32_t fifoPop(struct Fifo* f, bool readerIsI960, struct HaltLine* writ
 		if (readerIsI960) {
 			model2Counts.fifoEmptyReads++;
 			i960StallNow();
+		} else if (tgpx4Board) {
+			mb86235Stall();
 		} else if (!sharcBoard) {
 			mb86233Stall();  // (the SHARC reads a 0 and goes on)
 		}
@@ -463,6 +484,19 @@ static void fifoPush(struct Fifo* f, uint32_t v, bool writerIsI960, struct HaltL
 	}
 	if (sharcBoard) {
 		fifoMoved(f);
+	}
+}
+
+// MAME's clear (the TGPx4's CLRFI and CLRFO): emptied, its syncs called off, and its writer let go if it
+// was held for want of room (its reader stays as it was).
+static void fifoClear(struct Fifo* f, struct HaltLine* writer) {
+	f->head = f->count = 0;
+	f->extraHead = f->extraCount = 0;
+	f->syncEmptyAt = f->syncFullAt = NEVER_AT;
+	rareChanged();
+	if (f->fullTriggered) {
+		f->fullTriggered = false;
+		haltLine(writer, false);
 	}
 }
 
@@ -544,6 +578,10 @@ static void uartTxd(int state) {
 	}
 	if (!crx || sndBoth) {
 		model1sndRxd(state);
+	}
+	if (extraSnd) {
+		dsbRxd(state);
+		dsb2Rxd(state);
 	}
 }
 
@@ -827,12 +865,12 @@ static void coproCtlWrite(uint32_t data, uint32_t mask) {
 	if ((data ^ m2.coproCtl) == 0x80000000) {
 		if (data & 0x80000000) {
 			m2.coproCnt = 0;
-			if (!sharcBoard) {
+			if (!sharcBoard && !tgpx4Board) {
 				tgpHaltNow(true);
 			}
 		} else {
 			tgpHaltNow(false);
-			m2.tgpResetDue = !sharcBoard;
+			m2.tgpResetDue = !sharcBoard && !tgpx4Board;
 		}
 	}
 	m2.coproCtl = (m2.coproCtl & ~mask) | (data & mask);
@@ -842,6 +880,9 @@ static void coproFifoWrite(uint32_t data) {
 	if (m2.coproCtl & 0x80000000) {
 		if (sharcBoard) {
 			sharcExternalDmaWrite(m2.coproCnt, data & 0xffff);
+		} else if (tgpx4Board) {
+			uint64_t* const w = &m2.tgpx4Program[(m2.coproCnt / 2) & (MB86235_PROGRAM_WORDS - 1)];
+			*w = m2.coproCnt & 1 ? (*w & 0xffffffffu) | (uint64_t) data << 32 : (*w & ~(uint64_t) 0xffffffffu) | data;
 		} else {
 			m2.tgpProgram[m2.coproCnt & 0xfff] = data;
 		}
@@ -1003,6 +1044,39 @@ static void tgpTraceLine(void);
 	} while (0)
 
 #include "cpu/mb86233/mb86233.inc"
+
+// ---- 2C-CRX's TGPx4 (MAME's model2c_state: copro_tgpx4_map and copro_tgpx4_data_map)
+
+// Its external bus: the buffer RAM at 0x400000, mirrored up to 0x7fffff, and the data ROM at 0x800000.
+static uint32_t tgpx4ExtRead(uint32_t a) {
+	if (a >= 0x800000 && a < 0xa00000) {
+		return coproData ? le32(coproData + 4 * ((a - 0x800000) & (coproDataWords - 1))) : 0;
+	}
+	if (a >= 0x400000 && a < 0x800000) {
+		return le32(m2.bufferRam + 4 * (a & 0x7fff));
+	}
+	return 0;
+}
+
+static void tgpx4ExtWrite(uint32_t a, uint32_t v) {
+	if (a >= 0x400000 && a < 0x800000) {
+		memcpy(m2.bufferRam + 4 * (a & 0x7fff), &v, 4);
+	}
+}
+
+#define MB86235_PROGRAM_READ(a) (m2.tgpx4Program[(a) & (MB86235_PROGRAM_WORDS - 1)])
+#define MB86235_EXT_READ(a) tgpx4ExtRead(a)
+#define MB86235_EXT_WRITE(a, v) tgpx4ExtWrite((a), (v))
+#define MB86235_FIFOIN_EMPTY() (m2.fifoIn.count == 0)
+#define MB86235_FIFOIN_FULL() (m2.fifoIn.count >= m2.fifoIn.size)
+#define MB86235_FIFOIN_POP() fifoPop(&m2.fifoIn, false, &m2.i960Halt)
+#define MB86235_FIFOIN_CLEAR() fifoClear(&m2.fifoIn, &m2.i960Halt)
+#define MB86235_FIFOOUT_EMPTY() (m2.fifoOut.count == 0)
+#define MB86235_FIFOOUT_FULL() (m2.fifoOut.count >= m2.fifoOut.size)
+#define MB86235_FIFOOUT_PUSH(v) fifoPush(&m2.fifoOut, (v), false, &m2.i960Halt)
+#define MB86235_FIFOOUT_CLEAR() fifoClear(&m2.fifoOut, &m2.tgpHalt)
+
+#include "cpu/mb86235/mb86235.inc"
 
 static void tgpTraceLine(void) {
 	fprintf(tgpTraceFile, "G %04X %08X %08X %08X %08X %08X %04X %04X %04X %04X %04X %04X %02X %02X %02X %llu\n",
@@ -1279,7 +1353,7 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		case 0x4:
 			return m2.fifoOut.count ? 0 : 1;
 		case 0x14:
-			if (sharcBoard) {
+			if (newMap) {
 				return m2.coproCnt ? 0 : 0xffffffff;  // MAME's copro_status_r
 			}
 			break;
@@ -1409,20 +1483,20 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		}
 		break;
 	case 0x1080:
-		if (a < 0x10800004 && !sharcBoard) {
+		if (a < 0x10800004 && !newMap) {
 			return 0;  // the polygon count's other address (MAME's nopr)
 		}
 		break;
 	case 0x1140:
-		if (sharcBoard) {
-			// 2B-CRX's luma RAM: a byte in the low half of each 16 bits
+		if (newMap) {
+			// 2B- and 2C-CRX's luma RAM: a byte in the low half of each 16 bits
 			uint32_t const o = (a & 0xfffc) >> 1;
 			return m2.luma[o] | (uint32_t) m2.luma[o | 1] << 16;
 		}
 		break;
 	case 0x1280:
 	case 0x1281:
-		if (!sharcBoard) {
+		if (!newMap) {
 			return m2.luma[(a >> 2) & 0x7fff];
 		}
 		break;
@@ -1715,7 +1789,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		}
 		break;
 	case 0x1140:
-		if (sharcBoard) {
+		if (newMap) {
 			uint32_t const o = (a & 0xfffc) >> 1;
 			if (mask & 0xff) {
 				m2.luma[o] = (uint8_t) data;
@@ -1728,7 +1802,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		break;
 	case 0x1280:
 	case 0x1281:
-		if (sharcBoard) {
+		if (newMap) {
 			break;
 		}
 		if (mask & 0xff) {
@@ -1742,8 +1816,8 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		m2.renderUnk = (data >> 14) & 1;
 		return;
 	}
-	if (sharcBoard && a >= 0x11000000 && a < 0x11400000) {
-		// 2B-CRX's texture RAM, written as words: each sheet's megabyte twice.
+	if (newMap && a >= 0x11000000 && a < 0x11400000) {
+		// 2B- and 2C-CRX's texture RAM, written as words: each sheet's megabyte twice.
 		int const t = (a >> 21) & 1;
 		uint32_t const byte = a & 0xffffc;
 		uint32_t v = le32(m2.texture[t] + byte);
@@ -1752,7 +1826,7 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		texDirty |= 1ull << (t * 32 + (byte >> 16));
 		return;
 	}
-	if (!sharcBoard && a >= 0x12000000 && a < 0x12800000) {
+	if (!newMap && a >= 0x12000000 && a < 0x12800000) {
 		// Texture RAM: a word's low half goes to half of the word at half the offset.
 		int const t = (a >> 22) & 1;
 		uint32_t const offset = (a & 0x1fffff) >> 2;
@@ -2170,9 +2244,11 @@ void model2Power(void) {
 	fieldDrawn = false;
 	texDirty = ~0ull;
 	model2Active = true;
-	crx = mdlGame.set->board == MDL_MODEL2A || mdlGame.set->board == MDL_MODEL2B;
+	crx = mdlGame.set->board == MDL_MODEL2A || mdlGame.set->board == MDL_MODEL2B || mdlGame.set->board == MDL_MODEL2C;
 	sharcBoard = mdlGame.set->board == MDL_MODEL2B;
-	coproFine = sharcBoard ? M2_SHARC_FINE : M2_TGP_FINE;
+	tgpx4Board = mdlGame.set->board == MDL_MODEL2C;
+	newMap = sharcBoard || tgpx4Board;
+	coproFine = sharcBoard ? M2_SHARC_FINE : tgpx4Board ? M2_TGPX4_FINE : M2_TGP_FINE;
 	cryptKey = mdlGame.key5881;
 	comp5838 = (mdlGame.set->features & MDL_COMP5838) && !cryptKey;
 	fourPlayers = mdlGame.set->features & MDL_FOUR_PLAYERS;
@@ -2273,6 +2349,7 @@ void model2Power(void) {
 	model1sndPower();
 	model2sndPower();
 	sndBoth = crx && model1sndRunning();
+	extraSnd = dsbPower() | dsb2Power();
 	i8251Reset(&m2.uart);
 	// The board's own reset: the link's CTS low, the buffer RAM filled, the FIFOs emptied, the lines set,
 	// and the TGP halted until it has a program.
@@ -2294,6 +2371,11 @@ void model2Power(void) {
 		sharcReset(SHARC_BOOT_HOST);
 		sharcSetFlagInput(0, 1);
 		sharcSetFlagInput(1, 0);
+	}
+	if (tgpx4Board) {
+		// Halted until the i960 boots it (MAME's machine_reset), from address 0.
+		mb86235Power();
+		mb86235Reset();
 	}
 }
 
@@ -2375,6 +2457,12 @@ static OUT_OF_LINE int32_t tgpRunCycles(int32_t cycles) {
 		sharcRun(cycles);
 		running = RUN_NONE;
 		return runCycles - sharc.icount;
+	}
+	if (tgpx4Board) {
+		mb86235.icount = 0;
+		mb86235Run(cycles);
+		running = RUN_NONE;
+		return runCycles - mb86235.icount;
 	}
 	tgp.icount = cycles;
 	mb86233Run();
@@ -2577,6 +2665,12 @@ static void runSyncs(uint64_t now) {
 static void runEdges(uint64_t now) {
 	do {
 		int const level = (int) ((m2.edgeAt / M2_EDGE_UNITS) & 1);
+		if (extraSnd) {
+			// A digital sound board (last in MAME's order, as on Model 1) runs its part first, and takes the
+			// edge after the rest.
+			dsbRunTo(m2.edgeAt / M2_SUB_UNITS);  // (in the sound boards' units)
+			dsb2RunTo(m2.edgeAt / M2_SUB_UNITS);
+		}
 		m2.edgeAt += M2_EDGE_UNITS;
 		if (crx) {
 			model2sndEdge(level);
@@ -2586,6 +2680,10 @@ static void runEdges(uint64_t now) {
 		}
 		i8251Txc(&m2.uart, level);
 		i8251Rxc(&m2.uart, level);
+		if (extraSnd) {
+			dsbEdge(level);
+			dsb2Edge(level);
+		}
 	} while (batched && m2.edgeAt <= now);
 }
 
@@ -2737,7 +2835,13 @@ void model2NvramLoad(const uint8_t* data) {
 // ---- Save states: the board, then Model 1's I/O and sound boards, the picture, 2A-CRX's sound board and
 // the drive board, each part's size first
 
-enum { STATE_PARTS = 6 };
+// (and, for a set with a digital sound board, the two kinds of it: two more parts, so that the other sets'
+// states stay as they were)
+enum { STATE_PARTS = 8 };
+
+static unsigned stateParts(void) {
+	return extraSnd ? 8 : 6;
+}
 
 static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[0] = (uint32_t) sizeof(m2);
@@ -2746,12 +2850,18 @@ static void stateSizes(uint32_t sizes[STATE_PARTS]) {
 	sizes[3] = (uint32_t) model2VideoStateSize();
 	sizes[4] = crx ? (uint32_t) model2sndStateSize() : 0;
 	sizes[5] = (uint32_t) driveStateSize();
+	sizes[6] = dsbPresent() ? (uint32_t) dsbStateSize() : 0;
+	sizes[7] = dsb2Present() ? (uint32_t) dsb2StateSize() : 0;
 }
 
 size_t model2StateSize(void) {
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
-	return sizeof(sizes) + (size_t) sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] + sizes[5];
+	size_t total = stateParts() * sizeof(uint32_t);
+	for (unsigned i = 0; i < stateParts(); i++) {
+		total += sizes[i];
+	}
+	return total;
 }
 
 void model2StateSave(void* data) {
@@ -2759,8 +2869,8 @@ void model2StateSave(void* data) {
 	uint32_t sizes[STATE_PARTS];
 	stateSizes(sizes);
 	uint8_t* p = data;
-	memcpy(p, sizes, sizeof(sizes));
-	p += sizeof(sizes);
+	memcpy(p, sizes, stateParts() * sizeof(uint32_t));
+	p += stateParts() * sizeof(uint32_t);
 	memcpy(p, &m2, sizeof(m2));
 	p += sizes[0];
 	model1ioStateSave(p);
@@ -2774,6 +2884,16 @@ void model2StateSave(void* data) {
 	}
 	p += sizes[4];
 	driveStateSave(p);
+	p += sizes[5];
+	if (extraSnd) {
+		if (dsbPresent()) {
+			dsbStateSave(p);
+		}
+		p += sizes[6];
+		if (dsb2Present()) {
+			dsb2StateSave(p);
+		}
+	}
 }
 
 bool model2StateLoad(const void* data, size_t size) {
@@ -2784,11 +2904,11 @@ bool model2StateLoad(const void* data, size_t size) {
 		return false;
 	}
 	const uint8_t* p = data;
-	memcpy(saved, p, sizeof(saved));
-	if (memcmp(saved, sizes, sizeof(sizes))) {
+	memcpy(saved, p, stateParts() * sizeof(uint32_t));
+	if (memcmp(saved, sizes, stateParts() * sizeof(uint32_t))) {
 		return false;
 	}
-	p += sizeof(sizes);
+	p += stateParts() * sizeof(uint32_t);
 	memcpy(&m2, p, sizeof(m2));
 #ifdef ARQMDL_JIT
 	// The RAMs code runs from came back with the rest.
@@ -2808,6 +2928,16 @@ bool model2StateLoad(const void* data, size_t size) {
 	}
 	p += sizes[4];
 	driveStateLoad(p);
+	p += sizes[5];
+	if (extraSnd) {
+		if (dsbPresent()) {
+			dsbStateLoad(p);
+		}
+		p += sizes[6];
+		if (dsb2Present()) {
+			dsb2StateLoad(p);
+		}
+	}
 	// What isn't state: a slice's bookkeeping (none runs between frames).
 	running = RUN_NONE;
 	runCycles = 0;

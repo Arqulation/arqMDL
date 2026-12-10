@@ -20,7 +20,7 @@ add_subdirectory(arqulators)
 # (Arqulators' ZLIB::ZLIB); the I/O board's and the digital sound board's Z80s, the sound boards'
 # 68000s, Model 1's YM3438 and 2A-CRX's SCSP are Arqulators' (cpu/z80, cpu/m68k, snd/opn, snd/scsp).
 add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c
-	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/driveboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
+	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/dsb2.c src/driveboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c)
 # The i960's recompiler (src/cpu/i960/jit.h), laid out as arqGBA's, with backends for x86-64 and
 # AArch64; other hosts get src/cpu/i960/nojit.c, which leaves the board to the exact CPU. It runs Model 2
 # in the Balanced and Fast modes (mdlMode); ARQMDL_JIT=0 in the environment turns it off, and
@@ -106,6 +106,41 @@ if(ARQMDL_SHARCFUZZ)
 	target_link_libraries(sharcfuzz PRIVATE m)
 	target_compile_options(sharcfuzz PRIVATE -O3 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 	set_target_properties(sharcfuzz PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+
+# The Fujitsu MB86235 "TGPx4", Model 2C-CRX's geometry processor: a port of MAME's interpreter
+# (src/cpu/mb86235). mb86235test runs it on its own, on small programs whose results were worked out
+# from MAME's.
+add_executable(mb86235test tests/mb86235test.c)
+target_include_directories(mb86235test PRIVATE src/cpu/mb86235)
+target_link_libraries(mb86235test PRIVATE m)
+target_compile_options(mb86235test PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+add_test(NAME mb86235test COMMAND mb86235test)
+# mb86235fuzz checks it against MAME 0.289's own interpreter, in lockstep, on random code
+# (tools/mb86235fuzz.cpp). It compiles MAME's source, so it is built only when told where that is:
+#   cmake -DARQMDL_MB86235FUZZ=<MAME 0.289>/src/devices/cpu/mb86235
+set(ARQMDL_MB86235FUZZ "" CACHE PATH "MAME 0.289's src/devices/cpu/mb86235, to build mb86235fuzz against")
+if(ARQMDL_MB86235FUZZ)
+	enable_language(CXX)
+	file(READ tools/mb86235fuzz/functions MB86235FUZZ_FUNCTIONS)
+	string(STRIP "${MB86235FUZZ_FUNCTIONS}" MB86235FUZZ_FUNCTIONS)
+	set(MB86235FUZZ_DIR ${CMAKE_CURRENT_BINARY_DIR}/mb86235fuzz-mame)
+	file(MAKE_DIRECTORY ${MB86235FUZZ_DIR})
+	add_custom_command(OUTPUT ${MB86235FUZZ_DIR}/mb86235fuzz-mame.ipp
+		COMMAND awk -v "names=${MB86235FUZZ_FUNCTIONS}" -v "out=${MB86235FUZZ_DIR}/mb86235fuzz-mame.ipp"
+			-f ${CMAKE_CURRENT_SOURCE_DIR}/tools/mb86235fuzz/extract.awk ${ARQMDL_MB86235FUZZ}/mb86235.cpp
+		DEPENDS ${ARQMDL_MB86235FUZZ}/mb86235.cpp tools/mb86235fuzz/extract.awk tools/mb86235fuzz/functions
+		VERBATIM)
+	add_executable(mb86235fuzz tools/mb86235fuzz.cpp tools/mb86235fuzz-arq.c)
+	set_source_files_properties(tools/mb86235fuzz.cpp PROPERTIES
+		OBJECT_DEPENDS ${MB86235FUZZ_DIR}/mb86235fuzz-mame.ipp
+		INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/tools/mb86235fuzz;${ARQMDL_MB86235FUZZ};${MB86235FUZZ_DIR}"
+		COMPILE_OPTIONS "-std=c++20;-fno-strict-aliasing;-Wno-unused-parameter;-Wno-sign-compare")
+	set_source_files_properties(tools/mb86235fuzz-arq.c PROPERTIES
+		INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/mb86235)
+	target_link_libraries(mb86235fuzz PRIVATE m)
+	target_compile_options(mb86235fuzz PRIVATE -O3 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+	set_target_properties(mb86235fuzz PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 
 # The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its

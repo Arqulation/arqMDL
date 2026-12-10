@@ -47,7 +47,7 @@ static bool model1(void) {
 
 static bool model2(void) {
 	return mdlGame.set && (mdlGame.set->board == MDL_MODEL2O || mdlGame.set->board == MDL_MODEL2A ||
-		mdlGame.set->board == MDL_MODEL2B);
+		mdlGame.set->board == MDL_MODEL2B || mdlGame.set->board == MDL_MODEL2C);
 }
 
 // ---- What is kept with the power off

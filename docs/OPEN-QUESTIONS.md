@@ -358,6 +358,23 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   0xff when one is taken. Its own TxD goes nowhere, as in MAME.
 - **Panning 3**, which the Z80 never writes, plays silence here; MAME moves the update's later
   samples up in its place. What bit 7 of the volume does isn't known (MAME's note).
+- **On Model 2C-CRX** one set and its three clones carry the same board, listening in on the main
+  board's TxD to its sound board, as in MAME. Its sound there isn't yet compared with
+  MAME's.
+
+## The second digital sound board
+
+The DSB2 (`src/dsb2.c`), on one Model 2C-CRX set and its three clones: a 68000 listening in on the main
+board's TxD through its own i8251, and MPEG audio layer II out of its ROMs, as MAME 0.289's dsb2.cpp
+has it.
+
+- **Its clocks are MAME's guesses**, which nothing documents: the 68000 at 8 MHz and a level-2
+  interrupt at 1 kHz, held until taken. The i8251's RxRDY is level 1.
+- **The stream's FIFO** takes MAME's commands: start, end, play and stop, each with the player's
+  number in its low bit (MAME plays one stream). A window outside the ROM, or empty, isn't played
+  (MAME's guard). Volume and panning are MAME's defaults, which nothing writes.
+- **Not checked against MAME yet**: its samples. Its state test passes, and the main board's
+  picture is MAME's.
 
 ## The original Model 2 board
 
@@ -473,10 +490,39 @@ own i8251, and MPEG audio layer II out of its ROMs (`src/mpeg.c`, a port of MAME
   1200 of attract mode: five of the fifteen parents' pictures match pixel for pixel. Eight more show
   the same scene a frame or more apart (one, whose box behind a line of text is drawn every other
   frame, a frame out of step), and two show their attract mode where MAME stops on the coprocessor's
-  error screen.
+  error screen. The eighteen clones likewise: their parents' scenes, three where MAME shows that
+  error.
 - **One set's motion board** (MAME's rchase2_drive_board_r): port D answers each of four commands
   written to port E with a bit low, as MAME's stand-in does; the cabinet's own Z80 board and its
   CXD1095, which MAME runs connected to nothing, aren't run.
+
+## The 2C-CRX board
+
+- **Its FIFOs** are the TGP's (MAME's model2c_state::machine_start): 8 words each way; the MB86235
+  stalls on an empty FIFO in (the instruction runs again) and halts if it is still empty after a
+  sync, and halts when the FIFO out is still full after one, as the i960 does on its sides. MAME
+  holds the chip halted from reset and lets it go when the i960 ends the program's upload, without a
+  reset.
+- **Its program** is 64-bit words, which the i960 writes 32 bits at a time, low half first. Its
+  external bus has the buffer RAM at 0x400000 (mirrored to 0x7fffff) and the data ROM at 0x800000.
+- **Its map** is 2B's (texture RAM at 0x11000000, luma at 0x11400000, the coprocessor's status at
+  0x980014) with 2A's 8251 at 0x1c80000.
+- **Against MAME 0.289** (its libretro core on the test machine): all ten parents and eight clones show
+  MAME's picture at frame 600, or 1200, or the frame before it, to within 100 pixels, single texels
+  scattered over the polygons (rounding, as on 2B). Why most sets are a frame behind MAME's count
+  isn't known. MAME's run of one set stopped after frame 600, where its picture and ours match.
+
+## The MB86235
+
+- **MAME's interpreter**, function by function (`src/cpu/mb86235/mb86235.inc` lists what looks wrong
+  in it and is kept: FEA and FES keep only the exponent and OR the new one in; CFIB sets AU and AV
+  and never clears them; FMUL never clears MV or MU and sets MU on a zero result; NOT and NOP read
+  their unused second operand; branch conditions 14, 15 and IF are never true).
+- **Floats** are the host's single precision, with x86-64's NaNs put in by hand, so that the bits are
+  MAME's on any host. FLOG calls the C library's log, which may round a unit differently on ARM.
+- **Checked against MAME 0.289's interpreter** in lockstep, on random code (`tools/mb86235fuzz.cpp`):
+  25 million tests over eight seeds, and 7.8 million under UBSan, no differences. It found two, both
+  in which NaN comes out when both operands are NaNs (FMUL's and FADD's), now MAME's.
 
 ## The SHARC
 

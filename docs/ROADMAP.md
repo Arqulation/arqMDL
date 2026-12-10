@@ -54,7 +54,8 @@ Next, in this order:
   - 2A-CRX: the MB86234; sound from a 68000 at 11.3 MHz and an SCSP; a 315-5649 I/O chip;
   - 2B-CRX: an Analog Devices ADSP-21062 SHARC at 32 MHz (MAME runs it through its recompiler unless
     told not to);
-  - 2C-CRX: an MB86235 "TGPx4" at 20 MHz (also a recompiler in MAME).
+  - 2C-CRX: an MB86235 "TGPx4" at 20 MHz (MAME 0.289 builds its recompiler but runs its
+    interpreter).
 - **Video:** textured polygons over the System 24 tile layers, Model 1's timing.
 - **Also:** the 315-5881 decryption or 315-5838 decompression chip on some sets; link, drive and
   force-feedback boards.
@@ -135,8 +136,21 @@ Next, in this order (the original board and 2A first):
    show the same scene a frame or more apart, and two run their attract mode where MAME stops on the
    coprocessor's error screen (`docs/OPEN-QUESTIONS.md`); Fast's pictures are Exact's. On three of
    the Nova's middle cores (its A715s and an A710), Fast with the drawing and sound on threads of their
-   own: 0.96-1.56x real time on the four sets timed. The SHARC is an interpreter, which spends much of
-   its 32 MHz testing its FIFO's flags; the small cores haven't been timed.
+   own: 0.96-1.56x real time on the four sets timed; on its three A510s, 0.27-0.41x (a 2A set, by
+   the same measure, 0.66x). The SHARC is an interpreter, which spends much of its 32 MHz testing its
+   FIFO's flags. The eighteen clones show their parents' scenes, three of them on MAME's coprocessor
+   error screen where arqMDL runs on. The GPU renderer's pictures differ from the software renderer's
+   in 0-3% of their pixels, scattered rounding at the edges of texels, as on 2A.
+
+   2C-CRX runs, with the MB86235 (`src/cpu/mb86235`: MAME 0.289's interpreter in C, checked against
+   MAME's own source in lockstep on random code by `tools/mb86235fuzz.cpp`), its FIFOs as the TGP's,
+   its program's upload in 64-bit words, the map it shares with 2B, and the two digital sound boards
+   its sets carry: the Z80 one (`src/dsb.c`, Model 1's) and the 68000 one (`src/dsb2.c`). Against MAME
+   0.289, all ten parents and eight clones show MAME's picture at frame 600 or 1200 or the frame
+   before it, to within 100 scattered pixels (`docs/OPEN-QUESTIONS.md`); state tests pass, and Fast's
+   pictures are Exact's. On the Nova in Fast with the drawing and sound on threads, five sets timed:
+   1.01-1.40x real time on its three A510s and 4.0-5.5x on three middle cores. Unlike the SHARC, the
+   MB86235 halts while it waits on its FIFO, so its interpreter costs little.
 
 ## Model 3 (62 sets, 23 parents; MAME marks all of them not working)
 
@@ -157,7 +171,9 @@ Estimates from the clock rates, not measured yet:
 - Model 1 (measured, step 8): interpreters run it at full speed on an RK3566 handheld's A55 cores,
   using two of them; no recompiler is needed.
 - Model 2's original board and 2A (measured, step 5): full speed on the Nova's A510s in Fast with the
-  GPU renderer, and about full speed on the RK3566; 2B and 2C need their recompilers on both.
+  GPU renderer, and about full speed on the RK3566. 2C (measured): full speed on the Nova's A510s
+  with its interpreter. 2B: 0.27-0.41x there, so it needs the SHARC's idle loop skipped or a
+  recompiler.
 - Model 3 needs the PowerPC recompiler everywhere. Steps 1.0 and 1.5 look possible on the Pi 5;
   Step 2.x is unknown until measured.
 
