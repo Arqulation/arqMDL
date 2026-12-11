@@ -9,6 +9,9 @@
 #include "mdl.h"
 #include "model1io.h"
 #include "model3video.h"
+#include "model2snd.h"
+#include "dsb.h"
+#include "dsb2.h"
 #include "cpu/ppc/ppc.h"
 #include "crypt5881.h"
 #include "eeprom93c46.h"
@@ -36,6 +39,7 @@ static struct M3 {
 	// Time: the PowerPC's cycles. The field's line, and the cycle its line started at.
 	uint32_t line;
 	uint64_t lineStart;
+	uint64_t edges;  // the serial link's clock edges (1 MHz: its 500 kHz cycles' halves) since power-on
 	bool firstLine;  // MAME's scan timer starts at the line after the power-on's
 
 	// The interrupt controller (MAME's m_irq_state, m_irq_enable) and the 53C810's or the DMA's line.
@@ -710,7 +714,13 @@ static void sysWrite(unsigned offset, uint64_t data, uint64_t mask) {
 // ---- The sound board's serial link (its 8251) and MAME's stand-in for the sound board's interrupt
 
 static void uartTxd(int state) {
-	(void) state;  // no sound board yet
+	model2sndRxd(state);
+	dsbRxd(state);
+	dsb2Rxd(state);
+}
+
+void model3Rxd(int state) {
+	i8251WriteRxd(&m3.uart, state);
 }
 
 static void uartReady(int state) {
@@ -1135,6 +1145,28 @@ static void runTo(uint64_t target) {
 	}
 }
 
+// The serial link's clock (500 kHz, from the 16 MHz pixel clock): a line's 41 edges, each 1 us, with the
+// sound boards run up to it first (in their 80 MHz units). The PowerPC has run the whole line by then: what
+// it reads of the link is up to a line late (docs/OPEN-QUESTIONS.md).
+enum { EDGE_UNITS = 80, LINE_EDGES = M3_LINE_PIXELS / 16 };
+
+static void runEdges(void) {
+	for (int i = 0; i < LINE_EDGES; i++) {
+		int const level = (int) (m3.edges & 1);
+		uint64_t const at = ++m3.edges * EDGE_UNITS;
+		while (model2sndRunning() && model2sndTime() < at) {
+			model2sndStep();
+		}
+		dsbRunTo(at);
+		dsb2RunTo(at);
+		model2sndEdge(level);
+		i8251Txc(&m3.uart, level);
+		i8251Rxc(&m3.uart, level);
+		dsbEdge(level);
+		dsb2Edge(level);
+	}
+}
+
 // MAME's scan_timer_tick: at the vertical blank's line its interrupt, at every other line the two the
 // games time themselves by.
 static void scanTick(uint32_t line) {
@@ -1152,13 +1184,7 @@ void model3RunFrame(void) {
 		m3.firstLine = false;
 		uint64_t const end = m3.lineStart + lineCycles;
 		runTo(end);
-		// the serial link's clock (500 kHz): a line's 41 periods
-		for (int i = 0; i < M3_LINE_PIXELS / 16; i++) {
-			i8251Txc(&m3.uart, 1);
-			i8251Rxc(&m3.uart, 1);
-			i8251Txc(&m3.uart, 0);
-			i8251Rxc(&m3.uart, 0);
-		}
+		runEdges();
 		m3.lineStart = end;
 		m3.line = (m3.line + 1) % M3_LINES;
 	} while (m3.line != 0);
@@ -1216,6 +1242,9 @@ void model3Power(void) {
 	i8251WriteCts(&m3.uart, 0);
 	lsi53c810Power(&m3.scsi);
 	crypt5881Reset(&m3.crypt);
+	model2sndPower();  // the 68000 and two SCSPs (Model 2A-CRX's board with a second SCSP)
+	dsbPower();
+	dsb2Power();
 
 	// MAME's model3_init
 	m3.cromBank = 0x800000;
@@ -1237,18 +1266,63 @@ void model3NvramLoad(const uint8_t* data) {
 	ee93c46Load(&m3.eeprom, data + sizeof(m3.backup));
 }
 
+// A state: the board, then the sound board's and the digital sound board's (each its size first).
+static size_t soundSizes(uint32_t sizes[3]) {
+	sizes[0] = model2sndRunning() ? (uint32_t) model2sndStateSize() : 0;
+	sizes[1] = dsbPresent() ? (uint32_t) dsbStateSize() : 0;
+	sizes[2] = dsb2Present() ? (uint32_t) dsb2StateSize() : 0;
+	return 3 * sizeof(uint32_t) + (size_t) sizes[0] + sizes[1] + sizes[2];
+}
+
 size_t model3StateSize(void) {
-	return sizeof(m3);
+	uint32_t sizes[3];
+	return sizeof(m3) + soundSizes(sizes);
 }
 
 void model3StateSave(void* data) {
-	memcpy(data, &m3, sizeof(m3));
+	uint8_t* p = data;
+	uint32_t sizes[3];
+	soundSizes(sizes);
+	memcpy(p, &m3, sizeof(m3));
+	p += sizeof(m3);
+	memcpy(p, sizes, sizeof(sizes));
+	p += sizeof(sizes);
+	if (sizes[0]) {
+		model2sndStateSave(p);
+		p += sizes[0];
+	}
+	if (sizes[1]) {
+		dsbStateSave(p);
+		p += sizes[1];
+	}
+	if (sizes[2]) {
+		dsb2StateSave(p);
+	}
 }
 
 bool model3StateLoad(const void* data, size_t size) {
-	if (size < sizeof(m3)) {
+	const uint8_t* p = data;
+	uint32_t sizes[3], want[3];
+	size_t const total = sizeof(m3) + soundSizes(want);
+	if (size < total) {
 		return false;
 	}
-	memcpy(&m3, data, sizeof(m3));
+	memcpy(sizes, p + sizeof(m3), sizeof(sizes));
+	if (memcmp(sizes, want, sizeof(sizes)) != 0) {
+		return false;
+	}
+	memcpy(&m3, p, sizeof(m3));
+	p += sizeof(m3) + sizeof(sizes);
+	if (sizes[0]) {
+		model2sndStateLoad(p);
+		p += sizes[0];
+	}
+	if (sizes[1]) {
+		dsbStateLoad(p);
+		p += sizes[1];
+	}
+	if (sizes[2]) {
+		dsb2StateLoad(p);
+	}
 	return true;
 }

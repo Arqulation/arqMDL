@@ -432,11 +432,16 @@ void mdlRunFrame(void) {
 		applyPads();
 		model3RunFrame();
 		model3NvramSave(saveData);
+		sound = model2sndRunning() && !model3Stopped();
 	}
 	state.frames++;
 	if (sound) {
 		// The sound board's samples up to where its 68000 has got to.
 		unsigned const max = sizeof(mdlAudio) / sizeof(mdlAudio[0]) / 2;
+		if (model3()) {
+			mdlAudioCount = model2sndAudio(mdlAudio, max, MDL_AUDIO_RATE);
+			return;
+		}
 		if (model1sndRunning() && model2sndRunning()) {
 			// Both boards (one set's): the second's samples added to the first's, as MAME mixes its
 			// speakers (the rest of them come with the next frame's).

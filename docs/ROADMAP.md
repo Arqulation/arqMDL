@@ -172,10 +172,12 @@ the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or 
 2. **The board, to the BIOS's own screens** (done): the memory map, the MPC105 or MPC106 bridge, the
    53C810's DMA, the interrupt controller, the real-time clock and EEPROM, the inputs; the tile
    generator's layers and palette. A Step 1.0 set matches MAME's frames pixel for pixel through its
-   title; sets on every Step reach their own screens, apart from one Step 2.0 set that waits on a
-   JTAG check of the Real3D (MAME patches it out). The link sets wait for a network, as in MAME.
-3. **The sound board:** the 68000 and two of Arqulators' SCSPs, the MIDI link from the PowerPC, and
-   the DSB on the sets that have one.
+   title; sets on every Step reach their own screens, apart from a Step 2.0 and a Step 2.1 set (with
+   their clones) that wait on a JTAG check of the Real3D (MAME patches it out). The link sets wait for a network, as in MAME.
+3. **The sound board** (done): the 68000 and two of Arqulators' SCSPs (Model 2A-CRX's board,
+   `src/model2snd.c`, with its second SCSP), the MIDI link from the PowerPC, and the DSB or DSB2 on the
+   sets that have one. The sets that play in their first 30 seconds follow MAME's loudness from the
+   same half-second.
 4. **The Real3D Pro-1000:** its display lists, matrices, textures and polygons, from MAME's driver
    and Supermodel's behaviour; drawn in software first, then on the GPU as Model 2 is.
 5. **Protection and checks:** the 315-5881 (`src/crypt5881.c`), the Real3D's JTAG check.

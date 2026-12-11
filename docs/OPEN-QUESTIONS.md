@@ -639,15 +639,25 @@ ported from its devices. Where it differs, or stops short:
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.
-- **No sound board yet:** the PowerPC's bytes to the MIDI link are counted and dropped, and the
-  sound interrupt is the UART's 1 ms timer alone.
+- **The sound board** is Model 2A-CRX's (`src/model2snd.c`) with the second SCSP and its RAM at
+  0x200000 and 0x300000, as MAME's `model3_snd` map has them; the second SCSP's sound is added to the
+  first's at 1, as MAME mixes them, and its interrupt and MIDI port go nowhere, as in MAME. The PowerPC's
+  sound interrupt is still MAME's stand-in, a 1 ms tick while the 8251's control word has bit 5 set.
+- **The serial link's timing:** its 500 kHz clock gives 41 edges a line (it was 82 before the sound board
+  came, twice the rate). The PowerPC runs a whole line, then the sound boards run up to each of that
+  line's edges in turn, so what the PowerPC reads of the 8251 is up to a line (41 us) late. MAME syncs
+  its CPUs at 600 Hz on Step 1.0 and at its default elsewhere, coarser still; a MIDI byte takes 320 us.
+  Over the first 30 seconds of the sets that play then, the sound's loudness follows MAME's,
+  starting in the same half-second.
 - **The Real3D draws nothing yet:** its display lists, textures and DMA are taken in and counted;
   the picture is the tile layers alone, drawn as MAME's `screen_update` does.
-- **The Real3D's JTAG chain** answers with each ASIC's ID, as MAME's does, and nothing more. One
-  Step 2.0 set then checks the chain further (an instruction, 255 data shifts, a 32-bit result it
+- **The Real3D's JTAG chain** answers with each ASIC's ID, as MAME's does, and nothing more. A
+  Step 2.0 set and a Step 2.1 set, with their clones, then check the chain further (an instruction, 255 data shifts, a 32-bit result it
   waits to see as 0x04000000) and retries for ever; MAME patches those calls out of its ROM. The chain
   behind the IDs is undocumented.
-- **The link sets** wait on their network screens, as they do in MAME, with no other cabinet.
+- **The link sets** wait on their network screens, as they do in MAME, with no other cabinet. One
+  Step 2.1 set stops on a cabinet network error that MAME patches out of its ROM (with the attract's
+  sound behind it); here it stays there, silent.
 - **The tile generator's row scroll** reads its table at 0xf6000 as little-endian halfwords, the
   way MAME's driver addresses it; whether the board swaps them in pairs as it does the tile words is
   unchecked until a set scrolls its rows.

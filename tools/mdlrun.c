@@ -449,10 +449,12 @@ int main(int argc, char** argv) {
 				(unsigned long long) m->instructions, m->pc, model3Stopped() ? " (checkstopped)" : "",
 				(unsigned long long) m->unmapped, m->unmappedAt);
 			printf("Real3D: %llu display lists, %llu textures, %llu words by DMA (none drawn yet); 53C810: %llu "
-				"unknown (last %08x); %llu bytes to the sound board (none yet); %llu comm board accesses\n",
+				"unknown (last %08x); %llu bytes to the sound board, its 68000 %llu instructions; %llu comm board "
+				"accesses\n",
 				(unsigned long long) m->displayLists, (unsigned long long) m->textureUploads,
 				(unsigned long long) m->dmaWords, (unsigned long long) m->scsiUnknown, m->scsiUnknownAt,
-				(unsigned long long) m->uartBytes, (unsigned long long) m->commAccesses);
+				(unsigned long long) m->uartBytes, (unsigned long long) model2sndInstructions,
+				(unsigned long long) m->commAccesses);
 		}
 		const struct Model1Counts* c = &model1Counts;
 		if (!model2Active && !model3Active) {

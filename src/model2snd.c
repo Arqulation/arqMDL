@@ -6,6 +6,7 @@
 #include "mdl.h"
 #include "model1.h"
 #include "model2.h"
+#include "model3.h"
 #include "resample.h"
 
 #include "m68k.h"
@@ -60,13 +61,19 @@ static bool running;
 static FILE* traceFile;
 uint64_t model2sndInstructions;
 
+// Model 3's board: a second SCSP with its own 512 KB of RAM (0x200000, its registers at 0x300000), its
+// sound added to the first's; its interrupt and MIDI port go nowhere. Kept apart from snd so that Model 2's
+// states keep their size.
+static struct Scsp scsp2;
+static bool two;
+
 // ---- The SCSP
 
 static void midiOut(uint8_t byte);
 
 #define SCSP_NAME(x) m2Scsp##x
-#define SCSP_SOUND_IRQ(y, level) (snd.irq = (uint8_t) (level))
-#define SCSP_MIDI_OUT(y, byte) midiOut(byte)
+#define SCSP_SOUND_IRQ(y, level) ((y) == &snd.scsp ? (void) (snd.irq = (uint8_t) (level)) : (void) 0)
+#define SCSP_MIDI_OUT(y, byte) ((y) == &snd.scsp ? midiOut(byte) : (void) 0)
 // The sets select the 18-bit DAC: its samples at the 16-bit level, as MAME's SCSP has them (Mednafen's
 // shift left two would make them four times as loud, and wrap past a quarter of full scale).
 #define SCSP_DAC18_SHIFT 0
@@ -76,11 +83,17 @@ static void sampleTo(uint64_t clock) {
 	while (snd.sampleAt <= clock) {
 		int16_t o[2];
 		m2ScspSample(&snd.scsp, o);
+		int32_t l = o[0], r = o[1];
+		if (two) {
+			m2ScspSample(&scsp2, o);  // (MAME mixes the two at 1 each)
+			l += o[0];
+			r += o[1];
+		}
 		snd.sampleAt += SAMPLE_CLOCKS;
 		snd.samples++;
 		// Each sample's length in units times the output's rate, rounded so that their sum stays exact.
 		uint64_t const total = snd.samples * M1_UNIT_HZ * snd.outRate / SAMPLE_RATE;
-		resamplePush(&snd.out, o[0], o[1], total - snd.outPushed);
+		resamplePush(&snd.out, l, r, total - snd.outPushed);
 		snd.outPushed = total;
 	}
 }
@@ -135,7 +148,11 @@ static void midiOut(uint8_t byte) {
 static void txLine(uint8_t state) {
 	if (state != snd.txLine) {
 		snd.txLine = state;
-		model2Rxd(state);
+		if (model3Active) {
+			model3Rxd(state);
+		} else {
+			model2Rxd(state);
+		}
 	}
 }
 
@@ -194,7 +211,7 @@ void model2sndRxd(int state) {
 	snd.rxLine = (uint8_t) (state != 0);
 }
 
-// ---- The 68000's bus (MAME's model2_snd map)
+// ---- The 68000's bus (MAME's model2_snd map, and model3_snd's with the second SCSP)
 
 // The program's and samples' regions are in the 68000's own byte order.
 static inline uint16_t regionWord(const uint8_t* r, uint32_t size, uint32_t a) {
@@ -215,6 +232,18 @@ static uint16_t busRead(unsigned upper, unsigned lower, uint32_t a) {
 			return (uint16_t) v;
 		}
 		m2ScspRw(&snd.scsp, a | (lower ? 1 : 0), &v, 1, false);
+		return (uint16_t) (upper ? v << 8 : v);
+	}
+	if (two && ((a >= 0x200000 && a < 0x280000) || (a >= 0x300000 && a < 0x301000))) {
+		snd.clock += SCSP_WAIT;
+		sampleTo(snd.clock);
+		uint32_t v = 0;
+		a -= 0x200000;
+		if (upper && lower) {
+			m2ScspRw(&scsp2, a, &v, 2, false);
+			return (uint16_t) v;
+		}
+		m2ScspRw(&scsp2, a | (lower ? 1 : 0), &v, 1, false);
 		return (uint16_t) (upper ? v << 8 : v);
 	}
 	if (a >= 0x600000 && a < 0x680000) {
@@ -251,6 +280,19 @@ static void busWrite(unsigned upper, unsigned lower, uint32_t a, uint16_t data) 
 		} else {
 			uint32_t v = upper ? data >> 8 : data & 0xff;
 			m2ScspRw(&snd.scsp, a | (lower ? 1 : 0), &v, 1, true);
+		}
+		return;
+	}
+	if (two && ((a >= 0x200000 && a < 0x280000) || (a >= 0x300000 && a < 0x301000))) {
+		snd.clock += SCSP_WAIT;
+		sampleTo(snd.clock);
+		a -= 0x200000;
+		if (upper && lower) {
+			uint32_t v = data;
+			m2ScspRw(&scsp2, a, &v, 2, true);
+		} else {
+			uint32_t v = upper ? data >> 8 : data & 0xff;
+			m2ScspRw(&scsp2, a | (lower ? 1 : 0), &v, 1, true);
 		}
 		return;
 	}
@@ -295,7 +337,9 @@ uint64_t model2sndTime(void) {
 }
 
 void model2sndStep(void) {
-	model1SyncEvents(model2sndTime());
+	if (!two) {
+		model1SyncEvents(model2sndTime());  // (Model 3's board runs it up to each edge of the link instead)
+	}
 	sampleTo(snd.clock);
 	if (snd.irq > m68k.r.i) {
 		m68kInterrupt(Vector_Level1 - 1 + snd.irq, snd.irq);
@@ -327,6 +371,11 @@ bool model2sndPower(void) {
 	snd.bank4 = 0x200000;
 	snd.bank5 = 0x600000;
 	m2ScspReset(&snd.scsp, true);
+	two = model3Active;
+	memset(&scsp2, 0, sizeof(scsp2));
+	if (two) {
+		m2ScspReset(&scsp2, true);
+	}
 	running = rom && romSize >= 16;
 	if (running) {
 		// MAME's reset_model2_scsp: the program's vectors copied into the RAM, where the 68000 starts.
@@ -344,7 +393,7 @@ bool model2sndPower(void) {
 }
 
 size_t model2sndStateSize(void) {
-	return sizeof(snd);
+	return sizeof(snd) + (two ? sizeof(scsp2) : 0);
 }
 
 void model2sndStateSave(void* data) {
@@ -354,10 +403,20 @@ void model2sndStateSave(void* data) {
 	snd.scsp.DSP.MPROG_Dirty = true;
 	memset(snd.scsp.DspOps, 0, sizeof(snd.scsp.DspOps));
 	memcpy(data, &snd, sizeof(snd));
+	if (two) {
+		scsp2.QuietSlots = 0;
+		scsp2.DSP.MPROG_Dirty = true;
+		memset(scsp2.DspOps, 0, sizeof(scsp2.DspOps));
+		memcpy((uint8_t*) data + sizeof(snd), &scsp2, sizeof(scsp2));
+	}
 }
 
 void model2sndStateLoad(const void* data) {
 	memcpy(&snd, data, sizeof(snd));
 	m68kLoaded();
 	m2ScspLoaded(&snd.scsp);
+	if (two) {
+		memcpy(&scsp2, (const uint8_t*) data + sizeof(snd), sizeof(scsp2));
+		m2ScspLoaded(&scsp2);
+	}
 }
