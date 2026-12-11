@@ -366,6 +366,30 @@ static void tlb(void) {
 	CHECK("icmp", cpu.icmp, 0x80000000 | 0x123 << 7);
 	CHECK("itlb", cpu.itlb[6][0].rpa, 0x00600002);
 
+	// EA 0x30005000 and 0x30025000 share a set (EA bits 15-19) and an API (bits 4-9): the entry for
+	// the first mustn't answer for the second, which differs in bits 10-14
+	start("DTLB pages that share a set and an API", PPC_MSR_DR);
+	handlers();
+	cpu.sdr1 = HTAB;
+	cpu.sr[3] = 0x00000123;
+	wr32(pteg(0x123 ^ 0x05), 0x80000000 | 0x123 << 7);
+	wr32(pteg(0x123 ^ 0x05) + 4, 0x00500002);
+	wr32(pteg(0x123 ^ 0x25), 0x80000000 | 0x123 << 7);
+	wr32(pteg(0x123 ^ 0x25) + 4, 0x00700002);
+	wr32(0x500000, 0x11111111);
+	wr32(0x700000, 0x77777777);
+	PUT(CODE, LIS(3, 0x3000), LWZ(6, 0x5000, 3), LIS(3, 0x3002), LWZ(7, 0x5000, 3), SELF);
+	run(1000);
+	CHECK("r6", cpu.gpr[6], 0x11111111);
+	CHECK("r7", cpu.gpr[7], 0x77777777);
+	CHECK("dmiss", cpu.dmiss, 0x30025000);
+
+	start("mtspr to the time base's read-only number", 0);
+	PUT(CODE, LI(3, 0), MTSPR(268, 3), LI(4, 5), SELF);
+	run(100);
+	CHECK("pc", cpu.pc, CODE + 12);
+	CHECK("r4", cpu.gpr[4], 5);
+
 	start("tlbie", PPC_MSR_DR);
 	handlers();
 	cpu.sdr1 = HTAB;

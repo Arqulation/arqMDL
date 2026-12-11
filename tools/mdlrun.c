@@ -38,6 +38,7 @@
 #include "mdl.h"
 #include "model1.h"
 #include "model2.h"
+#include "model3.h"
 #include "model1io.h"
 #include "model1snd.h"
 #include "model2snd.h"
@@ -395,6 +396,7 @@ int main(int argc, char** argv) {
 		if (f == traceStart) {
 			model1Trace(trace);
 			model2Trace(trace);
+			model3Trace(trace);
 			model1ioTrace(ioTrace);
 			model1TraceTgp(tgpTrace);
 			model2TraceTgp(tgpTrace);
@@ -441,8 +443,19 @@ int main(int argc, char** argv) {
 				printf("i960 stopped: %s\n", c->fatalText);
 			}
 		}
+		if (model3Active) {
+			const struct Model3Counts* m = &model3Counts;
+			printf("PowerPC: %llu instructions, at %08x%s; %llu unmapped accesses (last %08x)\n",
+				(unsigned long long) m->instructions, m->pc, model3Stopped() ? " (checkstopped)" : "",
+				(unsigned long long) m->unmapped, m->unmappedAt);
+			printf("Real3D: %llu display lists, %llu textures, %llu words by DMA (none drawn yet); 53C810: %llu "
+				"unknown (last %08x); %llu bytes to the sound board (none yet); %llu comm board accesses\n",
+				(unsigned long long) m->displayLists, (unsigned long long) m->textureUploads,
+				(unsigned long long) m->dmaWords, (unsigned long long) m->scsiUnknown, m->scsiUnknownAt,
+				(unsigned long long) m->uartBytes, (unsigned long long) m->commAccesses);
+		}
 		const struct Model1Counts* c = &model1Counts;
-		if (!model2Active) {
+		if (!model2Active && !model3Active) {
 		printf("V60: %llu instructions, at %08x; coprocessor FIFO: %llu empty reads, %llu full writes; %llu bytes "
 			"to the sound board\n", (unsigned long long) c->instructions, c->pc, (unsigned long long) c->fifoEmptyReads,
 			(unsigned long long) c->fifoFullWrites, (unsigned long long) c->soundBytes);
@@ -474,6 +487,7 @@ int main(int argc, char** argv) {
 	}
 	model1Trace(NULL);
 	model2Trace(NULL);
+	model3Trace(NULL);
 	model1ioTrace(NULL);
 	model1TraceTgp(NULL);
 	model2TraceTgp(NULL);

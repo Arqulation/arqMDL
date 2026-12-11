@@ -7,6 +7,7 @@
 
 #include "model1.h"
 #include "model2.h"
+#include "model3.h"
 #include "model1io.h"
 #include "model1snd.h"
 #include "model2snd.h"
@@ -50,17 +51,21 @@ static bool model2(void) {
 		mdlGame.set->board == MDL_MODEL2B || mdlGame.set->board == MDL_MODEL2C);
 }
 
+static bool model3(void) {
+	return mdlGame.set && mdlGame.set->board >= MDL_MODEL3_10 && mdlGame.set->board <= MDL_MODEL3_21;
+}
+
 // ---- What is kept with the power off
 
-static uint8_t saveData[M1_NVRAM_BYTES];
+static uint8_t saveData[M1_NVRAM_BYTES > M3_NVRAM_BYTES ? M1_NVRAM_BYTES : M3_NVRAM_BYTES];
 static bool saveIn;  // saveData goes into the board before the next frame
 
 size_t mdlSaveSize(void) {
-	return model1() ? sizeof(saveData) : model2() ? M2_NVRAM_BYTES : 0;
+	return model1() ? M1_NVRAM_BYTES : model2() ? M2_NVRAM_BYTES : model3() ? M3_NVRAM_BYTES : 0;
 }
 
 uint8_t* mdlSaveData(void) {
-	return model1() || model2() ? saveData : NULL;
+	return model1() || model2() || model3() ? saveData : NULL;
 }
 
 // ---- Controls
@@ -147,6 +152,7 @@ static void bindControls(void) {
 			[MDL_CTL_DOWN2] = {MDL_PAD_B, "Right Stick Down"},
 			[MDL_CTL_LEFT2] = {MDL_PAD_Y, "Right Stick Left"},
 			[MDL_CTL_RIGHT2] = {MDL_PAD_A, "Right Stick Right"},
+			[MDL_CTL_PADDLE_V] = {MDL_PAD_RSTICK_Y, "Paddle Up/Down"},
 		};
 		if (c[i].kind == MDL_CTL_BUTTON || c[i].kind == MDL_CTL_PEDAL3) {
 			continue;
@@ -224,7 +230,7 @@ static void applyPads(void) {
 			continue;
 		}
 		struct MdlPad const* pad = &mdlPads[b->pad];
-		if (b->id == MDL_PAD_RSTICK_X || b->id == MDL_PAD_RSTICK_Y) {
+		if (i >= set->controls && (b->id == MDL_PAD_RSTICK_X || b->id == MDL_PAD_RSTICK_Y)) {
 			// The headset's (after the set's controls: no entry in c).
 			bool const x = b->id == MDL_PAD_RSTICK_X;
 			model1Headset[x ? 0 : 1] = analogValue(&headsetAxis, x ? pad->rx : pad->ry);
@@ -257,6 +263,11 @@ static void applyPads(void) {
 			*analogInput(in, c[i].input) = analogValue(&c[i], v);
 			continue;
 		}
+		case MDL_PAD_RSTICK_X:
+		case MDL_PAD_RSTICK_Y:
+			// A control on the right stick (a vertical paddle).
+			*analogInput(in, c[i].input) = analogValue(&c[i], b->id == MDL_PAD_RSTICK_X ? pad->rx : pad->ry);
+			continue;
 		case MDL_PAD_L2:
 		case MDL_PAD_R2:
 			if (c[i].kind == MDL_CTL_PEDAL || c[i].kind == MDL_CTL_PEDAL2) {
@@ -345,14 +356,14 @@ bool mdlLoad(const char* path, char* problem, size_t size) {
 void mdlThreads(bool on) {
 	if (model1()) {
 		model1SetDrawing(on ? M1_DRAW_LINES : 0, on);
-	} else {
+	} else if (model2()) {
 		model2SetDrawing(on ? M2_DRAW_LINES : 0, on);
 	}
 	model1sndThread(on);
 }
 
 bool mdlScene(struct Model2Scene* scene) {
-	if (model1()) {
+	if (!model2()) {
 		return false;
 	}
 	model2SetScene(scene);
@@ -377,11 +388,18 @@ void mdlPower(void) {
 	mdlAudioCount = 0;
 	drivePower(M2_UNIT_HZ);  // (none on Model 1: this only clears it)
 	if (model1()) {
+		model3Active = false;
 		model1Power();
 		saveIn = true;
 	} else if (model2()) {
+		model3Active = false;
 		model2Power();
 		model2NvramSave(saveData);
+		saveIn = true;
+	} else if (model3()) {
+		model2Active = false;
+		model3Power();
+		model3NvramSave(saveData);
 		saveIn = true;
 	}
 }
@@ -406,6 +424,14 @@ void mdlRunFrame(void) {
 		model2RunFrame();
 		model2NvramSave(saveData);
 		sound = (model1sndRunning() || model2sndRunning()) && !model2Stopped();
+	} else if (model3()) {
+		if (saveIn) {
+			model3NvramLoad(saveData);
+			saveIn = false;
+		}
+		applyPads();
+		model3RunFrame();
+		model3NvramSave(saveData);
 	}
 	state.frames++;
 	if (sound) {
@@ -434,7 +460,8 @@ void mdlRunFrame(void) {
 }
 
 size_t mdlStateSize(void) {
-	return sizeof(struct StateHeader) + sizeof(state) + (model1() ? model1StateSize() : model2() ? model2StateSize() : 0);
+	return sizeof(struct StateHeader) + sizeof(state) + (model1() ? model1StateSize() : model2() ? model2StateSize() :
+		model3() ? model3StateSize() : 0);
 }
 
 void mdlStateSave(void* data) {
@@ -451,6 +478,8 @@ void mdlStateSave(void* data) {
 		model1StateSave(p + sizeof(header) + sizeof(state));
 	} else if (model2()) {
 		model2StateSave(p + sizeof(header) + sizeof(state));
+	} else if (model3()) {
+		model3StateSave(p + sizeof(header) + sizeof(state));
 	}
 }
 
@@ -469,6 +498,9 @@ bool mdlStateLoad(const void* data, size_t size) {
 		return false;
 	}
 	if (model2() && !model2StateLoad(p + sizeof(state), size - sizeof(header) - sizeof(state))) {
+		return false;
+	}
+	if (model3() && !model3StateLoad(p + sizeof(state), size - sizeof(header) - sizeof(state))) {
 		return false;
 	}
 	memcpy(&state, p, sizeof(state));

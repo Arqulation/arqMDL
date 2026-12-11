@@ -276,9 +276,10 @@ static uint32_t ppc_translate(uint32_t ea, int kind) {
 	struct PPCTlb *const tlb = kind == PPC_IFETCH ? ppc.itlb[set] : ppc.dtlb[set];
 	uint8_t *const lru = kind == PPC_IFETCH ? &ppc.itlbLru[set] : &ppc.dtlbLru[set];
 	unsigned way;
-	if (tlb[0].tag == tag) {
+	uint32_t const page = ea >> 17 & 31;
+	if (tlb[0].tag == tag && tlb[0].page == page) {
 		way = 0;
-	} else if (tlb[1].tag == tag) {
+	} else if (tlb[1].tag == tag && tlb[1].page == page) {
 		way = 1;
 	} else {
 		way = *lru;
@@ -327,6 +328,7 @@ static void ppc_tlbLoad(struct PPCTlb (*tlb)[2], uint8_t *lru, uint32_t ea, uint
 	unsigned const set = ea >> 12 & 31;
 	unsigned const way = ppc.srr1 >> 17 & 1;
 	tlb[set][way].tag = (cmp & 0xffffff80) | (ea >> 22 & 0x3f);
+	tlb[set][way].page = ea >> 17 & 31;
 	tlb[set][way].rpa = ppc.rpa & ~0x100u;   // no R bit in the TLB
 	lru[set] = (uint8_t) (way ^ 1);
 	ppc.fetchValid = false;
@@ -554,6 +556,8 @@ static void ppc_mtspr(unsigned spr, uint32_t v) {
 	case 1008: ppc.hid0 = v; return;
 	case 1010: ppc.iabr = v; return;
 	case 978: case 979: case 1009: return;   // read-only: HASH1, HASH2, HID1
+	case 268: case 269: return;   // the time base's read-only numbers (mftb's): Step 2's BIOS writes TBL
+	                              // through 268, so the 603e can't trap on it (docs/OPEN-QUESTIONS.md)
 	}
 	PPC_LOG("ppc: mtspr %u, %08x at %08x\n", spr, v, ppc.pc);
 	ppc_illegal();

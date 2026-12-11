@@ -18,6 +18,10 @@ enum MdlBoard {
 	MDL_MODEL2A,  // Model 2A-CRX
 	MDL_MODEL2B,  // Model 2B-CRX
 	MDL_MODEL2C,  // Model 2C-CRX
+	MDL_MODEL3_10,  // Model 3 Step 1.0
+	MDL_MODEL3_15,  // Model 3 Step 1.5
+	MDL_MODEL3_20,  // Model 3 Step 2.0
+	MDL_MODEL3_21,  // Model 3 Step 2.1
 };
 
 // What a set's board has beside the board itself.
@@ -32,7 +36,13 @@ enum {
 	MDL_SERIAL_GUNS = 1 << 7,   // light guns, read through the 315-5649's second serial channel
 	MDL_DRIVE_ECHO = 1 << 8,    // a cabinet's motion board on ports D and E, as MAME stands in for it
 	MDL_DSB2 = 1 << 9,          // the second digital sound board (a 68000 and MPEG audio)
+	MDL_M3_SCSI_C0 = 1 << 10,     // Model 3: the 53C810 at 0xc0000000
+	MDL_M3_SCSI_C1 = 1 << 11,     // at 0xc1000000
+	MDL_M3_SCSI_F9 = 1 << 12,     // at 0xf9000000
+	MDL_M3_MPC106 = 1 << 13,      // a Step 1.5 board with the MPC106 (not the MPC105)
+	MDL_M3_OLD_REAL3D = 1 << 14,  // a Step 2.x board whose Real3D gives Step 1.x's PCI ID
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
+	MDL_M3_ROM_BANK2 = 1 << 16,   // a second bank of the CROMs at 0xc3000000
 };
 
 enum MdlStepOp {
@@ -72,6 +82,7 @@ enum MdlControlKind {
 	MDL_CTL_GUN_X, MDL_CTL_GUN_Y,          // a light gun's axes, on the board's gun input `input`
 	MDL_CTL_GEAR_DOWN, MDL_CTL_GEAR_UP,    // a gearbox (MAME's gear buttons), on bits `bit` to `bit` + 2
 	MDL_CTL_UP2, MDL_CTL_DOWN2, MDL_CTL_LEFT2, MDL_CTL_RIGHT2,  // twin sticks' right one
+	MDL_CTL_PADDLE_V,  // a paddle's up and down (on the right stick)
 };
 // Where an analog control is read when it isn't one of the eight analog inputs: an R360 cabinet's
 // throttle, or a whole digital port (MDL_INPUT_DIGITAL plus the port).
@@ -91,7 +102,7 @@ struct MdlSet {
 	uint32_t name;    // the CRC-32 of the set's name, in lower case
 	uint32_t parent;  // the same of its parent's, 0 for none
 	uint8_t board;
-	uint16_t features;
+	uint32_t features;
 	uint16_t first, count;  // its steps
 	// What the I/O board's inputs read with nothing pressed or moved, as MAME 0.289 has them: its three
 	// digital ports and its eight analog ones (0xff where the set's cabinet has none).

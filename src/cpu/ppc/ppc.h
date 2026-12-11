@@ -37,6 +37,8 @@ enum { PPC_PVR_603E = 0x00060103, PPC_PVR_603R = 0x00071202 };
 struct PPCTlb {
 	uint32_t tag;   // valid (0x80000000), the VSID (bits 1-24) and the API (bits 26-31), as ICMP and DCMP
 	uint32_t rpa;   // the RPA register's format: RPN, R, C, WIMG, PP
+	uint32_t page;  // EA bits 10-14: with the API and the set, the whole page index, which the entry
+	                // must match too or pages 128 KB apart in one segment alias
 };
 
 struct PPC {

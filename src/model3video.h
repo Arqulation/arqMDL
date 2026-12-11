@@ -1,0 +1,42 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// Model 3's picture: the tile generator's four 2D layers over and under the Real3D's 3D, as MAME 0.289's
+// model3_v.cpp draws them (BSD-3-Clause; see LICENSES/BSD-3-Clause-MAME.txt). The Real3D's memory is
+// here too; its drawing isn't yet (docs/ROADMAP.md).
+
+#ifndef ARQ_MDL_MODEL3VIDEO_H
+#define ARQ_MDL_MODEL3VIDEO_H
+
+#include <stdint.h>
+
+// The tile generator's memory as the PowerPC sees it (big-endian bytes): its character RAM (whose
+// last 32 KB hold the row scrolls and row masks), the tile maps, the palette and its registers. Its
+// words are little-endian ones in that order (the chip's own), as MAME's reads of them have it.
+struct M3Tilegen {
+	uint8_t charRam[0x100000];
+	uint8_t tileRam[0x8000];
+	uint8_t palette[0x20000];
+	uint64_t reg0;
+	uint32_t layerPriority;   // the 16 bits at 0xf1180020: each layer's depth (0x10 << layer: 4-bit) and
+	                          // whether it is above the 3D (1 << layer)
+	uint32_t modulate1, modulate2;
+	uint64_t layerScroll[2];  // the four layers' enable and scroll, as written
+};
+
+// The Real3D's memory, its words stored as MAME stores them (byte-reversed from the bus).
+struct M3Real3D {
+	uint32_t displayList[0x100000 / 4];
+	uint32_t culling[0x400000 / 4];
+	uint32_t polygon[0x400000 / 4];
+	uint32_t textureFifo[0x100000 / 4];
+	uint32_t textureFifoPos;
+	uint64_t status;     // the status register, which changes at each read
+	uint32_t frames;     // display lists ended
+};
+
+// Draws the field into out (496x384, XRGB8888).
+void model3VideoDraw(const struct M3Tilegen* t, uint32_t* out);
+
+#endif

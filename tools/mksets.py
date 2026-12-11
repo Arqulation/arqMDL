@@ -37,7 +37,13 @@ DRIVERS = [
 	("src/mame/sega/model2.cpp", "MDL_MODEL2A", r"model2a(_\w+)?_state"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2B", r"model2b(_\w+)?_state"),
 	("src/mame/sega/model2.cpp", "MDL_MODEL2C", r"model2c(_\w+)?_state"),
+	# Model 3's steps, told apart by the machine configuration's reset (Driver.board_of)
+	("src/mame/sega/model3.cpp", "MDL_MODEL3", r"model3_state"),
 ]
+
+# Model 3's steps, by the MACHINE_RESET override its configuration names.
+MODEL3_STEPS = {"model3_10": "MDL_MODEL3_10", "model3_15": "MDL_MODEL3_15", "model3_20": "MDL_MODEL3_20",
+	"model3_21": "MDL_MODEL3_21"}
 
 # Header files whose #define'd region names the drivers use.
 HEADERS = ["src/mame/shared/segam1audio.h"]
@@ -82,13 +88,14 @@ CONTROLS = [
 	(r"IPT_AD_STICK_X", "MDL_CTL_STICK_X"),
 	(r"IPT_AD_STICK_Y", "MDL_CTL_STICK_Y"),
 	(r"IPT_PADDLE", "MDL_CTL_PADDLE"),
+	(r"IPT_PADDLE_V", "MDL_CTL_PADDLE_V"),
 	(r"IPT_PEDAL", "MDL_CTL_PEDAL"),
 	(r"IPT_PEDAL2", "MDL_CTL_PEDAL2"),
 	(r"IPT_PEDAL3", "MDL_CTL_PEDAL3"),
 	(r"IPT_LIGHTGUN_X", "MDL_CTL_GUN_X"),
 	(r"IPT_LIGHTGUN_Y", "MDL_CTL_GUN_Y"),
 ]
-ANALOG_CONTROLS = ("MDL_CTL_STICK_X", "MDL_CTL_STICK_Y", "MDL_CTL_PADDLE", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2", "MDL_CTL_PEDAL3",
+ANALOG_CONTROLS = ("MDL_CTL_STICK_X", "MDL_CTL_STICK_Y", "MDL_CTL_PADDLE", "MDL_CTL_PADDLE_V", "MDL_CTL_PEDAL", "MDL_CTL_PEDAL2", "MDL_CTL_PEDAL3",
 	"MDL_CTL_GUN_X", "MDL_CTL_GUN_Y")
 # The light guns' ports, in the order of MAME's m_lightgun_ports (Model 2's, and the second I/O board's).
 GUNS = ("P1_Y", "P1_X", "P2_Y", "P2_X")
@@ -253,7 +260,50 @@ class Driver:
 		self.games = []
 		for m in re.finditer(r"^GAMEL?\s*\((.*)\)\s*$", self.text, re.M):
 			a = split_args(m.group(1))
-			self.games.append({"name": a[1], "parent": a[2], "machine": a[3], "input": a[4], "class": a[5], "flags": a[10]})
+			self.games.append({"name": a[1], "parent": a[2], "machine": a[3], "input": a[4], "class": a[5], "init": a[6],
+				"flags": a[10]})
+		self.inits = {}
+		for m in re.finditer(r"void\s+\w+::(init_\w+)\(\s*\)\s*\{", self.text):
+			depth, j = 1, m.end()
+			while depth:
+				depth += {"{": 1, "}": -1}.get(self.text[j], 0)
+				j += 1
+			self.inits[m.group(1)] = self.text[m.end():j - 1]
+
+	def init_text(self, name, seen=None):
+		# A set's init function with the init functions it calls.
+		seen = seen or set()
+		if name in seen or name not in self.inits:
+			return ""
+		seen.add(name)
+		body = self.inits[name]
+		for m in re.finditer(r"\b(init_\w+)\(\s*\)\s*;", body):
+			body += self.init_text(m.group(1), seen)
+		return body
+
+	def board_of(self, game):
+		if self.board != "MDL_MODEL3":
+			return self.board
+		m = re.search(r"MCFG_MACHINE_RESET_OVERRIDE\(\s*model3_state\s*,\s*(\w+)\s*\)", self.config_text(game["machine"]))
+		if not m or m.group(1) not in MODEL3_STEPS:
+			fail(game["name"] + ": no Model 3 step")
+		return MODEL3_STEPS[m.group(1)]
+
+	def model3_features(self, game):
+		# What a Model 3 set's init function adds to its board: where its 53C810 is (on Step 1.x), a
+		# Step 1.5 board with the MPC106, a Step 2.x board with the first Real3D's PCI ID, and a second
+		# ROM bank at 0xc3000000. MAME's patches to the program ROMs aren't taken.
+		body = self.init_text(game["init"])
+		f = []
+		for m in re.finditer(r"install_readwrite_handler\(\s*(0x[0-9a-fA-F]+)\s*,[^;]*scsi_r", body):
+			f.append({0xc0000000: "MDL_M3_SCSI_C0", 0xc1000000: "MDL_M3_SCSI_C1", 0xf9000000: "MDL_M3_SCSI_F9"}[int(m.group(1), 16)])
+		if "m_step15_with_mpc106 = true" in body:
+			f.append("MDL_M3_MPC106")
+		if "m_step20_with_old_real3d = true" in body:
+			f.append("MDL_M3_OLD_REAL3D")
+		if "daytona2_rombank_w" in body:
+			f.append("MDL_M3_ROM_BANK2")
+		return f
 
 	def config_text(self, name, seen=None):
 		# A machine configuration with the configurations it starts from.
@@ -380,11 +430,11 @@ class Driver:
 		found = []
 		for m in re.finditer(r"ioboard\.(in|an)_callback<\s*(\d+)\s*>\(\)\.(set_ioport|set_constant|set)\(\s*([^)]*?)\s*\)", body):
 			found.append((m.start(), m.group(1) == "an", int(m.group(2)), m.group(3), m.group(4)))
-		for m in re.finditer(r"\bio\.(?:in_p([bcd])_callback|an_port_callback<\s*(\d+)\s*>)\(\)\.(set_ioport|set_constant|set)\(\s*(.*?)\s*\)\s*;", body):
+		for m in re.finditer(r"\b(?:io\.|m_io->)(?:in_p([bcd])_callback|an_port_callback<\s*(\d+)\s*>)\(\)\.(set_ioport|set_constant|set)\(\s*(.*?)\s*\)\s*;", body):
 			how, arg = m.group(3), m.group(4)
 			if how == "set":
 				player = re.search(r"m_player_in\[(.*?)\]->read", arg)
-				if "in0_r" in arg:
+				if "in0_r" in arg or "model3_state::input_r" in arg:
 					how, arg = "set_ioport", '"IN0"'
 				elif player:
 					index = eval(re.sub(r"m_key_matrix", "0", player.group(1)), {"__builtins__": {}})
@@ -545,6 +595,16 @@ class Driver:
 						fail(game + ": ROM_COPY from a region not made yet")
 					out.append(("MDL_STEP_COPY", regions.index(region), regions.index(source), number(args[1], self.defines),
 						number(args[2], self.defines), number(args[3], self.defines), 0, 0, []))
+				elif name == "ROM_LOAD_VROM":
+					# Model 3's video ROMs: a word, then 14 bytes passed over (its ROM_GROUPWORD | ROM_SKIP(14))
+					crc, nodump, bad = hashes(args[3])
+					flags = (["MDL_ROM_NODUMP"] if nodump else []) + (["MDL_ROM_BADDUMP"] if bad else [])
+					last = (string(args[0], self.defines), crc or 0, number(args[2], self.defines), 2, 14, flags)
+					out.append(("MDL_STEP_LOAD", regions.index(region), last[0], last[1], number(args[1], self.defines), last[2], 2, 14, flags))
+				elif name == "ROM_FILL":
+					# Only zeros into a region made of zeros: nothing to do
+					if number(args[2], self.defines) != 0 or out[-1][0] != "MDL_STEP_REGION" or out[-1][8] != 0:
+						fail(game + ": a ROM_FILL mksets.py doesn't read")
 				elif name == "ROM_DEFAULT_BIOS":
 					bios["default"] = string(args[0], self.defines)
 				elif name == "ROM_SYSTEM_BIOS":
@@ -648,8 +708,9 @@ def main():
 				"controls": len(own),
 				"hash": zlib.crc32(g["name"].lower().encode()),
 				"parent": 0 if g["parent"] == "0" else zlib.crc32(g["parent"].lower().encode()),
-				"board": board,
-				"features": d.features(g["machine"]) + (["MDL_NOT_WORKING"] if "MACHINE_NOT_WORKING" in g["flags"] else []),
+				"board": d.board_of(g),
+				"features": d.features(g["machine"]) + d.model3_features(g) +
+					(["MDL_NOT_WORKING"] if "MACHINE_NOT_WORKING" in g["flags"] else []),
 				"first": first,
 				"count": len(steps) - first,
 				"digital": digital,

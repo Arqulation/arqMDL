@@ -1,0 +1,1254 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Follows MAME 0.289's model3.cpp, model3_m.cpp, model3_v.cpp, m3comm.cpp and 315_5649.cpp
+ * (BSD-3-Clause; copyright R. Belmont, Ville Linde, MetalliC, Ariane Fugmann and others); see
+ * LICENSES/BSD-3-Clause-MAME.txt. */
+
+#include "model3.h"
+#include "mdl.h"
+#include "model1io.h"
+#include "model3video.h"
+#include "cpu/ppc/ppc.h"
+#include "crypt5881.h"
+#include "eeprom93c46.h"
+#include "i8251.h"
+#include "lsi53c810.h"
+#include "rtc72421.h"
+#include "inline.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+bool model3Active;
+struct Model3Counts model3Counts;
+
+// The board's memory and chips: no pointers, so that a save state is a copy of it.
+static struct M3 {
+	struct PPC cpu;
+	uint8_t ram[0x800000];      // big-endian, as the PowerPC sees it
+	uint8_t backup[0x20000];    // the battery-backed RAM
+	uint8_t protRam[0x20000];   // the 315-5881's RAM, on the sets with one
+	struct M3Tilegen tilegen;
+	struct M3Real3D real3d;
+
+	// Time: the PowerPC's cycles. The field's line, and the cycle its line started at.
+	uint32_t line;
+	uint64_t lineStart;
+	bool firstLine;  // MAME's scan timer starts at the line after the power-on's
+
+	// The interrupt controller (MAME's m_irq_state, m_irq_enable) and the 53C810's or the DMA's line.
+	uint8_t irqState, irqEnable;
+	bool scsiIrq;
+
+	// The bridge (an MPC105 or MPC106): its address register, its own registers and the PCI device and
+	// register the address picks.
+	uint32_t bridgeAddr;
+	uint32_t bridgeRegs[0x40];
+	uint8_t pciBus, pciDevice, pciFunction, pciReg;
+
+	// The CROM bank at 0xff000000 (and, on the sets with one, the second at 0xc3000000): offsets into
+	// the program ROMs, and the bank register as written.
+	uint32_t cromBank, cromBank2;
+	uint8_t cromBankReg;
+
+	// The Real3D's JTAG port (MAME's TAP): its state, instruction register and the data it shifts out.
+	int32_t tapState;
+	uint64_t ir;
+	uint8_t idData[32];
+	int32_t idSize;
+	int32_t tdo;
+
+	// The 315-5649 (its ports A to G, their directions, its mode and next analog input) and the
+	// controls bank its port A picks for port B (MAME's m_controls_bank).
+	uint8_t ioPortValue[7], ioPortConfig, ioMode, ioAnalog, controlsBank;
+	struct Eeprom93c46 eeprom;
+	struct Rtc72421 rtc;
+
+	// The serial link to the sound board, and MAME's stand-in for its interrupt (1 ms ticks while the
+	// control register's bit 5 is set).
+	struct I8251 uart;
+	bool soundIrqEnable;
+	uint64_t soundAt;
+
+	// Step 2's Real3D DMA (MAME's real3d_dma_r and _w).
+	uint32_t dmaSource, dmaDest, dmaData, dmaStatus, dmaBusy;
+	uint8_t dmaIrq, dmaEndian;
+	uint64_t dmaBusyUntil;
+
+	struct Lsi53c810 scsi;
+	struct Crypt5881 crypt;
+
+	// The comm board as the PowerPC sees it with nothing linked (its 68000 isn't run): its RAM, its
+	// 68000's RAM and two status registers.
+	uint8_t commRam[0x10000];
+	uint16_t comm68kRam[0x8000];
+	uint16_t commStatus0, commStatus1;
+} m3;
+
+// What doesn't change while a set runs: from the set, at power-on.
+static const uint8_t* rom;  // the program ROMs (user1), big-endian
+static uint32_t romSize;
+static int step;            // 0x10, 0x15, 0x20 or 0x21
+static uint32_t features;
+static uint32_t cpuHz, lineCycles;
+static uint32_t real3dId;
+static bool mpc106, commBoard, has5881;
+static uint32_t scsiBase;   // 0 for none
+static FILE* traceFile;
+
+// ---- The bus
+
+static inline uint32_t be32(const uint8_t* p) {
+	uint32_t v;
+	memcpy(&v, p, 4);
+	return __builtin_bswap32(v);
+}
+
+static inline void putBe32(uint8_t* p, uint32_t v) {
+	v = __builtin_bswap32(v);
+	memcpy(p, &v, 4);
+}
+
+static uint64_t ioRead64(uint32_t a, uint64_t mask);
+static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask);
+
+// A read of size bytes at a (aligned to it) through the 64-bit bus: the lanes it takes of the doubleword.
+static OUT_OF_LINE uint32_t slowRead(uint32_t a, unsigned size) {
+	unsigned const shift = (8 - (a & 7) - size) * 8;
+	uint64_t const lanes = ((size == 4 ? 0xffffffffull : size == 2 ? 0xffffull : 0xffull)) << shift;
+	return (uint32_t) ((ioRead64(a & ~7u, lanes) & lanes) >> shift);
+}
+
+static OUT_OF_LINE void slowWrite(uint32_t a, unsigned size, uint32_t v) {
+	unsigned const shift = (8 - (a & 7) - size) * 8;
+	uint64_t const lanes = ((size == 4 ? 0xffffffffull : size == 2 ? 0xffffull : 0xffull)) << shift;
+	ioWrite64(a & ~7u, ((uint64_t) v << shift) & lanes, lanes);
+}
+
+static ALWAYS_INLINE uint32_t rd32(uint32_t a) {
+	if (a < sizeof(m3.ram)) {
+		return be32(m3.ram + a);
+	}
+	if (a >= 0xff800000) {
+		return be32(rom + (a - 0xff800000));
+	}
+	return slowRead(a, 4);
+}
+
+static ALWAYS_INLINE uint32_t rd16(uint32_t a) {
+	if (a < sizeof(m3.ram)) {
+		return (uint32_t) (m3.ram[a] << 8 | m3.ram[a + 1]);
+	}
+	if (a >= 0xff800000) {
+		return (uint32_t) (rom[a - 0xff800000] << 8 | rom[a - 0xff800000 + 1]);
+	}
+	return slowRead(a, 2);
+}
+
+static ALWAYS_INLINE uint32_t rd8(uint32_t a) {
+	if (a < sizeof(m3.ram)) {
+		return m3.ram[a];
+	}
+	if (a >= 0xff800000) {
+		return rom[a - 0xff800000];
+	}
+	return slowRead(a, 1);
+}
+
+static ALWAYS_INLINE uint64_t rd64(uint32_t a) {
+	if (a < sizeof(m3.ram)) {
+		return (uint64_t) be32(m3.ram + a) << 32 | be32(m3.ram + a + 4);
+	}
+	return ioRead64(a, ~0ull);
+}
+
+static ALWAYS_INLINE void wr32(uint32_t a, uint32_t v) {
+	if (a < sizeof(m3.ram)) {
+		putBe32(m3.ram + a, v);
+		return;
+	}
+	slowWrite(a, 4, v);
+}
+
+static ALWAYS_INLINE void wr16(uint32_t a, uint32_t v) {
+	if (a < sizeof(m3.ram)) {
+		m3.ram[a] = (uint8_t) (v >> 8);
+		m3.ram[a + 1] = (uint8_t) v;
+		return;
+	}
+	slowWrite(a, 2, v);
+}
+
+static ALWAYS_INLINE void wr8(uint32_t a, uint32_t v) {
+	if (a < sizeof(m3.ram)) {
+		m3.ram[a] = (uint8_t) v;
+		return;
+	}
+	slowWrite(a, 1, v);
+}
+
+static ALWAYS_INLINE void wr64(uint32_t a, uint64_t v) {
+	if (a < sizeof(m3.ram)) {
+		putBe32(m3.ram + a, (uint32_t) (v >> 32));
+		putBe32(m3.ram + a + 4, (uint32_t) v);
+		return;
+	}
+	ioWrite64(a, v, ~0ull);
+}
+
+static void traceStep(void);
+
+#define ppc m3.cpu
+#define PPC_FETCH(a) rd32(a)
+#define PPC_READ8(a) rd8(a)
+#define PPC_READ16(a) rd16(a)
+#define PPC_READ32(a) rd32(a)
+#define PPC_READ64(a) rd64(a)
+#define PPC_WRITE8(a, v) wr8(a, v)
+#define PPC_WRITE16(a, v) wr16(a, v)
+#define PPC_WRITE32(a, v) wr32(a, v)
+#define PPC_WRITE64(a, v) wr64(a, v)
+#define PPC_HOOK() do { if (PPC_UNLIKELY(traceFile != NULL)) traceStep(); } while (0)
+#include "cpu/ppc/ppc.inc"
+
+static void traceStep(void) {
+	fprintf(traceFile, "P %08X %08X %08X %08X %08X %08X", ppc.pc, ppc.msr, ppc.cr, ppc.lr, ppc.ctr, ppc.xer);
+	for (int r = 0; r < 32; r++) {
+		fprintf(traceFile, " %08X", ppc.gpr[r]);
+	}
+	fprintf(traceFile, " %llu\n", (unsigned long long) ppc.cycles);
+}
+
+void model3Trace(FILE* file) {
+	traceFile = file;
+}
+
+static void unmapped(uint32_t a) {
+	model3Counts.unmapped++;
+	model3Counts.unmappedAt = a;
+}
+
+// ---- Interrupts (MAME's update_irq_state and set_irq_line). The 53C810's or the DMA's line, once it has
+// asserted the PowerPC's, is forgotten: the PowerPC's stays asserted until the next look at them.
+
+static void updateIrq(void) {
+	if ((m3.irqEnable & m3.irqState) || m3.scsiIrq) {
+		ppcSetInput(PPC_INT, true);
+		m3.scsiIrq = false;
+	} else {
+		ppcSetInput(PPC_INT, false);
+	}
+}
+
+static void setIrq(uint8_t bits, bool on) {
+	m3.irqState = on ? (uint8_t) (m3.irqState | bits) : (uint8_t) (m3.irqState & ~bits);
+	updateIrq();
+}
+
+static void scsiIrqLine(int state) {
+	m3.scsiIrq = state != 0;
+	updateIrq();
+}
+
+// The PowerPC's cycles at the instruction running (its count before it).
+static inline uint64_t now(void) {
+	return ppc.cycles;
+}
+
+// Whether an access takes any of a doubleword's lanes (MAME's ACCESSING_BITS_x_y).
+static inline bool lanes(uint64_t mask, int high, int low) {
+	return (mask >> low) & ((2ull << (high - low)) - 1);
+}
+
+// A doubleword's lanes the mask has, written into big-endian memory.
+static void putMasked(uint8_t* p, uint64_t data, uint64_t mask) {
+	for (int i = 0; i < 8; i++) {
+		if ((mask >> (56 - 8 * i)) & 0xff) {
+			p[i] = (uint8_t) (data >> (56 - 8 * i));
+		}
+	}
+}
+
+static uint64_t getBe64(const uint8_t* p) {
+	return (uint64_t) be32(p) << 32 | be32(p + 4);
+}
+
+// ---- The Real3D's JTAG port (MAME's tap_read, tap_write, tap_set_asic_ids and tap_reset)
+
+// The TAP's state machine: each state's next with TMS low and with it high.
+static const int8_t tapNext[16][2] = {
+	{1, 0}, {1, 2}, {3, 9}, {4, 5}, {4, 5}, {6, 8}, {6, 7}, {4, 8},
+	{1, 2}, {10, 0}, {11, 12}, {11, 12}, {13, 15}, {13, 14}, {11, 15}, {1, 2},
+};
+
+// A bit of a bit field, bit 0 the first byte's top bit.
+static void insertBit(uint8_t* buf, int bitNum, int bit) {
+	int const inByte = 7 - (bitNum & 7);
+	buf[bitNum / 8] = (uint8_t) ((buf[bitNum / 8] & ~(1 << inByte)) | bit << inByte);
+}
+
+static void insertId(uint32_t id, int startBit) {
+	for (int i = 31; i >= 0; i--) {
+		insertBit(m3.idData, startBit++, (id >> i) & 1);
+	}
+}
+
+// The field shifted right (towards the first byte's low bit) by a bit: the bit shifted out.
+static int shiftOut(uint8_t* data, int numBits) {
+	int shiftIn = 0, out = 0, i;
+	for (i = 0; i < numBits / 8; i++) {
+		out = data[i] & 1;
+		data[i] = (uint8_t) (data[i] >> 1 | shiftIn << 7);
+		shiftIn = out;
+	}
+	if (numBits & 7) {
+		out = (data[i] >> (8 - (numBits & 7))) & 1;
+		data[i] = (uint8_t) (data[i] >> 1 | shiftIn << 7);
+	}
+	return out;
+}
+
+// The six ASICs' ID codes, each Step's revisions of them.
+static void tapSetAsicIds(void) {
+	memset(m3.idData, 0, sizeof(m3.idData));
+	static const uint32_t ids[3][5] = {
+		{0x116C7057, 0x216C3057, 0x116C4057, 0x216C5057, 0x116C6057},
+		{0x316C7057, 0x316C3057, 0x216C4057, 0x316C5057, 0x216C6057},
+		{0x416C7057, 0x416C3057, 0x316C4057, 0x416C5057, 0x316C6057},
+	};
+	const uint32_t* id = ids[step == 0x10 ? 0 : step == 0x15 ? 1 : 2];
+	for (int i = 0; i < 4; i++) {
+		insertId(id[i], 1 + i * 32);
+	}
+	insertId(id[4], 1 + 4 * 32 + 1);
+	insertId(id[4], 1 + 5 * 32 + 1);
+	m3.idSize = 197;
+}
+
+static void tapReset(void) {
+	m3.tapState = 0;
+	tapSetAsicIds();
+}
+
+static void tapWrite(int tck, int tms, int tdi) {
+	if (!tck) {
+		return;
+	}
+	m3.tapState = tapNext[m3.tapState][tms];
+	switch (m3.tapState) {
+	case 3:  // Capture-DR
+		if (m3.ir == 0x000023fffffffffeull) {
+			memset(m3.idData, 0, sizeof(m3.idData));
+			m3.idSize = 41;
+			for (int i = 41, bit = 0; i >= 0; i--) {
+				insertBit(m3.idData, bit++, (0x0040000000ull >> i) & 1);
+			}
+		} else if (m3.ir == 0x00000c631f8c7ffeull) {
+			tapSetAsicIds();
+		}
+		break;
+	case 4:  // Shift-DR
+		m3.tdo = shiftOut(m3.idData, m3.idSize);
+		break;
+	case 10:  // Capture-IR: the low two bits 01, as IEEE 1149.1 has them
+		m3.ir = 1;
+		break;
+	case 11:  // Shift-IR
+		m3.tdo = (int) (m3.ir & 1);
+		m3.ir = m3.ir >> 1 | (uint64_t) tdi << 45;
+		break;
+	case 15:  // Update-IR
+		m3.ir &= 0x3fffffffffffull;
+		break;
+	}
+}
+
+// ---- The bridge (MAME's mpc105_* and mpc106_*) and the PCI devices behind it
+
+static void bridgeInit(void) {
+	memset(m3.bridgeRegs, 0, sizeof(m3.bridgeRegs));
+	uint32_t* r = m3.bridgeRegs;
+	r[0x00 / 4] = mpc106 ? 0x00021057 : 0x00011057;  // vendor and device IDs
+	r[0x04 / 4] = 0x00800006;  // PCI command and status
+	r[0x08 / 4] = 0x00060000;  // class code
+	r[0xa8 / 4] = 0x0010ff00;  // processor interface configuration 1
+	r[0xac / 4] = 0x060c000c;  // and 2
+	r[0xb8 / 4] = 0x04000000;
+	r[0xf0 / 4] = 0x0000ff02;  // memory control configuration 1
+	r[0xf4 / 4] = 0x00030000;  // and 2
+	r[0xfc / 4] = 0x00000010;  // and 4
+	if (mpc106) {
+		r[0x0c / 4] = 0x00000800;  // cache line size
+		r[0x70 / 4] = 0x00cd0000;  // output driver control
+		r[0xc0 / 4] = 0x00000100;  // error enabling 1
+		r[0xe0 / 4] = 0x00420fff;  // emulation support configuration 1
+		r[0xe8 / 4] = 0x00200000;  // and 2
+	}
+}
+
+static void pciDecode(uint32_t d) {
+	m3.pciBus = (uint8_t) (d >> 16);
+	m3.pciDevice = (d >> 11) & 0x1f;
+	m3.pciFunction = (d >> 8) & 0x7;
+	m3.pciReg = (d >> 2) & 0x3f;
+}
+
+// A PCI device's register (MAME's pci_device_get_reg; writes to them change nothing).
+static uint32_t pciRead(void) {
+	switch (m3.pciDevice) {
+	case 11:
+		// (on to the Real3D's, as MAME has it)
+		if (m3.pciReg == 0x14) {
+			return 0;
+		}
+		// fall through
+	case 13:
+		return m3.pciReg == 0 ? real3dId : 0;  // the Real3D's controller
+	case 14:
+		return m3.pciReg == 0 ? 0x00011000 : 0;  // the 53C810 (LSI Logic)
+	case 16:
+		return m3.pciReg == 0 ? 0x182711db : 0;
+	}
+	return 0;
+}
+
+static uint64_t bridgeAddrRead(uint64_t mask) {
+	return lanes(mask, 63, 32) ? (uint64_t) m3.bridgeAddr << 32 : 0;
+}
+
+static void bridgeAddrWrite(uint64_t data, uint64_t mask) {
+	if (!lanes(mask, 63, 32)) {
+		return;
+	}
+	uint32_t const d = __builtin_bswap32((uint32_t) (data >> 32));
+	if (mpc106 && ((d >> 8) & 0xffffff) == 0x800000) {
+		m3.bridgeAddr = d & 0xff;
+		return;
+	}
+	m3.bridgeAddr = (uint32_t) (data >> 32);
+	pciDecode(d);
+}
+
+static uint64_t bridgeDataRead(uint64_t mask) {
+	if (m3.pciDevice == 0) {
+		unsigned const i = m3.pciReg / 2u;
+		return (uint64_t) __builtin_bswap32(m3.bridgeRegs[i + 1]) << 32 | __builtin_bswap32(m3.bridgeRegs[i]);
+	}
+	uint64_t const v = __builtin_bswap32(pciRead());
+	return mpc106 && lanes(mask, 63, 32) ? v << 32 : v;
+}
+
+static void bridgeDataWrite(uint64_t data, uint64_t mask) {
+	(void) mask;
+	if (m3.pciDevice == 0) {
+		unsigned const i = m3.pciReg / 2u;
+		m3.bridgeRegs[i + 1] = __builtin_bswap32((uint32_t) (data >> 32));
+		m3.bridgeRegs[i] = __builtin_bswap32((uint32_t) data);
+	}
+}
+
+// ---- The Real3D: its memory, its DMA, and the display list's end (which will draw)
+
+static void displayListEnd(void) {
+	// the textures in the FIFO are uploaded, then the display list drawn: not yet
+	uint32_t i = 0;
+	while (i < m3.real3d.textureFifoPos) {
+		model3Counts.textureUploads++;
+		i += m3.real3d.textureFifo[i] / 2 + 2;
+	}
+	m3.real3d.textureFifoPos = 0;
+	m3.real3d.frames++;
+	model3Counts.displayLists++;
+}
+
+// MAME's real3d_dma_callback: length bytes from src to the Real3D, by where dst is.
+static void real3dDma(uint32_t src, uint32_t dst, int length, int byteswap) {
+	uint32_t* to = NULL;
+	uint32_t size = 0;
+	switch (dst >> 24) {
+	case 0x88:
+		displayListEnd();
+		return;
+	case 0x8c:
+		to = m3.real3d.culling;
+		size = sizeof(m3.real3d.culling) / 4;
+		break;
+	case 0x8e:
+		to = m3.real3d.displayList;
+		size = sizeof(m3.real3d.displayList) / 4;
+		break;
+	case 0x90:
+		// textures from the video ROMs, by a list of their addresses and headers: not yet
+		if ((dst & 0xff) == 0) {
+			model3Counts.textureUploads += (uint64_t) (length + 11) / 12;
+		}
+		return;
+	case 0x94:
+		for (int i = 0; i < length; i += 4, src += 4) {
+			uint32_t const w = rd32(src);
+			if (m3.real3d.textureFifoPos < sizeof(m3.real3d.textureFifo) / 4) {
+				m3.real3d.textureFifo[m3.real3d.textureFifoPos++] = byteswap ? __builtin_bswap32(w) : w;
+			}
+		}
+		model3Counts.dmaWords += (uint64_t) length / 4;
+		return;
+	case 0x98:
+		to = m3.real3d.polygon;
+		size = sizeof(m3.real3d.polygon) / 4;
+		break;
+	default:
+		return;
+	}
+	uint32_t d = (dst & 0xffffff) / 4;
+	for (int i = 0; i < length; i += 4, src += 4, d++) {
+		uint32_t const w = rd32(src);
+		if (d < size) {
+			to[d] = byteswap ? __builtin_bswap32(w) : w;
+		}
+	}
+	model3Counts.dmaWords += (uint64_t) length / 4;
+}
+
+static uint32_t scsiFetch(uint32_t address) {
+	return __builtin_bswap32(rd32(address));
+}
+
+static const struct Lsi53c810Bus scsiBus = {scsiIrqLine, real3dDma, scsiFetch};
+
+static uint64_t scsiRead(uint32_t offset, uint64_t mask) {
+	uint64_t r = 0;
+	for (int i = 0; i < 8; i++) {
+		if ((mask >> (56 - 8 * i)) & 0xff) {
+			r |= (uint64_t) lsi53c810Read(&m3.scsi, &scsiBus, (int) offset + i) << (56 - 8 * i);
+		}
+	}
+	return r;
+}
+
+static void scsiWrite(uint32_t offset, uint64_t data, uint64_t mask) {
+	for (int i = 0; i < 8; i++) {
+		if ((mask >> (56 - 8 * i)) & 0xff) {
+			lsi53c810Write(&m3.scsi, &scsiBus, (int) offset + i, (uint8_t) (data >> (56 - 8 * i)));
+		}
+	}
+}
+
+// Step 2's DMA to the Real3D (MAME's real3d_dma_r and _w), whose words are little-endian.
+static uint64_t dmaRead(unsigned offset, uint64_t mask) {
+	switch (offset) {
+	case 1:
+		return (uint64_t) m3.dmaIrq << 24 | (uint64_t) m3.dmaEndian << 8 | m3.dmaBusy;
+	case 2:
+		return lanes(mask, 31, 0) ? m3.dmaData : 0;
+	}
+	return 0;
+}
+
+static void dmaWrite(unsigned offset, uint64_t data, uint64_t mask) {
+	switch (offset) {
+	case 0:
+		if (lanes(mask, 63, 32)) {
+			m3.dmaSource = __builtin_bswap32((uint32_t) (data >> 32));
+		} else if (lanes(mask, 31, 0)) {
+			m3.dmaDest = __builtin_bswap32((uint32_t) data);
+		}
+		break;
+	case 1:
+		if (lanes(mask, 63, 32)) {
+			int const length = (int) (__builtin_bswap32((uint32_t) (data >> 32)) * 4);
+			real3dDma(m3.dmaSource, m3.dmaDest, length, (m3.dmaEndian & 0x80) ? 0 : 1);
+			m3.dmaIrq |= 0x01;
+			scsiIrqLine(1);
+		} else if (lanes(mask, 23, 16)) {
+			if (data & 0x10000) {
+				m3.dmaIrq &= (uint8_t) ~0x01;
+				scsiIrqLine(0);
+			}
+		} else if (lanes(mask, 15, 8)) {
+			m3.dmaEndian = (uint8_t) (data >> 8);
+		}
+		break;
+	case 2:
+		if (lanes(mask, 63, 32)) {
+			uint32_t const cmd = __builtin_bswap32((uint32_t) (data >> 32));
+			if (cmd & 0x20000000) {
+				m3.dmaData = __builtin_bswap32(real3dId);  // the PCI IDs
+			} else if (cmd & 0x80000000) {
+				m3.dmaStatus ^= 0xffffffff;
+				m3.dmaData = m3.dmaStatus;
+			}
+			m3.dmaBusy = 0x80000000;
+			m3.dmaBusyUntil = now() + cpuHz / 20000;  // 50 us
+		} else if (lanes(mask, 31, 0)) {
+			m3.dmaData = 0xffffffff;
+		}
+		break;
+	}
+}
+
+// ---- The 315-5649 (MAME's sega_315_5649_device, with model3's port callbacks)
+
+static int eeDataOut(void) {
+	return ee93c46DataOut(&m3.eeprom, now());
+}
+
+static uint8_t ioPortRead(int offset) {
+	switch (offset) {
+	case 1:
+		// IN0, or IN1 (the EEPROM's DO in bit 5, the second test and service buttons at rest) with the
+		// controls bank 1 (MAME's input_r)
+		return m3.controlsBank ? (uint8_t) (0xdf | eeDataOut() << 5) : model1ioInputs.digital[0];
+	case 2:
+		return model1ioInputs.digital[1];  // IN2
+	case 3:
+		return model1ioInputs.digital[2];  // IN3
+	case 6:
+		return 0xff;  // DSW: all off
+	}
+	return 0xff;  // A, E and F: nothing to read
+}
+
+static uint8_t ioRead(int offset) {
+	switch (offset) {
+	case 0x06:
+		if (m3.ioMode & 0x80) {
+			// port G's counters: none wired (MAME's 0)
+			m3.ioPortValue[6] = (uint8_t) ((m3.ioPortValue[6] & 0xf8) | ((m3.ioPortValue[6] + 1) & 7));
+			return 0;
+		}
+		// fall through
+	case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+		return (m3.ioPortConfig >> offset & 1) ? ioPortRead(offset) : m3.ioPortValue[offset];
+	case 0x0b: case 0x0c:
+		return 0;  // the RS-422 channels: nothing behind them
+	case 0x0d:
+		return 0x0c;  // their status: MAME's
+	case 0x0f: {
+		uint8_t const v = model1ioInputs.analog[m3.ioAnalog];
+		m3.ioAnalog = (m3.ioAnalog + 1) & 7;
+		return v;
+	}
+	}
+	return 0xff;
+}
+
+static void ioWrite(int offset, uint8_t data) {
+	switch (offset) {
+	case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06:
+		m3.ioPortValue[offset] = data;
+		if (offset == 0) {
+			// MAME's eeprom_w
+			m3.controlsBank = data & 1;
+			ee93c46Lines(&m3.eeprom, now(), cpuHz, data >> 7 & 1, data >> 5 & 1, data >> 6 & 1);
+		}
+		break;  // (E drives the billboard)
+	case 0x08:
+		m3.ioPortConfig = data;
+		break;
+	case 0x0e:
+		m3.ioMode = data;
+		break;
+	case 0x0f:
+		m3.ioAnalog = data & 7;
+		break;
+	}
+}
+
+// ---- The system registers (MAME's model3_sys_r and _w)
+
+static void cromBankWrite(uint8_t reg, bool second) {
+	uint32_t const bank = 0x800000 + ((~reg) & 0xfu) * 0x800000;
+	uint32_t const at = bank + 0x800000 <= romSize ? bank : 0x800000;
+	m3.cromBank = at;
+	if (second) {
+		m3.cromBank2 = at;
+	}
+}
+
+static uint64_t sysRead(unsigned offset, uint64_t mask) {
+	switch (offset) {
+	case 1:
+		return lanes(mask, 63, 56) ? (uint64_t) m3.cromBankReg << 56 : 0;
+	case 2:
+		if (lanes(mask, 63, 56)) {
+			return (uint64_t) m3.tdo << 61;
+		}
+		return lanes(mask, 31, 24) ? (uint64_t) m3.irqEnable << 24 : 0;
+	case 3:
+		return (uint64_t) m3.irqState << 56 | 0xff000000;
+	}
+	return 0;
+}
+
+static void sysWrite(unsigned offset, uint64_t data, uint64_t mask) {
+	switch (offset) {
+	case 1:
+		if (lanes(mask, 63, 56)) {
+			m3.cromBankReg = (uint8_t) (data >> 56);
+			cromBankWrite(m3.cromBankReg, false);
+		}
+		if (lanes(mask, 31, 24)) {
+			uint32_t const d = (uint32_t) (data >> 24);
+			tapWrite(d >> 6 & 1, d >> 2 & 1, d >> 5 & 1);  // TCK, TMS, TDI (and TRST, bit 7, unused)
+		}
+		break;
+	case 2:
+		if (lanes(mask, 31, 24)) {
+			m3.irqEnable = (uint8_t) (data >> 24);  // (not looked at until the next change)
+		}
+		break;
+	case 3:
+		if ((mask & 0xff000000) == 0xff000000) {
+			updateIrq();  // a strobe: the interrupts looked at again
+		}
+		break;
+	}
+}
+
+// ---- The sound board's serial link (its 8251) and MAME's stand-in for the sound board's interrupt
+
+static void uartTxd(int state) {
+	(void) state;  // no sound board yet
+}
+
+static void uartReady(int state) {
+	(void) state;
+}
+
+static void soundWrite(unsigned offset, uint8_t data) {
+	switch (offset) {
+	case 0:
+		setIrq(0x40, false);
+		i8251Write(&m3.uart, 0, data);
+		model3Counts.uartBytes++;
+		break;
+	case 4:
+		i8251Write(&m3.uart, 1, data);
+		if (data & 0x20) {
+			m3.soundIrqEnable = true;
+			m3.soundAt = now() + cpuHz / 1000;
+		} else {
+			m3.soundIrqEnable = false;
+			setIrq(0x40, false);
+		}
+		break;
+	}
+}
+
+// ---- The comm board with nothing linked (MAME's m3comm m3_map, its 68000 held in reset)
+
+static uint16_t commIoRead(unsigned reg) {
+	switch (reg) {
+	case 0x00: return 1;
+	case 0x10: case 0x18: return 5;
+	case 0x82: return 0xa0;
+	case 0x88: return m3.commStatus0;
+	case 0x8a: return m3.commStatus1;
+	}
+	return 0;
+}
+
+static uint64_t commRead(uint32_t offset, uint64_t mask) {
+	model3Counts.commAccesses++;
+	uint64_t r = 0;
+	if (offset < 0x10000) {
+		for (int i = 0; i < 8; i++) {
+			if ((mask >> (56 - 8 * i)) & 0xff) {
+				r |= (uint64_t) m3.commRam[(offset + (uint32_t) i) ^ 3] << (56 - 8 * i);
+			}
+		}
+		return r;
+	}
+	// 16-bit registers in each word's high half, little-endian
+	for (int half = 0; half < 2; half++) {
+		int const s = half ? 16 : 48;
+		if (!((mask >> s) & 0xffff)) {
+			continue;
+		}
+		uint32_t const word = (offset + 4 * (uint32_t) half) / 4;
+		uint16_t v = 0;
+		if (offset >= 0x10000 && offset < 0x10200) {
+			v = __builtin_bswap16(commIoRead((word - 0x10000 / 4) * 2));
+		} else if (offset >= 0x20000 && offset < 0x40000) {
+			v = m3.comm68kRam[word - 0x20000 / 4];
+		}
+		r |= (uint64_t) v << s;
+	}
+	return r;
+}
+
+static void commWrite(uint32_t offset, uint64_t data, uint64_t mask) {
+	model3Counts.commAccesses++;
+	if (offset < 0x10000) {
+		for (int i = 0; i < 8; i++) {
+			if ((mask >> (56 - 8 * i)) & 0xff) {
+				m3.commRam[(offset + (uint32_t) i) ^ 3] = (uint8_t) (data >> (56 - 8 * i));
+			}
+		}
+		return;
+	}
+	for (int half = 0; half < 2; half++) {
+		int const s = half ? 16 : 48;
+		uint16_t const m = (uint16_t) (mask >> s);
+		if (!m) {
+			continue;
+		}
+		uint32_t const word = (offset + 4 * (uint32_t) half) / 4;
+		uint16_t const d = (uint16_t) (data >> s);
+		if (offset >= 0x10000 && offset < 0x10200) {
+			unsigned const reg = (word - 0x10000 / 4) * 2;
+			uint16_t const v = __builtin_bswap16(d), vm = __builtin_bswap16(m);
+			if (reg == 0x88) {
+				m3.commStatus0 = (uint16_t) ((m3.commStatus0 & ~vm) | (v & vm));
+			} else if (reg == 0x8a) {
+				m3.commStatus1 = (uint16_t) ((m3.commStatus1 & ~vm) | (v & vm));
+			}
+		} else if (offset >= 0x20000 && offset < 0x40000) {
+			m3.comm68kRam[word - 0x20000 / 4] = d;
+		}
+	}
+}
+
+// ---- The 315-5881 (MAME's iomap_64be and crypt_read_callback)
+
+static uint16_t cryptRead(uint32_t address) {
+	if (address < 0x8000) {
+		uint32_t const o = 4 * address;  // every other word of its RAM
+		return (uint16_t) (m3.protRam[o] << 8 | m3.protRam[o + 1]);
+	}
+	return 0;
+}
+
+static uint64_t cryptRegRead(uint32_t offset, uint64_t mask) {
+	if (offset == 0x18 && lanes(mask, 31, 16)) {
+		// the next word, as the chip gives it (crypt5881Read swaps it for a little-endian processor)
+		uint16_t const v = crypt5881Read(&m3.crypt, 0xe, mdlGame.key5881, cryptRead);
+		return (uint64_t) __builtin_bswap16(v) << 16;
+	}
+	return 0;  // its status (at 0): never busy
+}
+
+static void cryptRegWrite(uint32_t offset, uint64_t data, uint64_t mask) {
+	if (offset == 0x10) {
+		if (lanes(mask, 63, 48)) {
+			crypt5881Write(&m3.crypt, 0x8, (uint16_t) (data >> 48));
+		}
+		if (lanes(mask, 47, 32)) {
+			crypt5881Write(&m3.crypt, 0xa, (uint16_t) (data >> 32));
+		}
+	} else if (offset == 0x18 && lanes(mask, 63, 48)) {
+		crypt5881Write(&m3.crypt, 0xc, __builtin_bswap16((uint16_t) (data >> 48)));
+	}
+}
+
+// ---- The memory map
+
+static uint64_t ioRead64(uint32_t a, uint64_t mask) {
+	if (a < sizeof(m3.ram)) {
+		return getBe64(m3.ram + a);
+	}
+	if (a >= 0xff800000) {
+		return getBe64(rom + (a - 0xff800000));
+	}
+	if (a >= 0xff000000) {
+		return getBe64(rom + m3.cromBank + (a - 0xff000000));
+	}
+	// The bridge's registers, before the I/O mirrored over 0xf0000000 to 0xfeffffff.
+	if (a >= 0xf8fff000 && a < 0xf8fff100) {
+		unsigned const o = (a - 0xf8fff000) / 8;
+		return (uint64_t) m3.bridgeRegs[o * 2] << 32 | m3.bridgeRegs[o * 2 + 1];
+	}
+	if ((a == 0xf0800cf8 && step < 0x20) || (a >= 0xfec00000 && a < 0xfee00000 && mpc106)) {
+		return bridgeAddrRead(mask);
+	}
+	if ((a == 0xf0c00cf8 && step < 0x20) || (a >= 0xfee00000 && a < 0xff000000 && mpc106)) {
+		return bridgeDataRead(mask);
+	}
+	if (scsiBase && a >= scsiBase && a < scsiBase + 0x100) {
+		return scsiRead(a - scsiBase, mask);
+	}
+	if (a >= 0xf1000000 && a < 0xf1200000) {
+		struct M3Tilegen* t = &m3.tilegen;
+		if (a < 0xf10f8000) {
+			return getBe64(t->charRam + (a - 0xf1000000));
+		}
+		if (a < 0xf1100000) {
+			return getBe64(t->tileRam + (a - 0xf10f8000));
+		}
+		if (a < 0xf1120000) {
+			return getBe64(t->palette + (a - 0xf1100000));
+		}
+		if (a >= 0xf1180000 && a < 0xf1180100) {
+			switch ((a - 0xf1180000) / 8) {
+			case 0x00 / 8: return t->reg0;
+			case 0x08 / 8: return ~0ull;
+			case 0x20 / 8: return (uint64_t) t->layerPriority << 48;
+			case 0x40 / 8: return (uint64_t) t->modulate1 << 32 | t->modulate2;
+			}
+			return 0;
+		}
+	}
+	if ((a & 0xf1000000) == 0xf0000000) {
+		uint32_t const s = a & 0xf0ffffff;  // mirrored over 0x0e000000
+		if (s >= 0xf0040000 && s < 0xf0040040) {
+			uint32_t const reg = (s - 0xf0040000) / 8 * 2;
+			uint64_t r = 0;
+			if (lanes(mask, 63, 56)) {
+				r |= (uint64_t) ioRead((int) reg) << 56;
+			}
+			if (lanes(mask, 31, 24)) {
+				r |= (uint64_t) ioRead((int) reg + 1) << 24;
+			}
+			return r;
+		}
+		if (s >= 0xf0080000 && s < 0xf0090000) {
+			// the 8251: its data at the first byte, its status at the rest
+			uint64_t r = 0;
+			for (int i = 0; i < 8; i++) {
+				if ((mask >> (56 - 8 * i)) & 0xff) {
+					r |= (uint64_t) i8251Read(&m3.uart, ((s - 0xf0080000) + (uint32_t) i) ? 1 : 0) << (56 - 8 * i);
+				}
+			}
+			return r;
+		}
+		if (s >= 0xf00c0000 && s < 0xf00e0000) {
+			return getBe64(m3.backup + (s - 0xf00c0000));
+		}
+		if (s >= 0xf0100000 && s < 0xf0100040) {
+			return sysRead((s - 0xf0100000) / 8, mask);
+		}
+		if (s >= 0xf0140000 && s < 0xf0140040) {
+			// the RTC: its registers' four bits at the top of each word, with the battery's good
+			unsigned const reg = (s - 0xf0140000) / 8 * 2;
+			uint64_t const ticks = now() * RTC72421_HZ / cpuHz;
+			uint64_t r = 0;
+			if (lanes(mask, 63, 56)) {
+				r |= (uint64_t) ((uint32_t) rtc72421Read(&m3.rtc, (int) reg, ticks) << 24 | 0x30000) << 32;
+			}
+			if (lanes(mask, 31, 24)) {
+				r |= (uint32_t) rtc72421Read(&m3.rtc, (int) reg + 1, ticks) << 24 | 0x30000;
+			}
+			return r;
+		}
+		if (has5881 && s >= 0xf0180000 && s < 0xf01a0000) {
+			return getBe64(m3.protRam + (s - 0xf0180000));
+		}
+		if (has5881 && s >= 0xf01a0000 && s < 0xf01a0040) {
+			return cryptRegRead(s - 0xf01a0000, mask);
+		}
+	}
+	if (a >= 0x84000000 && a < 0x84000040) {
+		// the Real3D's status, every bit changing at each read; one (in the first word) the vertical
+		// blank's
+		m3.real3d.status ^= ~0ull;
+		if (a == 0x84000000) {
+			m3.real3d.status &= ~0x0000000200000000ull;
+			if (m3.line >= M3_VBLANK_LINE) {
+				m3.real3d.status |= 0x0000000200000000ull;
+			}
+		}
+		return m3.real3d.status;
+	}
+	if (a >= 0xc0000000 && a < 0xc0040000 && commBoard) {
+		return commRead(a - 0xc0000000, mask);
+	}
+	if (a >= 0xc2000000 && a < 0xc2000100 && step >= 0x20) {
+		return dmaRead((a - 0xc2000000) / 8, mask);
+	}
+	if (a >= 0xc3000000 && a < 0xc3800000 && (features & MDL_M3_ROM_BANK2)) {
+		return getBe64(rom + m3.cromBank2 + (a - 0xc3000000));
+	}
+	unmapped(a);
+	return 0;
+}
+
+static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
+	if (a < sizeof(m3.ram)) {
+		putMasked(m3.ram + a, data, mask);
+		return;
+	}
+	if (a >= 0xf8fff000 && a < 0xf8fff100) {
+		unsigned const o = (a - 0xf8fff000) / 8;
+		m3.bridgeRegs[o * 2] = (uint32_t) (data >> 32);
+		m3.bridgeRegs[o * 2 + 1] = (uint32_t) data;
+		return;
+	}
+	if ((a == 0xf0800cf8 && step < 0x20) || (a >= 0xfec00000 && a < 0xfee00000 && mpc106)) {
+		bridgeAddrWrite(data, mask);
+		return;
+	}
+	if ((a == 0xf0c00cf8 && step < 0x20) || (a >= 0xfee00000 && a < 0xff000000 && mpc106)) {
+		bridgeDataWrite(data, mask);
+		return;
+	}
+	if (scsiBase && a >= scsiBase && a < scsiBase + 0x100) {
+		scsiWrite(a - scsiBase, data, mask);
+		return;
+	}
+	if (a >= 0xf1000000 && a < 0xf1200000) {
+		struct M3Tilegen* t = &m3.tilegen;
+		if (a < 0xf10f8000) {
+			putMasked(t->charRam + (a - 0xf1000000), data, mask);
+			return;
+		}
+		if (a < 0xf1100000) {
+			putMasked(t->tileRam + (a - 0xf10f8000), data, mask);
+			return;
+		}
+		if (a < 0xf1120000) {
+			putMasked(t->palette + (a - 0xf1100000), data, mask);
+			return;
+		}
+		if (a >= 0xf1180000 && a < 0xf1180100) {
+			switch ((a - 0xf1180000) / 8) {
+			case 0x00 / 8:
+				t->reg0 = data;
+				break;
+			case 0x10 / 8:
+				setIrq((uint8_t) (data >> 56), false);  // the vertical blank's interrupt acknowledged
+				break;
+			case 0x20 / 8:
+				t->layerPriority = (uint32_t) (data >> 48);
+				break;
+			case 0x40 / 8:
+				t->modulate1 = (uint32_t) (data >> 32);
+				t->modulate2 = (uint32_t) data;
+				break;
+			case 0x60 / 8:
+				t->layerScroll[0] = (t->layerScroll[0] & ~mask) | (data & mask);
+				break;
+			case 0x68 / 8:
+				t->layerScroll[1] = (t->layerScroll[1] & ~mask) | (data & mask);
+				break;
+			}
+			return;
+		}
+	}
+	if ((a & 0xf1000000) == 0xf0000000) {
+		uint32_t const s = a & 0xf0ffffff;
+		if (s >= 0xf0040000 && s < 0xf0040040) {
+			uint32_t const reg = (s - 0xf0040000) / 8 * 2;
+			if (lanes(mask, 63, 56)) {
+				ioWrite((int) reg, (uint8_t) (data >> 56));
+			}
+			if (lanes(mask, 31, 24)) {
+				ioWrite((int) reg + 1, (uint8_t) (data >> 24));
+			}
+			return;
+		}
+		if (s >= 0xf0080000 && s < 0xf0090000) {
+			for (int i = 0; i < 8; i++) {
+				if ((mask >> (56 - 8 * i)) & 0xff) {
+					soundWrite((s - 0xf0080000) + (unsigned) i, (uint8_t) (data >> (56 - 8 * i)));
+				}
+			}
+			return;
+		}
+		if (s >= 0xf00c0000 && s < 0xf00e0000) {
+			putMasked(m3.backup + (s - 0xf00c0000), data, mask);
+			return;
+		}
+		if (s >= 0xf0100000 && s < 0xf0100040) {
+			sysWrite((s - 0xf0100000) / 8, data, mask);
+			return;
+		}
+		if (s >= 0xf0140000 && s < 0xf0140040) {
+			unsigned const reg = (s - 0xf0140000) / 8 * 2;
+			if (lanes(mask, 63, 56)) {
+				rtc72421Write(&m3.rtc, (int) reg, (uint8_t) (data >> 56));
+			}
+			if (lanes(mask, 31, 24)) {
+				rtc72421Write(&m3.rtc, (int) reg + 1, (uint8_t) (data >> 24));
+			}
+			return;
+		}
+		if (has5881 && s >= 0xf0180000 && s < 0xf01a0000) {
+			putMasked(m3.protRam + (s - 0xf0180000), data, mask);
+			return;
+		}
+		if (has5881 && s >= 0xf01a0000 && s < 0xf01a0040) {
+			cryptRegWrite(s - 0xf01a0000, data, mask);
+			return;
+		}
+	}
+	if (a >= 0x88000000 && a < 0x88000008) {
+		displayListEnd();  // the Real3D's command: the display list's end
+		return;
+	}
+	if ((a >= 0x8e000000 && a < 0x8e100000) || (a >= 0x98000000 && a < 0x98100000)) {
+		uint32_t* to = a < 0x98000000 ? m3.real3d.displayList : m3.real3d.polygon;
+		uint32_t const o = (a & 0xfffff) / 8 * 2;
+		if (lanes(mask, 63, 32)) {
+			to[o] = __builtin_bswap32((uint32_t) (data >> 32));
+		}
+		if (lanes(mask, 31, 0)) {
+			to[o + 1] = __builtin_bswap32((uint32_t) data);
+		}
+		return;
+	}
+	if (a >= 0xc0000000 && a < 0xc0040000 && commBoard) {
+		commWrite(a - 0xc0000000, data, mask);
+		return;
+	}
+	if (a >= 0xc2000000 && a < 0xc2000100 && step >= 0x20) {
+		dmaWrite((a - 0xc2000000) / 8, data, mask);
+		return;
+	}
+	if (a == 0xc3800000 && (features & MDL_M3_ROM_BANK2)) {
+		if (lanes(mask, 63, 56)) {
+			cromBankWrite((uint8_t) (data >> 56), true);
+		}
+		return;
+	}
+	unmapped(a);
+}
+
+// ---- Running
+
+// The PowerPC run up to a cycle, stopping at the board's own events on the way: the sound board's
+// interrupt (MAME's 1 ms timer) and the end of a Real3D DMA's busy time.
+static void runTo(uint64_t target) {
+	while (ppc.cycles < target && !ppc.halted) {
+		uint64_t stop = target;
+		if (m3.soundIrqEnable && m3.soundAt < stop) {
+			stop = m3.soundAt;
+		}
+		if (m3.dmaBusy && m3.dmaBusyUntil < stop) {
+			stop = m3.dmaBusyUntil;
+		}
+		if (ppc.cycles < stop) {
+			ppc.icount = 0;
+			ppcRun((int32_t) (stop - ppc.cycles));
+		}
+		if (m3.soundIrqEnable && ppc.cycles >= m3.soundAt) {
+			setIrq(0x40, true);
+			m3.soundAt += cpuHz / 1000;
+		}
+		if (m3.dmaBusy && ppc.cycles >= m3.dmaBusyUntil) {
+			m3.dmaBusy = 0;
+		}
+	}
+	if (ppc.halted && ppc.cycles < target) {
+		ppc.cycles = target;
+	}
+}
+
+// MAME's scan_timer_tick: at the vertical blank's line its interrupt, at every other line the two the
+// games time themselves by.
+static void scanTick(uint32_t line) {
+	setIrq(line == M3_VBLANK_LINE ? 0x02 : 0x0c, true);
+}
+
+void model3RunFrame(void) {
+	do {
+		if (m3.line == M3_VBLANK_LINE) {
+			model3VideoDraw(&m3.tilegen, mdlVideo);
+		}
+		if (!m3.firstLine) {
+			scanTick(m3.line);
+		}
+		m3.firstLine = false;
+		uint64_t const end = m3.lineStart + lineCycles;
+		runTo(end);
+		// the serial link's clock (500 kHz): a line's 41 periods
+		for (int i = 0; i < M3_LINE_PIXELS / 16; i++) {
+			i8251Txc(&m3.uart, 1);
+			i8251Rxc(&m3.uart, 1);
+			i8251Txc(&m3.uart, 0);
+			i8251Rxc(&m3.uart, 0);
+		}
+		m3.lineStart = end;
+		m3.line = (m3.line + 1) % M3_LINES;
+	} while (m3.line != 0);
+	model3Counts.instructions = ppc.insn;
+	model3Counts.pc = ppc.pc;
+	model3Counts.scsiUnknown = m3.scsi.unknown;
+	model3Counts.scsiUnknownAt = m3.scsi.unknownAt;
+}
+
+bool model3Stopped(void) {
+	return ppc.halted;
+}
+
+void model3Power(void) {
+	const struct MdlSet* set = mdlGame.set;
+	memset(&m3, 0, sizeof(m3));
+	memset(&model3Counts, 0, sizeof(model3Counts));
+	model3Active = true;
+	rom = mdlGame.region[MDL_REGION_USER1].data;
+	romSize = mdlGame.region[MDL_REGION_USER1].size;
+	features = set->features;
+	step = set->board == MDL_MODEL3_10 ? 0x10 : set->board == MDL_MODEL3_15 ? 0x15 :
+		set->board == MDL_MODEL3_20 ? 0x20 : 0x21;
+	cpuHz = step == 0x10 ? 66000000 : step == 0x15 ? 100000000 : 166000000;
+	lineCycles = (uint32_t) ((uint64_t) cpuHz * M3_LINE_PIXELS / 16000000);
+	mpc106 = step >= 0x20 || (features & MDL_M3_MPC106);
+	real3dId = step < 0x20 || (features & MDL_M3_OLD_REAL3D) ? 0x16c311db : 0x178611db;
+	commBoard = step != 0x10;
+	has5881 = mdlGame.key5881 != 0;
+	scsiBase = (features & MDL_M3_SCSI_C0) ? 0xc0000000 : (features & MDL_M3_SCSI_C1) ? 0xc1000000 :
+		(features & MDL_M3_SCSI_F9) ? 0xf9000000 : 0;
+	if (scsiBase == 0xc0000000) {
+		commBoard = false;  // (Step 1.0's map has none there)
+	}
+
+	// The PowerPC: a 603e, or on Step 2 a 603r; its time base counts once every four bus cycles (66 MHz).
+	ppcPower(step >= 0x20 ? PPC_PVR_603R : PPC_PVR_603E, step == 0x10 ? 4 : step == 0x15 ? 6 : 10);
+
+	memset(m3.backup, 0xff, sizeof(m3.backup));  // MAME's NVRAM default: all ones
+	ee93c46Power(&m3.eeprom, NULL, 0);
+	time_t const t = time(NULL);
+	struct tm local;
+#if defined(_WIN32)
+	localtime_s(&local, &t);
+#else
+	localtime_r(&t, &local);
+#endif
+	int64_t const days = (int64_t) (local.tm_year - 70) * 365 + (local.tm_year - 69) / 4 + local.tm_yday;
+	rtc72421Power(&m3.rtc, days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec);
+	m3.ioPortConfig = 0xff;  // all inputs (its reset)
+	memset(m3.ioPortValue, 0xff, sizeof(m3.ioPortValue));
+	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReady, uartReady};
+	i8251Power(&m3.uart, 0);
+	i8251Reset(&m3.uart);
+	i8251WriteCts(&m3.uart, 0);
+	lsi53c810Power(&m3.scsi);
+	crypt5881Reset(&m3.crypt);
+
+	// MAME's model3_init
+	m3.cromBank = 0x800000;
+	m3.cromBank2 = 0x800000;
+	bridgeInit();
+	tapReset();
+	m3.line = 0;
+	m3.lineStart = 0;
+	m3.firstLine = true;
+}
+
+void model3NvramSave(uint8_t* data) {
+	memcpy(data, m3.backup, sizeof(m3.backup));
+	ee93c46Save(&m3.eeprom, data + sizeof(m3.backup));
+}
+
+void model3NvramLoad(const uint8_t* data) {
+	memcpy(m3.backup, data, sizeof(m3.backup));
+	ee93c46Load(&m3.eeprom, data + sizeof(m3.backup));
+}
+
+size_t model3StateSize(void) {
+	return sizeof(m3);
+}
+
+void model3StateSave(void* data) {
+	memcpy(data, &m3, sizeof(m3));
+}
+
+bool model3StateLoad(const void* data, size_t size) {
+	if (size < sizeof(m3)) {
+		return false;
+	}
+	memcpy(&m3, data, sizeof(m3));
+	return true;
+}

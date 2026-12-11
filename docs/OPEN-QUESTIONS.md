@@ -562,6 +562,10 @@ has it.
   and 32), whose exact bits Motorola doesn't publish. A game that checks them would see a difference.
 - **rfi copies SRR1's bit 0 to the MSR**, a reserved bit the PEM says is kept; after a TLB-miss
   handler, whose SRR1 holds CR0 in bits 0-3, it is CR0's LT. Whether a 603e keeps it is unknown.
+- **mtspr to 268 or 269**, the time base's numbers for reading, does nothing. Step 2's BIOS writes
+  TBL through 268 in supervisor mode, where the PEM lets an implementation trap or give undefined
+  results, and the boards boot, so the 603e doesn't trap; whether it writes TBL is unknown (MAME
+  ignores it). Other SPRs the 603e lacks still take the illegal-instruction exception.
 - **Checked against qemu-ppc** (10.2.1, `-cpu 603e_v1.3`), on random user code (`tools/ppcfuzz`):
   100,000 programs over twenty seeds, no differences. Where qemu parts from the PEM, the fuzz build
   takes qemu's way or leaves the bits out: qemu sets FX at every exception, not only when an exception
@@ -573,6 +577,9 @@ has it.
   FI left set by a NaN result, a single-precision multiply-add's exact zero signed by the wrong
   rounding mode, fctiw of an infinity, VXIMZ missed when frB was a NaN, a zero divide raised for
   infinity over zero. `ppctest` found a machine check's wrong SRR1 bit and its MSR[ME] left set.
+- **Found by Model 3's sets:** a TLB entry matched on the VSID, the API and the set but not on EA
+  bits 10-14, so pages 128 KB apart in one segment shared an entry (a Step 1.0 set read a length
+  through the wrong page after its title); `ppctest` now checks such a pair.
 - **Not checked against anything but the manuals:** the supervisor side (`ppctest`), the cycle
   counts (MAME's front end's, unchecked until a trace of a game can be compared), and little-endian
   mode.
@@ -619,6 +626,31 @@ modelled in C, not run, so its open questions are MAME's.
 - **When the picture is drawn:** at the end of the vertical blank, before the field's number goes
   up, as MAME does with VIDEO_UPDATE_AFTER_VBLANK. The drawing sets bit 6 of the list control from
   bit 3 when bit 2 is clear, which the V60 can read.
+
+## The Model 3 board
+
+`src/model3.c` follows MAME 0.289's driver (`model3.cpp`, `machine/model3.cpp`), with the 53C810
+(`src/lsi53c810.c`), the RTC-72421 (`src/rtc72421.c`) and the tile generator (`src/model3video.c`)
+ported from its devices. Where it differs, or stops short:
+
+- **MAME's per-set ROM patches are not taken:** it patches out JTAG checks, force-feedback waits and
+  one set's own bug. arqMDL runs the ROMs as dumped; a set that needs one is looked at on its own,
+  and the fix goes in the hardware where it can.
+- **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
+  sets see no link.
+- **The real-time clock's interrupt** is not wired to anything.
+- **No sound board yet:** the PowerPC's bytes to the MIDI link are counted and dropped, and the
+  sound interrupt is the UART's 1 ms timer alone.
+- **The Real3D draws nothing yet:** its display lists, textures and DMA are taken in and counted;
+  the picture is the tile layers alone, drawn as MAME's `screen_update` does.
+- **The Real3D's JTAG chain** answers with each ASIC's ID, as MAME's does, and nothing more. One
+  Step 2.0 set then checks the chain further (an instruction, 255 data shifts, a 32-bit result it
+  waits to see as 0x04000000) and retries for ever; MAME patches those calls out of its ROM. The chain
+  behind the IDs is undocumented.
+- **The link sets** wait on their network screens, as they do in MAME, with no other cabinet.
+- **The tile generator's row scroll** reads its table at 0xf6000 as little-endian halfwords, the
+  way MAME's driver addresses it; whether the board swaps them in pairs as it does the tile words is
+  unchecked until a set scrolls its rows.
 
 ## The sets
 
