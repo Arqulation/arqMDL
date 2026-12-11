@@ -77,7 +77,7 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, unsig
 	}
 }
 
-void model3VideoDraw(const struct M3Tilegen* t, uint32_t* out) {
+void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* out) {
 	uint32_t data[4];
 	for (int i = 0; i < 4; i++) {
 		// each layer's word, little-endian, at 0xf1180060 + 4 * layer
@@ -85,12 +85,18 @@ void model3VideoDraw(const struct M3Tilegen* t, uint32_t* out) {
 		data[i] = __builtin_bswap32((uint32_t) v);
 	}
 	memset(out, 0, sizeof(uint32_t) * W * H);
-	// under the 3D, then (the 3D, not drawn yet) over it, in MAME's orders
+	// under the 3D, then over it, in MAME's orders
 	static const int under[4] = {3, 2, 1, 0}, over[4] = {3, 2, 0, 1};
 	for (int i = 0; i < 4; i++) {
 		int const l = under[i];
 		if ((data[l] & 0x80000000) && !(t->layerPriority & (1u << l))) {
 			drawLayer(t, out, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+		}
+	}
+	// the 3D's pixels, where it drew (MAME's model3_renderer::draw)
+	for (int i = 0; i < W * H; i++) {
+		if (fb3d[i] & 0xff000000) {
+			out[i] = fb3d[i] & 0xffffff;
 		}
 	}
 	for (int i = 0; i < 4; i++) {

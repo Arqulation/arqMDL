@@ -7,8 +7,8 @@
 // some Steps have, the 315-5881 some sets have, and the tile generator (model3video.c). As MAME 0.289's
 // model3.cpp, model3_m.cpp and model3_v.cpp have the board (BSD-3-Clause; see
 // LICENSES/BSD-3-Clause-MAME.txt), with its sound board (model2snd.c, with a second SCSP) and digital
-// sound boards (dsb.c, dsb2.c) on its serial link. Not yet: the Real3D's drawing and the comm board's 68000
-// (docs/ROADMAP.md).
+// sound boards (dsb.c, dsb2.c) on its serial link, and the Real3D's drawing (model3real3d.c). Not yet: the
+// comm board's 68000 (docs/ROADMAP.md).
 
 #ifndef ARQ_MDL_MODEL3_H
 #define ARQ_MDL_MODEL3_H
@@ -51,8 +51,8 @@ struct Model3Counts {
 	uint64_t scsiUnknown;      // what the 53C810 stopped on
 	uint32_t scsiUnknownAt;
 	uint64_t dmaWords;         // words moved to the Real3D
-	uint64_t textureUploads;   // textures the Real3D was sent (not drawn yet)
-	uint64_t displayLists;     // display lists ended (not drawn yet)
+	uint64_t textureUploads;   // textures the Real3D was sent
+	uint64_t displayLists;     // display lists ended (each drawn)
 	uint64_t uartBytes;        // bytes written to the sound board's serial link
 	uint64_t commAccesses;     // the comm board's (its 68000 isn't run)
 };

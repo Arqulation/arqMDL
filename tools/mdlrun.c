@@ -42,6 +42,7 @@
 #include "model1io.h"
 #include "model1snd.h"
 #include "model2snd.h"
+#include "model3real3d.h"
 #include "model1video.h"
 #include "driveboard.h"
 
@@ -448,11 +449,11 @@ int main(int argc, char** argv) {
 			printf("PowerPC: %llu instructions, at %08x%s; %llu unmapped accesses (last %08x)\n",
 				(unsigned long long) m->instructions, m->pc, model3Stopped() ? " (checkstopped)" : "",
 				(unsigned long long) m->unmapped, m->unmappedAt);
-			printf("Real3D: %llu display lists, %llu textures, %llu words by DMA (none drawn yet); 53C810: %llu "
+			printf("Real3D: %llu display lists, %llu textures, %llu words by DMA, %llu triangles; 53C810: %llu "
 				"unknown (last %08x); %llu bytes to the sound board, its 68000 %llu instructions; %llu comm board "
 				"accesses\n",
 				(unsigned long long) m->displayLists, (unsigned long long) m->textureUploads,
-				(unsigned long long) m->dmaWords, (unsigned long long) m->scsiUnknown, m->scsiUnknownAt,
+				(unsigned long long) m->dmaWords, (unsigned long long) model3Real3dTriangles, (unsigned long long) m->scsiUnknown, m->scsiUnknownAt,
 				(unsigned long long) m->uartBytes, (unsigned long long) model2sndInstructions,
 				(unsigned long long) m->commAccesses);
 		}

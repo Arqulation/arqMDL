@@ -4,7 +4,7 @@
 
 // Model 3's picture: the tile generator's four 2D layers over and under the Real3D's 3D, as MAME 0.289's
 // model3_v.cpp draws them (BSD-3-Clause; see LICENSES/BSD-3-Clause-MAME.txt). The Real3D's memory is
-// here too; its drawing isn't yet (docs/ROADMAP.md).
+// here too; its drawing is model3real3d.c's.
 
 #ifndef ARQ_MDL_MODEL3VIDEO_H
 #define ARQ_MDL_MODEL3VIDEO_H
@@ -34,9 +34,12 @@ struct M3Real3D {
 	uint32_t textureFifoPos;
 	uint64_t status;     // the status register, which changes at each read
 	uint32_t frames;     // display lists ended
+	uint16_t texture[2][2048 * 1024];  // the two texture sheets
+	uint32_t fb[496 * 384];            // the 3D as last drawn: ARGB, alpha 0 where nothing was
 };
 
-// Draws the field into out (496x384, XRGB8888).
-void model3VideoDraw(const struct M3Tilegen* t, uint32_t* out);
+// Draws the field into out (496x384, XRGB8888): the layers under the 3D, the Real3D's frame buffer
+// (model3real3d.c), then the layers over it.
+void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* out);
 
 #endif

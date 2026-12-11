@@ -1,0 +1,1130 @@
+/* Copyright (c) R. Belmont, Ville Linde, Aaron Giles, Vas Crabb, Ryan Holtz
+ * Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Ported from MAME 0.289's model3_v.cpp and model3.cpp (interleave_vroms), the triangle setup and frustum
+ * clipping of its poly.h, and the colour arithmetic of its rgbutil.h and rgbutil.cpp (all
+ * BSD-3-Clause); see LICENSES/BSD-3-Clause-MAME.txt. */
+
+// The Real3D's picture as MAME draws it. Where MAME's C++ leaves a result to the machine (a float
+// converted to an integer out of range, its bilinear filter's rounding), it is done as MAME on x86-64
+// does it, so that the pictures can be compared with MAME's on any machine. Where MAME reads or writes
+// past the end of its memory, the access wraps or reads 0 instead (each noted where it is done).
+
+#include "model3real3d.h"
+#include "mdl.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+	FB_W = 496,
+	FB_H = 384,
+	SHEET = 2048 * 1024,     // a texture sheet's texels
+	TRI_BUFFER = 50000,      // MAME's TRI_BUFFER_SIZE and TRI_ALPHA_BUFFER_SIZE
+	TRI_ALPHA_BUFFER = 15000,
+	MATRIX_STACK = 256,
+	NODE_BUDGET = 1 << 20,   // culling nodes walked in a frame at most (MAME has no limit: a loop would hang it)
+	VIEWPORT_DEPTH = 64,     // viewports linked before this one, at most (likewise)
+};
+
+// MAME's TRI_PARAM_*
+enum {
+	TP_PAGE = 0x1,
+	TP_MIRROR_U = 0x2,
+	TP_MIRROR_V = 0x4,
+	TP_TEXTURE = 0x8,
+	TP_ALPHA_TEST = 0x10,
+	TP_COLOR_MOD = 0x20,
+};
+
+uint64_t model3Real3dTriangles;
+
+static int step;
+
+// ---- Numbers as MAME has them
+
+static inline float u2f(uint32_t v) {
+	float f;
+	memcpy(&f, &v, sizeof(f));
+	return f;
+}
+
+// A float to an int as x86-64 converts it (cvttss2si): out of range, or NaN, gives INT32_MIN.
+static inline int32_t toInt(float f) {
+	return f >= -2147483648.0f && f < 2147483648.0f ? (int32_t) f : INT32_MIN;
+}
+
+// A float to a uint32_t as gcc does it on x86-64: converted to a 64-bit integer (cvttss2si), its low half.
+static inline uint32_t toU32(float f) {
+	return f > -9223372036854775808.0f && f < 9223372036854775808.0f ? (uint32_t) (uint64_t) (int64_t) f : 0;
+}
+
+static inline uint32_t clamp255(int32_t v) {
+	return (uint32_t) (v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+// rgbaint_t's scale_imm_and_clamp on each of the four channels (alpha too).
+static inline uint32_t scaleImm(uint32_t c, int32_t scale) {
+	uint32_t o = 0;
+	for (int s = 0; s < 32; s += 8) {
+		o |= clamp255((int32_t) (((int64_t) ((c >> s) & 0xff) * scale) >> 8)) << s;
+	}
+	return o;
+}
+
+// rgbaint_t's scale_and_clamp: each channel times the other's.
+static inline uint32_t scaleBy(uint32_t c, uint32_t by) {
+	uint32_t o = 0;
+	for (int s = 0; s < 32; s += 8) {
+		o |= clamp255((int32_t) ((((c >> s) & 0xff) * ((by >> s) & 0xff)) >> 8)) << s;
+	}
+	return o;
+}
+
+// rgbaint_t's blend: factor 256ths of c, the rest of other.
+static inline uint32_t blend(uint32_t c, uint32_t other, uint8_t factor) {
+	uint32_t const f1 = factor, f2 = 256 - f1;
+	uint32_t o = 0;
+	for (int s = 0; s < 32; s += 8) {
+		o |= ((((c >> s) & 0xff) * f1 + ((other >> s) & 0xff) * f2) >> 8) << s;
+	}
+	return o;
+}
+
+// rgbaint_t::bilinear_filter as its SSE2 version (x86-64's) rounds: each row's mix halved before the
+// columns' mix.
+static inline uint32_t bilinear(uint32_t c00, uint32_t c01, uint32_t c10, uint32_t c11, uint8_t u, uint8_t v) {
+	uint32_t o = 0;
+	for (int s = 0; s < 32; s += 8) {
+		uint32_t const top = (((c00 >> s) & 0xff) * (256u - u) + ((c01 >> s) & 0xff) * u) >> 1;
+		uint32_t const bot = (((c10 >> s) & 0xff) * (256u - u) + ((c11 >> s) & 0xff) * u) >> 1;
+		uint32_t const r = (top * (256u - v) + bot * v) >> 15;
+		o |= (r > 255 ? 255 : r) << s;
+	}
+	return o;
+}
+
+static inline uint32_t pal1(uint32_t v) {
+	return (v & 1) ? 0xff : 0;
+}
+
+static inline uint32_t pal4(uint32_t v) {
+	return (v & 15) * 0x11;
+}
+
+static inline uint32_t pal5(uint32_t v) {
+	v &= 31;
+	return v << 3 | v >> 2;
+}
+
+static inline uint32_t argb(uint32_t a, uint32_t r, uint32_t g, uint32_t b) {
+	return a << 24 | r << 16 | g << 8 | b;
+}
+
+// ---- The video ROMs (MAME's interleave_vroms): a 64 MB space of 16-bit words, the two regions' words
+// eight at a time, each pair swapped; with 16 MB or less of them, the first half is zeros.
+
+static const uint8_t *vrom1, *vrom2;
+static uint32_t vrom1Size, vrom2Size, vromStart;
+
+static inline uint32_t vrom16(uint32_t i) {
+	if (i < vromStart || i >= 0x2000000) {
+		return 0;
+	}
+	uint32_t const r = i - vromStart, x = r & 15;
+	uint32_t const k = (((r >> 4) << 3) + (x & 7)) ^ 1;
+	const uint8_t* const v = x < 8 ? vrom1 : vrom2;
+	uint32_t const size = x < 8 ? vrom1Size : vrom2Size;
+	return v && 2 * k + 1 < size ? (uint32_t) (v[2 * k] | v[2 * k + 1] << 8) : 0;  // (past the end: 0)
+}
+
+static inline uint32_t vromWord(uint32_t w) {
+	return vrom16(2 * w) | vrom16(2 * w + 1) << 16;
+}
+
+// ---- Textures (MAME's write_texture16, write_texture8, real3d_upload_texture)
+
+// Where a texture's data comes from: the FIFO's words, or the video ROMs from a word; as MAME reads them,
+// 16 bits at a time, the low half of each word first.
+struct TexSource {
+	const uint32_t* words;  // NULL for the video ROMs
+	uint32_t count;
+	uint32_t vromAddress;
+};
+
+static inline uint32_t src16(const struct TexSource* s, uint32_t k) {
+	if (!s->words) {
+		return vrom16(2 * s->vromAddress + k);
+	}
+	uint32_t const w = k / 2;
+	return w < s->count ? (s->words[w] >> ((k & 1) ? 16 : 0)) & 0xffff : 0;  // (past the FIFO: 0)
+}
+
+static const uint8_t decode16[64] = {
+	0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+	16, 17, 20, 21, 24, 25, 28, 29, 18, 19, 22, 23, 26, 27, 30, 31,
+	32, 33, 36, 37, 40, 41, 44, 45, 34, 35, 38, 39, 42, 43, 46, 47,
+	48, 49, 52, 53, 56, 57, 60, 61, 50, 51, 54, 55, 58, 59, 62, 63,
+};
+
+static const uint8_t decode8[32] = {
+	1, 3, 5, 7, 0, 2, 4, 6, 9, 11, 13, 15, 8, 10, 12, 14,
+	17, 19, 21, 23, 16, 18, 20, 22, 25, 27, 29, 31, 24, 26, 28, 30,
+};
+
+// (A texture placed past the sheet's last row wraps to its first, where MAME writes past its end.)
+static void write16(uint16_t* sheet, int xpos, int ypos, int width, int height, const struct TexSource* s, uint32_t* at) {
+	for (int y = ypos; y < ypos + height; y += 8) {
+		for (int x = xpos; x < xpos + width; x += 8) {
+			uint32_t t = (uint32_t) (y * 2048 + x);
+			int b = 0;
+			for (int j = 0; j < 8; j++) {
+				for (int i = 0; i < 8; i++) {
+					sheet[t++ & (SHEET - 1)] = (uint16_t) src16(s, *at + decode16[b ^ 1]);
+					b++;
+				}
+				t += 2048 - 8;
+			}
+			*at += 64;
+		}
+	}
+}
+
+static void write8(uint16_t* sheet, int xpos, int ypos, int width, int height, bool upper, bool lower,
+		const struct TexSource* s, uint32_t* at) {
+	for (int y = ypos; y < ypos + height; y += 8) {
+		for (int x = xpos; x < xpos + width; x += 8) {
+			uint32_t t = (uint32_t) (y * 2048 + x);
+			int b = 0;
+			for (int j = 0; j < 8; j++) {
+				for (int i = 0; i < 8; i += 2) {
+					uint32_t const d = src16(s, *at + decode8[b]);
+					uint16_t* p = &sheet[t++ & (SHEET - 1)];
+					if (upper) {
+						*p = (uint16_t) ((*p & 0xff) | (d & 0xff00));
+					}
+					if (lower) {
+						*p = (uint16_t) ((*p & 0xff00) | ((d >> 8) & 0xff));
+					}
+					p = &sheet[t++ & (SHEET - 1)];
+					if (upper) {
+						*p = (uint16_t) ((*p & 0xff) | ((d & 0xff) << 8));
+					}
+					if (lower) {
+						*p = (uint16_t) ((*p & 0xff00) | (d & 0xff));
+					}
+					b++;
+				}
+				t += 2048 - 8;
+			}
+			*at += 32;
+		}
+	}
+}
+
+static const int mipCoords[9][2] = {
+	{1024, 512}, {1536, 768}, {1792, 896}, {1920, 960}, {1984, 992},
+	{2016, 1008}, {2032, 1016}, {2040, 1020}, {2044, 1022},
+};
+static const int mipDivider[9] = {2, 4, 8, 16, 32, 64, 128, 256, 512};
+
+static void invalidate(int page, int x, int y, int w, int h);
+
+static void writeLevels(uint16_t* sheet, int x, int y, int w, int h, int xpos, int ypos, int mipmap, bool bitdepth,
+		bool upper, bool lower, const struct TexSource* s) {
+	uint32_t at = 0;
+	while (w >= 8 && h >= 8) {
+		if (bitdepth) {
+			write16(sheet, x, y, w, h, s, &at);
+		} else {
+			write8(sheet, x, y, w, h, upper, lower, s, &at);
+		}
+		w /= 2;
+		h /= 2;
+		if (mipmap >= 9) {
+			break;  // (MAME would read past its table: a texture this large isn't one a set sends)
+		}
+		x = mipCoords[mipmap][0] + xpos / mipDivider[mipmap];
+		y = mipCoords[mipmap][1] + ypos / mipDivider[mipmap];
+		mipmap++;
+	}
+}
+
+static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* s) {
+	int const width = 32 << ((header >> 14) & 7), height = 32 << ((header >> 17) & 7);
+	int const xpos = (int) (header & 0x3f) * 32, ypos = (int) ((header >> 7) & 0x1f) * 32;
+	int const page = (header >> 20) & 1;
+	bool const bitdepth = (header >> 23) & 1, upper = (header >> 22) & 1, lower = (header >> 21) & 1;
+	uint16_t* const sheet = r->texture[page];
+	switch (header >> 24) {
+	case 0x00:  // with its mipmaps
+		writeLevels(sheet, xpos, ypos, width, height, xpos, ypos, 0, bitdepth, upper, lower, s);
+		break;
+	case 0x01: {  // without
+		uint32_t at = 0;
+		if (bitdepth) {
+			write16(sheet, xpos, ypos, width, height, s, &at);
+		} else {
+			write8(sheet, xpos, ypos, width, height, upper, lower, s, &at);
+		}
+		break;
+	}
+	case 0x02:  // only its mipmaps
+		writeLevels(sheet, mipCoords[0][0] + xpos / mipDivider[0], mipCoords[0][1] + ypos / mipDivider[0], width / 2,
+			height / 2, xpos, ypos, 1, bitdepth, upper, lower, s);
+		break;
+	default:  // 0x80 (a gamma table?) and anything else: nothing
+		return;
+	}
+	invalidate(page, (int) (header & 0x3f), (int) ((header >> 7) & 0x1f), width, height);
+}
+
+void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t header) {
+	struct TexSource const s = {NULL, 0, address};
+	upload(r, header, &s);
+}
+
+// ---- Textures decoded (MAME's get_texture and its cache)
+//
+// A texture as MAME's cache has it, decoded to ARGB, by its sheet, place (in 32-texel units), size (as
+// 32 << width) and format; its mirrored halves are worked out as it is read rather than stored. An upload
+// drops every decoded texture it overlaps: MAME drops only those that start in the tiles it covers.
+
+struct Tex {
+	uint32_t* data;
+	uint8_t page, x, y, width, height, format;
+	struct Tex* next;
+};
+
+static struct Tex* cache[2][32][64];
+
+static void dropTex(struct Tex** link) {
+	struct Tex* const t = *link;
+	*link = t->next;
+	free(t->data);
+	free(t);
+}
+
+static void invalidate(int page, int x, int y, int w, int h) {
+	int const x1 = x * 32 + w, y1 = y * 32 + h;
+	for (int ty = 0; ty < 32; ty++) {
+		for (int tx = 0; tx < 64; tx++) {
+			struct Tex** link = &cache[page][ty][tx];
+			while (*link) {
+				struct Tex const* t = *link;
+				int const tx0 = t->x * 32, ty0 = t->y * 32;
+				if (tx0 < x1 && tx0 + (32 << t->width) > x * 32 && ty0 < y1 && ty0 + (32 << t->height) > y * 32) {
+					dropTex(link);
+				} else {
+					link = &(*link)->next;
+				}
+			}
+		}
+	}
+}
+
+void model3Real3dLoaded(void) {
+	for (int p = 0; p < 2; p++) {
+		for (int ty = 0; ty < 32; ty++) {
+			for (int tx = 0; tx < 64; tx++) {
+				while (cache[p][ty][tx]) {
+					dropTex(&cache[p][ty][tx]);
+				}
+			}
+		}
+	}
+}
+
+static uint32_t texel(uint32_t t, int format) {
+	switch (format) {
+	case 0: return argb(pal1(~t >> 15), pal5(t >> 10), pal5(t >> 5), pal5(t));    // 1-5-5-5
+	case 1: case 2: return argb(pal4(t >> 4), pal4(t), pal4(t), pal4(t));           // A4L4, low byte
+	case 3: return argb(pal4(t >> 12), pal4(t >> 8), pal4(t >> 8), pal4(t >> 8));   // A4L4, high byte
+	case 4: return argb(pal4(t >> 8), pal4(t >> 12), pal4(t >> 12), pal4(t >> 12)); // L4A4, high byte
+	case 5: return argb(0xff, t & 0xff, t & 0xff, t & 0xff);                         // L8, low byte
+	case 6: return argb(0xff, t >> 8, t >> 8, t >> 8);                               // L8, high byte
+	default: return argb(pal4(t), pal4(t >> 12), pal4(t >> 8), pal4(t >> 4));       // 4-4-4-4
+	}
+}
+
+static const struct Tex* getTexture(const struct M3Real3D* r, int page, int x, int y, int width, int height, int format) {
+	for (struct Tex* t = cache[page][y][x]; t; t = t->next) {
+		if (t->width == width && t->height == height && t->format == format) {
+			return t;
+		}
+	}
+	int const pw = 32 << width, ph = 32 << height;
+	struct Tex* const t = malloc(sizeof(*t));
+	uint32_t* const data = malloc(sizeof(uint32_t) * (size_t) pw * (size_t) ph);
+	if (!t || !data) {
+		free(t);
+		free(data);
+		return NULL;
+	}
+	*t = (struct Tex) {data, (uint8_t) page, (uint8_t) x, (uint8_t) y, (uint8_t) width, (uint8_t) height,
+		(uint8_t) format, cache[page][y][x]};
+	cache[page][y][x] = t;
+	const uint16_t* const sheet = r->texture[page];
+	for (int ty = 0; ty < ph; ty++) {
+		uint32_t const row = (uint32_t) ((y * 32 + ty) * 2048 + x * 32);
+		for (int tx = 0; tx < pw; tx++) {
+			data[ty * pw + tx] = texel(sheet[(row + (uint32_t) tx) & (SHEET - 1)], format);  // (wrapping as written)
+		}
+	}
+	return t;
+}
+
+// A texel of the texture with its mirrored halves (2 * pw by 2 * ph), as MAME stores it.
+static inline uint32_t fetch(const struct Tex* t, uint32_t u, uint32_t v) {
+	uint32_t const pw = 32u << t->width, ph = 32u << t->height;
+	if (u >= pw) {
+		u = 2 * pw - 1 - u;
+	}
+	if (v >= ph) {
+		v = 2 * ph - 1 - v;
+	}
+	return t->data[v * pw + u];
+}
+
+// ---- Matrices (MAME's, row vectors on the left)
+
+typedef float Matrix[4][4];
+
+static void multiply(const Matrix a, const Matrix b, Matrix out) {
+	Matrix tmp;
+	for (int i = 0; i < 4; i++) {
+		for (int j = 0; j < 4; j++) {
+			tmp[i][j] = (a[i][0] * b[0][j]) + (a[i][1] * b[1][j]) + (a[i][2] * b[2][j]) + (a[i][3] * b[3][j]);
+		}
+	}
+	memcpy(out, tmp, sizeof(tmp));
+}
+
+static void multiplyVector(const Matrix m, const float* v, float* p) {
+	for (int j = 0; j < 4; j++) {
+		p[j] = (v[0] * m[0][j]) + (v[1] * m[1][j]) + (v[2] * m[2][j]) + (v[3] * m[3][j]);
+	}
+}
+
+// ---- The walk's state (none of it kept between frames)
+
+// A vertex for clipping (poly.h's frustum_clip_vertex<float, 4>): x, y, z, w, then u, v and intensity.
+struct ClipVertex {
+	float x, y, z, w;
+	float p[4];
+};
+
+struct Tri {
+	struct ClipVertex v[3];
+	const struct Tex* texture;
+	uint32_t param;
+	int transparency;
+	uint32_t color;
+};
+
+static struct {
+	const struct M3Real3D* r;
+	Matrix stack[MATRIX_STACK];
+	int stackPtr;
+	Matrix projection, coordinateSystem;
+	float viewportX, viewportY, viewportWidth, viewportHeight, viewportNear, viewportFar;
+	uint32_t matrixBase;
+	float light[3], lightIntensity, ambient;
+	int listDepth;
+	uint32_t nodes;  // culling nodes walked this frame
+	int triCount, alphaCount;
+	int triIndex[4], alphaIndex[4];
+} w;
+
+static struct Tri tris[TRI_BUFFER], alphaTris[TRI_ALPHA_BUFFER];
+static float zb[FB_W * FB_H];
+
+// MAME's get_memory_pointer, word by word: the display list's RAM (from 0x800000) or the culling RAM.
+// (Past either: 0, where MAME stops with an error or reads past them.)
+static inline uint32_t mem(uint32_t address) {
+	if (address & 0x800000) {
+		uint32_t const i = address & 0x7fffff;
+		return i < 0x100000 / 4 ? w.r->displayList[i] : 0;
+	}
+	return address < 0x400000 / 4 ? w.r->culling[address] : 0;
+}
+
+static inline float memf(uint32_t address) {
+	return u2f(mem(address));
+}
+
+static void loadMatrix(int n, Matrix out) {
+	uint32_t const a = w.matrixBase + (uint32_t) n * 12;
+	float m[12];
+	for (int i = 0; i < 12; i++) {
+		m[i] = memf(a + (uint32_t) i);
+	}
+	out[0][0] = m[3]; out[0][1] = m[6]; out[0][2] = m[9]; out[0][3] = 0.0f;
+	out[1][0] = m[4]; out[1][1] = m[7]; out[1][2] = m[10]; out[1][3] = 0.0f;
+	out[2][0] = m[5]; out[2][1] = m[8]; out[2][2] = m[11]; out[2][3] = 0.0f;
+	out[3][0] = m[0]; out[3][1] = m[1]; out[3][2] = m[2]; out[3][3] = 1.0f;
+}
+
+static void setProjection(float left, float right, float top, float bottom, float near, float far) {
+	float const l = near * tanf(left * 0.5f), r = near * tanf(right * 0.5f);
+	float const t = near * tanf(top * 0.5f), b = near * tanf(bottom * 0.5f);
+	Matrix* const p = &w.projection;
+	(*p)[0][0] = (2.0f * near) / (l - r);
+	(*p)[0][1] = 0.0f;
+	(*p)[0][2] = (r + l) / (r - l);
+	(*p)[0][3] = 0.0f;
+	(*p)[1][0] = 0.0f;
+	(*p)[1][1] = (2.0f * near) / (t - b);
+	(*p)[1][2] = (t + b) / (t - b);
+	(*p)[1][3] = 0.0f;
+	(*p)[2][0] = 0.0f;
+	(*p)[2][1] = 0.0f;
+	(*p)[2][2] = -(far + near) / (far - near);
+	(*p)[2][3] = -(2.0f * far * near) / (far - near);
+	(*p)[3][0] = 0.0f;
+	(*p)[3][1] = 0.0f;
+	(*p)[3][2] = -1.0f;
+	(*p)[3][3] = 0.0f;
+}
+
+// ---- Clipping (poly.h's frustum_clip_w, frustum_clip and frustum_clip_all)
+
+static inline void lerpVertex(struct ClipVertex* o, const struct ClipVertex* a, const struct ClipVertex* b, float t) {
+	o->x = a->x + ((b->x - a->x) * t);
+	o->y = a->y + ((b->y - a->y) * t);
+	o->z = a->z + ((b->z - a->z) * t);
+	o->w = a->w + ((b->w - a->w) * t);
+	for (int i = 0; i < 4; i++) {
+		o->p[i] = a->p[i] + ((b->p[i] - a->p[i]) * t);
+	}
+}
+
+static int clipW(struct ClipVertex* v, int n) {
+	if (n <= 0) {
+		return 0;
+	}
+	float const W_PLANE = 0.000001f;
+	struct ClipVertex out[16];
+	int count = 0, prev = n - 1;
+	for (int i = 0; i < n; i++) {
+		int const side1 = v[i].w < W_PLANE ? -1 : 1, side2 = v[prev].w < W_PLANE ? -1 : 1;
+		if (side1 * side2 < 0) {
+			float const wdiv = v[prev].w - v[i].w;
+			if (wdiv == 0.0f) {
+				return 0;
+			}
+			lerpVertex(&out[count++], &v[prev], &v[i], fabsf((W_PLANE - v[prev].w) / wdiv));
+		}
+		if (side1 > 0) {
+			out[count++] = v[i];
+		}
+		prev = i;
+	}
+	memcpy(v, out, sizeof(out[0]) * (size_t) count);
+	return count;
+}
+
+static inline float axisOf(const struct ClipVertex* v, int axis) {
+	return axis == 0 ? v->x : axis == 1 ? v->y : v->z;
+}
+
+static int clipAxis(struct ClipVertex* v, int n, int axis, int sign) {
+	if (n <= 0) {
+		return 0;
+	}
+	struct ClipVertex out[16];
+	int count = 0, prev = n - 1;
+	for (int i = 0; i < n; i++) {
+		float a1 = axisOf(&v[i], axis), a2 = axisOf(&v[prev], axis);
+		if (!sign) {
+			a1 = -a1;
+			a2 = -a2;
+		}
+		int const side1 = a1 <= v[i].w ? 1 : -1, side2 = a2 <= v[prev].w ? 1 : -1;
+		if (side1 * side2 < 0) {
+			float const wdiv = (v[prev].w - a2) - (v[i].w - a1);
+			if (wdiv == 0.0f) {
+				return 0;
+			}
+			lerpVertex(&out[count++], &v[prev], &v[i], fabsf((v[prev].w - a2) / wdiv));
+		}
+		if (side1 > 0) {
+			out[count++] = v[i];
+		}
+		prev = i;
+	}
+	memcpy(v, out, sizeof(out[0]) * (size_t) count);
+	return count;
+}
+
+static int clipAll(struct ClipVertex* v, int n) {
+	n = clipW(v, n);
+	for (int axis = 0; axis < 3; axis++) {
+		n = clipAxis(v, n, axis, 0);
+		n = clipAxis(v, n, axis, 1);
+	}
+	return n;
+}
+
+// ---- Models (MAME's draw_model)
+
+// A model's words: from the video ROMs, or (below their first 4 MB, which it overlays) the polygon RAM,
+// by where the model starts. (A model running on past the polygon RAM's end reads 0 there.)
+static inline uint32_t modelWord(bool vrom, uint32_t a) {
+	return vrom ? vromWord(a) : a < 0x100000 ? w.r->polygon[a] : 0;
+}
+
+struct Vertex {
+	float x, y, z, u, v, nx, ny, nz;
+};
+
+static struct Tri* pushTri(bool alpha) {
+	if (!alpha) {
+		return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
+	}
+	return w.alphaCount < TRI_ALPHA_BUFFER ? &alphaTris[w.alphaCount++] : NULL;
+}
+
+static void drawModel(uint32_t addr) {
+	uint32_t index = addr;
+	bool const vrom = addr >= 0x100000;
+	bool last = false, first = true;
+	struct Vertex vertex[4], prev[4];
+	struct ClipVertex clip[16];
+	Matrix transform, vp, coord;
+	memset(coord, 0, sizeof(coord));
+	coord[0][0] = w.coordinateSystem[0][1];
+	coord[1][1] = w.coordinateSystem[1][2];
+	coord[2][2] = -w.coordinateSystem[2][0];
+	coord[3][3] = 1.0f;
+	// positions: 17.7 fixed point on Step 1.0, 13.11 on the others
+	float const fraction = step < 0x15 ? 1.0f / 128.0f : 1.0f / 2048.0f;
+	memcpy(transform, w.stack[w.stackPtr], sizeof(transform));
+	multiply(transform, coord, transform);
+	multiply(transform, w.projection, vp);
+	memset(prev, 0, sizeof(prev));
+
+	while (!last) {
+		uint32_t header[7];
+		for (int i = 0; i < 7; i++) {
+			header[i] = modelWord(vrom, index++);
+		}
+		if (first && (header[0] & 0x0f) != 0) {
+			return;
+		}
+		first = false;
+		if (header[6] == 0) {
+			return;
+		}
+		if (header[1] & 0x4) {
+			last = true;
+		}
+		if ((header[0] & 0x300) == 0x300) {
+			return;
+		}
+		int n = (header[0] & 0x40) ? 4 : 3;
+		float const uvScale = (header[1] & 0x40) ? 1.0f : (1.0f / 8.0f);  // 16.0 or 13.3
+		// (the polygon's normal, header[1] to [3], is only for MAME's back-face test, whose result it ignores)
+		int vi = 0;
+		for (int v = 0; v < 4; v++) {
+			if (header[0] & (1u << v)) {
+				vertex[vi++] = prev[v];
+			}
+		}
+		for (; vi < n; vi++) {
+			uint32_t const xw = modelWord(vrom, index++), yw = modelWord(vrom, index++);
+			uint32_t const zw = modelWord(vrom, index++), uv = modelWord(vrom, index++);
+			vertex[vi].x = (float) ((int32_t) xw >> 8) * fraction;
+			vertex[vi].y = (float) ((int32_t) yw >> 8) * fraction;
+			vertex[vi].z = (float) ((int32_t) zw >> 8) * fraction;
+			vertex[vi].u = (float) (uint16_t) (uv >> 16);
+			vertex[vi].v = (float) (uint16_t) uv;
+			vertex[vi].nx = (float) (int8_t) xw / 127.0f;
+			vertex[vi].ny = (float) (int8_t) yw / 127.0f;
+			vertex[vi].nz = (float) (int8_t) zw / 127.0f;
+		}
+		memcpy(prev, vertex, sizeof(prev));
+
+		uint32_t const color = (header[1] & 0x2) ? (header[4] >> 8) & 0xffffff : w.r->polygon[0x400 + ((header[4] >> 8) & 0x7ff)];
+		int const transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
+
+		for (int i = 0; i < n; i++) {
+			float const vect[4] = {vertex[i].x, vertex[i].y, vertex[i].z, 1.0f};
+			float p[4];
+			multiplyVector(vp, vect, p);
+			clip[i].x = p[0];
+			clip[i].y = p[1];
+			clip[i].z = p[2];
+			clip[i].w = p[3];
+			clip[i].p[0] = vertex[i].u * uvScale * 256.0f;  // (8 bits below the texel for the filter)
+			clip[i].p[1] = vertex[i].v * uvScale * 256.0f;
+			clip[i].p[3] = 0.0f;
+			float nv[3];
+			for (int j = 0; j < 3; j++) {
+				nv[j] = (vertex[i].nx * transform[j][0]) + (vertex[i].ny * transform[j][1]) + (vertex[i].nz * transform[j][2]);
+			}
+			float intensity;
+			if ((header[6] & 0x10000) == 0) {
+				float dot = (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
+				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
+				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
+				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f ? 255.0f : intensity;
+			} else {
+				intensity = 255.0f;
+			}
+			clip[i].p[2] = intensity;
+		}
+
+		n = clipAll(clip, n);
+		for (int i = 0; i < n; i++) {
+			float const oow = 1.0f / clip[i].w;
+			clip[i].x *= oow;
+			clip[i].y *= oow;
+			clip[i].z *= oow;
+			clip[i].p[0] *= oow;
+			clip[i].p[1] *= oow;
+			clip[i].x = (((clip[i].x * 0.5f) + 0.5f) * w.viewportWidth) + w.viewportX;
+			clip[i].y = (((clip[i].y * 0.5f) + 0.5f) * w.viewportHeight) + w.viewportY;
+			clip[i].z = (((clip[i].z * 0.5f) + 0.5f) * (w.viewportFar - w.viewportNear)) + w.viewportNear;
+		}
+		// (MAME works out a back face, then draws it anyway)
+
+		bool colormod = false;
+		const struct Tex* texture = NULL;
+		if (header[6] & 0x400) {
+			int const texX = (int) (((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)), texY = (int) (header[5] & 0x1f);
+			int const texW = (int) ((header[3] >> 3) & 7), texH = (int) (header[3] & 7);
+			int const format = (int) ((header[6] >> 7) & 7);
+			if (format != 7) {
+				colormod = (header[3] >> 7) & 1;  // colour modulation, unless a colour texture
+			}
+			if (texW >= 6 || texH >= 6) {
+				return;
+			}
+			texture = getTexture(w.r, (header[4] & 0x40) ? 1 : 0, texX, texY, texW, texH, format);
+			if (!texture) {
+				return;
+			}
+		}
+		for (int i = 2; i < n; i++) {
+			// translucent, or any transparency: drawn after, back to front
+			bool const alpha = (header[6] & 0x1) || ((header[6] & 0x800000) == 0);
+			struct Tri* const t = pushTri(alpha);
+			if (!t) {
+				return;
+			}
+			t->v[0] = clip[0];
+			t->v[1] = clip[i - 1];
+			t->v[2] = clip[i];
+			t->texture = texture;
+			t->transparency = transparency;
+			t->color = color;
+			t->param = ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
+				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
+				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0);
+		}
+	}
+}
+
+// ---- The display list (MAME's traverse_list4, traverse_list, process_link, draw_block, draw_viewport)
+
+static void drawBlock(uint32_t address);
+
+static void traverseList(uint32_t address) {
+	if (w.listDepth > 2) {
+		return;
+	}
+	w.listDepth++;
+	uint32_t ptr = 0;
+	for (;;) {
+		uint32_t const a = mem(address + ptr++);
+		if (a & 0x02000000) {
+			break;
+		}
+		if (a == 0 || (a >> 24) != 0) {
+			ptr--;
+			break;
+		}
+		if (ptr >= 0x100000) {
+			break;  // (no end in the RAM: MAME would read on past it)
+		}
+	}
+	while (ptr > 0) {
+		uint32_t const a = mem(address + --ptr) & 0xffffff;
+		if (a != 0 && a != 0x800800) {
+			drawBlock(a);
+		}
+	}
+	w.listDepth--;
+}
+
+static void processLink(uint32_t link) {
+	if (link == 0 || link == 0x0fffffff || link == 0x00800800 || link == 0x01000000) {
+		return;
+	}
+	switch (link >> 24) {
+	case 0x00:
+		drawBlock(link & 0xffffff);
+		break;
+	case 0x01: case 0x03:
+		drawModel(link & 0xffffff);
+		break;
+	case 0x04:
+		traverseList(link & 0xffffff);
+		break;
+	}
+}
+
+static void drawBlock(uint32_t address) {
+	if (++w.nodes > NODE_BUDGET) {
+		return;
+	}
+	int const offset = step < 0x15 ? 2 : 0;
+	uint32_t const n0 = mem(address);
+	uint32_t const link = mem(address + 7 - (uint32_t) offset);
+	int const nodeMatrix = (int) (mem(address + 3 - (uint32_t) offset) & 0xfff);
+	Matrix matrix;
+	loadMatrix(nodeMatrix, matrix);
+	if (w.stackPtr + 1 >= MATRIX_STACK) {
+		return;  // (MAME stops with an error)
+	}
+	w.stackPtr++;
+	memcpy(w.stack[w.stackPtr], w.stack[w.stackPtr - 1], sizeof(Matrix));
+	if (n0 & 0x10) {
+		Matrix t = {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f},
+			{memf(address + 4 - (uint32_t) offset), memf(address + 5 - (uint32_t) offset), memf(address + 6 - (uint32_t) offset), 1.0f}};
+		multiply(t, w.stack[w.stackPtr], w.stack[w.stackPtr]);
+	} else if (nodeMatrix != 0) {
+		multiply(matrix, w.stack[w.stackPtr], w.stack[w.stackPtr]);
+	}
+	if (n0 & 0x08) {
+		drawModel(mem(link & 0xffffff) & 0xffffff);  // (traverse_list4: its LOD not looked at)
+	} else {
+		processLink(link);
+	}
+	w.stackPtr--;
+	if ((n0 & 0x7) != 0x6) {
+		processLink(mem(address + 8 - (uint32_t) offset));
+	}
+}
+
+static void drawViewport(int pri, uint32_t address, int depth) {
+	uint32_t const link = mem(address + 1);
+	if (link != 0x01000000 && link != 0 && depth < VIEWPORT_DEPTH) {
+		drawViewport(pri, link, depth + 1);
+	}
+	uint32_t node[37];
+	for (uint32_t i = 0; i < 37; i++) {
+		node[i] = mem(address + i);
+	}
+	if (pri != (int) ((node[0] >> 3) & 3)) {
+		return;
+	}
+	w.viewportX = (float) (node[26] & 0xffff) / 16.0f;       // 12.4
+	w.viewportY = (float) ((node[26] >> 16) & 0xffff) / 16.0f;
+	w.viewportWidth = (float) (node[20] & 0xffff) / 4.0f;    // 14.2
+	w.viewportHeight = (float) ((node[20] >> 16) & 0xffff) / 4.0f;
+	w.viewportNear = 1.0f;
+	w.viewportFar = 100000.0f;
+	float const left = (float) atan2(u2f(node[12]), u2f(node[13]));
+	float const right = -(float) atan2(u2f(node[16]), -u2f(node[17]));
+	float const top = (float) atan2(u2f(node[14]), u2f(node[15]));
+	float const bottom = -(float) atan2(u2f(node[18]), -u2f(node[19]));
+	setProjection(left, right, top, bottom, w.viewportNear, w.viewportFar);
+	w.matrixBase = node[22];
+	w.light[0] = u2f(node[5]);
+	w.light[1] = u2f(node[6]);
+	w.light[2] = u2f(node[4]);
+	w.lightIntensity = u2f(node[7]);
+	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
+	loadMatrix(0, w.coordinateSystem);
+	processLink(node[2]);
+}
+
+// ---- Drawing (MAME's model3_renderer, by poly.h's render_triangle)
+
+struct RVtx {
+	float x, y;
+	float p[5];
+};
+
+struct TriData {
+	const struct Tex* texture;
+	uint32_t color, param;
+	int transparency;
+};
+
+typedef void (*SpanFn)(uint32_t* fb, int y, int x0, int x1, const float* start, const float* dpdx, const struct TriData* d);
+
+static int32_t roundCoordinate(float value) {
+	if (value >= 2147483648.0f) {
+		return INT32_MAX;
+	}
+	float const ipart = floorf(value);
+	if (ipart < -2147483648.0f) {
+		return INT32_MIN;
+	}
+	return toInt(ipart) + (value - ipart > 0.5f ? 1 : 0);
+}
+
+static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const struct RVtx* b, const struct RVtx* c,
+		SpanFn span, const struct TriData* d) {
+	const struct RVtx *v1 = a, *v2 = b, *v3 = c, *t;
+	if (v2->y < v1->y) {
+		t = v1, v1 = v2, v2 = t;
+	}
+	if (v3->y < v2->y) {
+		t = v2, v2 = v3, v3 = t;
+		if (v2->y < v1->y) {
+			t = v1, v1 = v2, v2 = t;
+		}
+	}
+	int32_t const v1y = roundCoordinate(v1->y), v3y = roundCoordinate(v3->y);
+	int32_t const v1yclip = v1y > 0 ? v1y : 0;
+	int32_t const v3yclip = v3y < FB_H ? v3y : FB_H;
+	if (v3yclip - v1yclip <= 0) {
+		return;
+	}
+	float const dxdy12 = (v2->y == v1->y) ? 0.0f : (v2->x - v1->x) / (v2->y - v1->y);
+	float const dxdy13 = (v3->y == v1->y) ? 0.0f : (v3->x - v1->x) / (v3->y - v1->y);
+	float const dxdy23 = (v3->y == v2->y) ? 0.0f : (v3->x - v2->x) / (v3->y - v2->y);
+	float pstart[5], pdx[5], pdy[5];
+	float const a00 = v2->y - v3->y, a01 = v3->x - v2->x, a02 = v2->x * v3->y - v3->x * v2->y;
+	float const a10 = v3->y - v1->y, a11 = v1->x - v3->x, a12 = v3->x * v1->y - v1->x * v3->y;
+	float const a20 = v1->y - v2->y, a21 = v2->x - v1->x, a22 = v1->x * v2->y - v2->x * v1->y;
+	float const det = a02 + a12 + a22;
+	if (fabsf(det) < 0.00001f) {
+		for (int i = 0; i < np; i++) {
+			pdx[i] = pdy[i] = 0.0f;
+			pstart[i] = v1->p[i];
+		}
+	} else {
+		float const idet = 1.0f / det;
+		for (int i = 0; i < np; i++) {
+			pdx[i] = idet * (v1->p[i] * a00 + v2->p[i] * a10 + v3->p[i] * a20);
+			pdy[i] = idet * (v1->p[i] * a01 + v2->p[i] * a11 + v3->p[i] * a21);
+			pstart[i] = idet * (v1->p[i] * a02 + v2->p[i] * a12 + v3->p[i] * a22);
+		}
+	}
+	for (int32_t y = v1yclip; y < v3yclip; y++) {
+		float const fully = (float) y + 0.5f;
+		float const startx = v1->x + (fully - v1->y) * dxdy13;
+		float const stopx = fully < v2->y ? v1->x + (fully - v1->y) * dxdy12 : v2->x + (fully - v2->y) * dxdy23;
+		int32_t istartx = roundCoordinate(startx), istopx = roundCoordinate(stopx);
+		if (istartx > istopx) {
+			int32_t const s = istartx;
+			istartx = istopx;
+			istopx = s;
+		}
+		istartx = istartx > 0 ? istartx : 0;
+		istopx = istopx < FB_W ? istopx : FB_W;
+		if (istartx >= istopx) {
+			continue;
+		}
+		float const fullstartx = (float) istartx + 0.5f;
+		float start[5];
+		for (int i = 0; i < np; i++) {
+			start[i] = pstart[i] + fullstartx * pdx[i] + fully * pdy[i];
+		}
+		span(fb, y, istartx, istopx, start, pdx, d);
+	}
+}
+
+// TEX_FETCH_BILINEAR: the texel at (u, v) in 256ths, perspective-corrected.
+static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float voz, uint32_t umask, uint32_t vmask) {
+	float const intz = 1.0f / ooz;
+	uint32_t const u = toU32(uoz * intz), v = toU32(voz * intz);
+	uint32_t const u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
+	uint32_t const u2 = (u1 + 1) & umask, v2 = (v1 + 1) & vmask;
+	return bilinear(fetch(t, u1, v1), fetch(t, u2, v1), fetch(t, u1, v2), fetch(t, u2, v2), (uint8_t) u, (uint8_t) v);
+}
+
+static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	uint32_t* const row = fb + y * FB_W;
+	float* const zrow = zb + y * FB_W;
+	float z = s[0], in = s[1];
+	for (int x = x0; x < x1; x++) {
+		if (z <= zrow[x]) {
+			row[x] = 0xff000000 | (scaleImm(td->color, toInt(in)) & 0xffffff);
+			zrow[x] = z;
+		}
+		in += d[1];
+		z += d[0];
+	}
+}
+
+static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	uint32_t* const row = fb + y * FB_W;
+	float* const zrow = zb + y * FB_W;
+	float z = s[0], in = s[1];
+	int const trans = (td->transparency << 3) | (td->transparency >> 2);
+	for (int x = x0; x < x1; x++) {
+		if (z <= zrow[x]) {
+			uint32_t c = scaleImm(td->color, toInt(in));
+			if (trans != 0xff) {
+				c = blend(c, row[x], (uint8_t) trans);
+			}
+			row[x] = 0xff000000 | (c & 0xffffff);
+		}
+		in += d[1];
+		z += d[0];
+	}
+}
+
+// The textured spans' kinds (MAME's draw_scanline_tex, _tex_colormod, _tex_contour and _tex_alpha).
+enum { TEX_PLAIN, TEX_COLORMOD, TEX_CONTOUR, TEX_ALPHA };
+
+static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td,
+		int kind) {
+	uint32_t* const row = fb + y * FB_W;
+	float* const zrow = zb + y * FB_W;
+	const struct Tex* const t = td->texture;
+	float z = s[0], ooz = s[1], uoz = s[2], voz = s[3], in = s[4];
+	uint32_t const umask = (((td->param & TP_MIRROR_U) ? 64u : 32u) << t->width) - 1;
+	uint32_t const vmask = (((td->param & TP_MIRROR_V) ? 64u : 32u) << t->height) - 1;
+	for (int x = x0; x < x1; x++) {
+		if (z <= zrow[x]) {
+			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask);
+			switch (kind) {
+			case TEX_PLAIN:
+				row[x] = 0xff000000 | (scaleImm(tx, toInt(in)) & 0xffffff);
+				zrow[x] = z;
+				break;
+			case TEX_COLORMOD:
+				row[x] = 0xff000000 | (scaleImm(scaleBy(tx, td->color), toInt(in)) & 0xffffff);
+				zrow[x] = z;
+				break;
+			case TEX_CONTOUR: {
+				uint32_t const fa = tx >> 24;
+				if (fa >= 0xf8) {
+					uint32_t const c = scaleImm(scaleBy(tx, td->color), toInt(in));
+					row[x] = 0xff000000 | (blend(c, row[x], (uint8_t) fa) & 0xffffff);
+					zrow[x] = z;
+				}
+				break;
+			}
+			default: {
+				uint32_t const fa = tx >> 24;
+				if (fa != 0) {
+					row[x] = 0xff000000 | (blend(scaleImm(tx, toInt(in)), row[x], (uint8_t) fa) & 0xffffff);
+				}
+				break;
+			}
+			}
+		}
+		ooz += d[1];
+		uoz += d[2];
+		voz += d[3];
+		in += d[4];
+		z += d[0];
+	}
+}
+
+static void spanTexPlain(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	spanTex(fb, y, x0, x1, s, d, td, TEX_PLAIN);
+}
+
+static void spanTexColormod(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	spanTex(fb, y, x0, x1, s, d, td, TEX_COLORMOD);
+}
+
+static void spanTexContour(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	spanTex(fb, y, x0, x1, s, d, td, TEX_CONTOUR);
+}
+
+static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	spanTex(fb, y, x0, x1, s, d, td, TEX_ALPHA);
+}
+
+static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
+	struct RVtx v[3];
+	struct TriData const d = {tri->texture, tri->color, tri->param, tri->transparency};
+	model3Real3dTriangles++;
+	if (tri->param & TP_TEXTURE) {
+		for (int i = 0; i < 3; i++) {
+			v[i].x = tri->v[i].x;
+			v[i].y = tri->v[i].y;
+			v[i].p[0] = tri->v[i].w;
+			v[i].p[1] = 1.0f / tri->v[i].w;
+			v[i].p[2] = tri->v[i].p[0];
+			v[i].p[3] = tri->v[i].p[1];
+			v[i].p[4] = tri->v[i].p[2];
+		}
+		SpanFn const fn = alpha ? spanTexAlpha : (tri->param & TP_ALPHA_TEST) ? spanTexContour :
+			(tri->param & TP_COLOR_MOD) ? spanTexColormod : spanTexPlain;
+		renderTriangle(fb, 5, &v[0], &v[1], &v[2], fn, &d);
+	} else {
+		for (int i = 0; i < 3; i++) {
+			v[i].x = tri->v[i].x;
+			v[i].y = tri->v[i].y;
+			v[i].p[0] = tri->v[i].w;
+			v[i].p[1] = tri->v[i].p[2];
+		}
+		renderTriangle(fb, 2, &v[0], &v[1], &v[2], alpha ? spanSolidTrans : spanSolid, &d);
+	}
+}
+
+// ---- The display list's end (MAME's real3d_display_list_end)
+
+void model3Real3dRender(struct M3Real3D* r) {
+	uint32_t i = 0;
+	while (i < r->textureFifoPos) {
+		uint32_t const length = r->textureFifo[i] / 2 + 2;
+		if (i + 1 < r->textureFifoPos) {
+			uint32_t const start = i + 2;
+			struct TexSource const s = {r->textureFifo + start, start < 0x100000 / 4 ? 0x100000 / 4 - start : 0, 0};
+			upload(r, r->textureFifo[i + 1], &s);
+		}
+		i += length;
+	}
+	r->textureFifoPos = 0;
+
+	memset(r->fb, 0, sizeof(r->fb));
+	w.r = r;
+	w.triCount = w.alphaCount = 0;
+	memset(w.stack[0], 0, sizeof(Matrix));
+	for (int k = 0; k < 4; k++) {
+		w.stack[0][k][k] = 1.0f;
+	}
+	w.stackPtr = 0;
+	w.listDepth = 0;
+	w.nodes = 0;
+	for (int pri = 0; pri < 4; pri++) {
+		w.triIndex[pri] = w.triCount;
+		w.alphaIndex[pri] = w.alphaCount;
+		drawViewport(pri, 0x800000, 0);
+	}
+	for (int pri = 0; pri < 4; pri++) {
+		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
+		int const count = (pri < 3 ? w.triIndex[pri + 1] : w.triCount) - ti;
+		int const alphaCount = (pri < 3 ? w.alphaIndex[pri + 1] : w.alphaCount) - tia;
+		if (count > 0 || alphaCount > 0) {
+			for (int k = 0; k < FB_W * FB_H; k++) {
+				zb[k] = 10000000000.0f;
+			}
+			for (int t = 0; t < count; t++) {
+				drawTri(r->fb, &tris[ti + t], false);
+			}
+			for (int t = alphaCount - 1; t >= 0; t--) {
+				drawTri(r->fb, &alphaTris[tia + t], true);
+			}
+		}
+	}
+}
+
+// ---- Power
+
+void model3Real3dPower(int boardStep) {
+	step = boardStep;
+	model3Real3dTriangles = 0;
+	model3Real3dLoaded();
+	const struct MdlRegionData* const r3 = &mdlGame.region[MDL_REGION_USER3];
+	const struct MdlRegionData* const r4 = &mdlGame.region[MDL_REGION_USER4];
+	vrom1 = r3->data;
+	vrom1Size = r3->data ? r3->size : 0;
+	vrom2 = r4->data;
+	vrom2Size = r4->data ? r4->size : 0;
+	vromStart = vrom1Size <= 0x1000000 ? 0x1000000 : 0;
+}

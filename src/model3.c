@@ -9,6 +9,7 @@
 #include "mdl.h"
 #include "model1io.h"
 #include "model3video.h"
+#include "model3real3d.h"
 #include "model2snd.h"
 #include "dsb.h"
 #include "dsb2.h"
@@ -456,13 +457,13 @@ static void bridgeDataWrite(uint64_t data, uint64_t mask) {
 // ---- The Real3D: its memory, its DMA, and the display list's end (which will draw)
 
 static void displayListEnd(void) {
-	// the textures in the FIFO are uploaded, then the display list drawn: not yet
+	// the textures in the FIFO are uploaded, then the display list drawn
 	uint32_t i = 0;
 	while (i < m3.real3d.textureFifoPos) {
 		model3Counts.textureUploads++;
 		i += m3.real3d.textureFifo[i] / 2 + 2;
 	}
-	m3.real3d.textureFifoPos = 0;
+	model3Real3dRender(&m3.real3d);
 	m3.real3d.frames++;
 	model3Counts.displayLists++;
 }
@@ -484,9 +485,18 @@ static void real3dDma(uint32_t src, uint32_t dst, int length, int byteswap) {
 		size = sizeof(m3.real3d.displayList) / 4;
 		break;
 	case 0x90:
-		// textures from the video ROMs, by a list of their addresses and headers: not yet
+		// textures from the video ROMs, by a list of their addresses and headers (MAME's
+		// real3d_vrom_texture_dma)
 		if ((dst & 0xff) == 0) {
-			model3Counts.textureUploads += (uint64_t) (length + 11) / 12;
+			for (int i = 0; i < length; i += 12) {
+				uint32_t address = rd32(src + (uint32_t) i), header = rd32(src + (uint32_t) i + 4);
+				if (byteswap) {
+					address = __builtin_bswap32(address);
+					header = __builtin_bswap32(header);
+				}
+				model3Real3dVromTexture(&m3.real3d, address, header);
+				model3Counts.textureUploads++;
+			}
 		}
 		return;
 	case 0x94:
@@ -1176,7 +1186,7 @@ static void scanTick(uint32_t line) {
 void model3RunFrame(void) {
 	do {
 		if (m3.line == M3_VBLANK_LINE) {
-			model3VideoDraw(&m3.tilegen, mdlVideo);
+			model3VideoDraw(&m3.tilegen, m3.real3d.fb, mdlVideo);
 		}
 		if (!m3.firstLine) {
 			scanTick(m3.line);
@@ -1242,6 +1252,7 @@ void model3Power(void) {
 	i8251WriteCts(&m3.uart, 0);
 	lsi53c810Power(&m3.scsi);
 	crypt5881Reset(&m3.crypt);
+	model3Real3dPower(step);
 	model2sndPower();  // the 68000 and two SCSPs (Model 2A-CRX's board with a second SCSP)
 	dsbPower();
 	dsb2Power();
@@ -1312,6 +1323,7 @@ bool model3StateLoad(const void* data, size_t size) {
 		return false;
 	}
 	memcpy(&m3, p, sizeof(m3));
+	model3Real3dLoaded();
 	p += sizeof(m3) + sizeof(sizes);
 	if (sizes[0]) {
 		model2sndStateLoad(p);

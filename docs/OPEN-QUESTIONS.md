@@ -649,8 +649,27 @@ ported from its devices. Where it differs, or stops short:
   its CPUs at 600 Hz on Step 1.0 and at its default elsewhere, coarser still; a MIDI byte takes 320 us.
   Over the first 30 seconds of the sets that play then, the sound's loudness follows MAME's,
   starting in the same half-second.
-- **The Real3D draws nothing yet:** its display lists, textures and DMA are taken in and counted;
-  the picture is the tile layers alone, drawn as MAME's `screen_update` does.
+- **The Real3D** is drawn as MAME 0.289 draws it (`src/model3real3d.c`), in software: its display
+  list's viewports, culling nodes and matrices, models from polygon RAM or the video ROMs, lighting,
+  clipping, textures from the FIFO or the video ROMs, bilinear filtering and MAME's six kinds of span,
+  with the tile layers over and under, as its `screen_update` puts them. Where MAME's C++ leaves a
+  result to the machine (a float out of an integer's range, its filter's rounding), it is done as MAME
+  on x86-64 does it. MAME's limits stay (two lists deep, 50000 opaque and 15000 translucent triangles a
+  frame); where MAME would read or write past its memory, this port wraps or reads 0, and it stops
+  walking a display list that loops. An upload drops every decoded texture it overlaps, where MAME
+  drops only those that start in the tiles it covers.
+- **Against MAME 0.289's pictures** on the test machine: its core is built for x86-64-v3, where the
+  compiler fuses multiplies and adds into FMA instructions, rounding once instead of twice. This core
+  doesn't (its results are the same on ARM and x86), so on textured 3D a third of the pixels differ
+  from MAME's, nearly all by 1 or 2 levels of 255. Built with the same fusing in `model3real3d.c`
+  alone, as a test, every 3D scene compared matches MAME's pixel for pixel: a Step 1.0 set's frame
+  1800 (3 million triangles drawn since power-on), a Step 1.5 set's frame 600 and a Step 2.0 set's
+  logo at frame 1200. Of fourteen more parents at frame 1200, nine match pixel for pixel (most of
+  them before any 3D), and three show the same 3D a frame or so out of step, or with a tile layer's
+  blinking out of step; the others are the link screen and the JTAG stall above. Whether the Real3D
+  itself rounds as either does isn't known.
+- **States** now hold the texture RAM (8 MB) and the 3D frame buffer, about 32 MB in all; the decoded
+  textures are dropped at each load and decoded again from the texture RAM as they are drawn.
 - **The Real3D's JTAG chain** answers with each ASIC's ID, as MAME's does, and nothing more. A
   Step 2.0 set and a Step 2.1 set, with their clones, then check the chain further (an instruction, 255 data shifts, a 32-bit result it
   waits to see as 0x04000000) and retries for ever; MAME patches those calls out of its ROM. The chain
