@@ -3,7 +3,7 @@
 set(APP_ID arq_mdl)
 set(APP_NAME arqMDL)
 set(APP_WORDMARK ARQMDL)
-set(APP_ACCENT Lime)
+set(APP_ACCENT Magenta)
 set(APP_JAVA_PACKAGE org.arq_mdl.app)
 set(APP_JAVA_CLASS Arq_mdl)
 # Its version, and how it's built: the CMake option that turns it on, and its target.
