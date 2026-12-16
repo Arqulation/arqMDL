@@ -645,13 +645,16 @@ ported from its devices. Where it differs, or stops short:
   Step 1.0 sets one plays the same, and three stop on the same I/O board error, as MAME notes.
 - **One Step 2.0 set's error screen:** about 26 seconds into its attract it calls its own fatal-error
   routine (code 701) and shows "unknown error code", as MAME does. The call is in the program ROM:
-  where a byte of its settings (0 in both its defaults and its EEPROM) is 0, the attract prints
-  message 701 then 700, and the first of those calls (at 0xafc1c in RAM, copied from CROM at
-  0x6afc1c) reads 4bf6005d, a call to the fatal routine at 0xfc78, one byte from 4bf6735d, the text
-  routine at 0x16f78 that the matching code at 0xa6990 calls. The dump is unlikely to be wrong there:
-  the chip is an EPROM, whose lost charge turns 0 bits into 1, and 0x73 to 0x00 needs five 1 bits
-  turned to 0. More likely the game never reaches that path on a cabinet, so something that should
-  make the setting nonzero, or keep the attract from that branch, is missing here and in MAME.
+  the attract prints message 701 then 700 (PRESS START BUTTON on each player's side), and the first
+  of those calls (at 0xafc1c in RAM, copied from CROM at 0x6afc1c) reads 4bf6005d, a call to the
+  fatal routine at 0xfc78, one byte from 4bf6735d, the text routine at 0x16f78 that the code around
+  it calls. It runs only when setting 10 of the operator settings, the country, is 0 (Japan), which
+  its defaults hold, so a blank EEPROM reaches it. Tried in a scratch build: with 0x73 put back the
+  attract runs on and prints both lines; with the country set to 1 or 2 it runs on too (2 shows an
+  Australian title). Either the dump has a bad byte (an EPROM losing charge turns 0 bits into 1, so
+  it would be a misread, not decay), or the game has a bug in a path only a Japanese setting takes
+  and its boards were set to another country. Both a patched byte and a default EEPROM with another
+  country would be the set's own fix, not a rule, so they wait for a decision.
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.
