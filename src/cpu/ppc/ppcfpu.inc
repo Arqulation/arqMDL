@@ -166,6 +166,91 @@ static double ppc_fpCompute(int kind, bool single, double a, double b, double c,
 	return r;
 }
 
+// Whether ppc_fpArith takes the quick path (a test can turn it off, to compare the two).
+#ifndef PPC_FP_QUICK
+#define PPC_FP_QUICK 1
+#endif
+
+// x times y as a double and its error, exactly (Dekker's product, with Veltkamp's split; |x| and |y| below
+// 2^500 and the product above 2^-900 in magnitude, so nothing overflows or underflows).
+static PPC_INLINE double ppc_twoProduct(double x, double y, double* err) {
+	double const p = x * y;
+	double const sx = x * 134217729.0, sy = y * 134217729.0;   // 2^27 + 1
+	double const xh = sx - (sx - x), xl = x - xh, yh = sy - (sy - y), yl = y - yh;
+	*err = ((xh * yh - p) + xh * yl + xl * yh) + xl * yl;
+	return p;
+}
+
+// The common case without the host's floating-point environment, which costs several library calls an
+// operation: round to nearest; an add, subtract, multiply or divide of finite numbers whose result is
+// well inside the target precision's normal range, so nothing overflows or underflows. Gives what
+// ppc_fpArith would: the result, whether it is inexact, and whether its magnitude was rounded up (FR,
+// which ppc_fpArith finds by doing the operation again toward zero). Here the sign of the exact result
+// less the rounded one comes from an error-free sum, product or division remainder; a single
+// precision result is rounded from the double one, and is the exact result's neighbor on the side
+// that difference and the double's error say. False for any other case.
+static PPC_INLINE bool ppc_fpQuick(int kind, bool single, double a, double b, double c, double* out, bool* inexact,
+		bool* roundedUp) {
+	if ((ppc.fpscr & 3) != 0 || kind >= PPC_FMADD) {
+		return false;
+	}
+	double const y = kind == PPC_FMUL ? c : kind == PPC_FSUB ? -b : b;
+	if (!(fabs(a) < 0x1p500 && fabs(y) < 0x1p500)) {   // (NaNs and infinities too)
+		return false;
+	}
+	double r, e;   // the double result, and the sign of the exact result less it (as -1, 0 or 1)
+	if (kind <= PPC_FSUB) {
+		r = a + y;
+		if (r != 0 && !(fabs(r) > 0x1p-900)) {   // (tiny: ppc_fpArith may raise UX)
+			return false;
+		}
+		double const t = r - a;
+		double const err = (a - (r - t)) + (y - t);   // (Knuth's two-sum: exact)
+		e = (err > 0) - (err < 0);
+	} else if (kind == PPC_FMUL) {
+		r = a * y;
+		if (!(fabs(r) > 0x1p-900)) {
+			return false;
+		}
+		double err;
+		ppc_twoProduct(a, y, &err);
+		e = (err > 0) - (err < 0);
+	} else {
+		if (!(fabs(a) > 0x1p-900 && y != 0)) {
+			return false;
+		}
+		r = a / y;
+		if (!(fabs(r) > 0x1p-900 && fabs(r) < 0x1p500)) {
+			return false;
+		}
+		// the remainder a - r*y: a - p exact (p is within a factor of 2 of a), so its sign is right
+		double pe;
+		double const p = ppc_twoProduct(r, y, &pe);
+		double const rem = (a - p) - pe;
+		e = ((rem > 0) - (rem < 0)) * (y > 0 ? 1 : -1);
+	}
+	double f = r, d = 0;   // the result, and it less the double one
+	if (single) {
+		if (!(fabs(r) > 0x1p-120 && fabs(r) < 0x1p126)) {
+			return false;
+		}
+		volatile float const v = (float) r;
+		f = v;
+		d = f - r;   // (exact)
+	}
+	// the result less the exact one: d - e's sign, as d is 0 or at least twice the double's error
+	int const s = d != 0 ? (d > 0) - (d < 0) : (int) -e;
+	if (f == 0) {
+		*out = f;   // an exact sum of zero (its sign is the host's, to nearest)
+		*inexact = *roundedUp = false;
+		return s == 0;
+	}
+	*out = f;
+	*inexact = s != 0;
+	*roundedUp = s != 0 && (s > 0) == (f > 0);
+	return true;
+}
+
 // The PEM's exponent-adjusted result for an enabled overflow or underflow, in the host's long double.
 static double ppc_fpAdjusted(int kind, bool single, double a, double b, double c, bool overflow) {
 	long double x;
@@ -253,6 +338,16 @@ static void ppc_fpArith(int kind, bool single, unsigned d, uint64_t a, uint64_t 
 	}
 
 	double const da = ppc_d(a), db = ppc_d(b), dc = ppc_d(c);
+	double quick;
+	bool quickInexact, quickUp;
+	if (PPC_FP_QUICK && ppc_fpQuick(kind, single, da, db, dc, &quick, &quickInexact, &quickUp)) {
+		ppc_fpException(quickInexact ? PPC_XX : 0);
+		ppc.fpscr = (ppc.fpscr & ~(PPC_FR | PPC_FI)) | (quickInexact ? PPC_FI : 0) | (quickUp ? PPC_FR : 0);
+		result = ppc_b(quick);
+		ppc.fpr[d] = result;
+		ppc_setFprf(result);
+		return;
+	}
 	int const mode = ppc_roundModes[ppc.fpscr & 3];
 	fenv_t env;
 	feholdexcept(&env);
