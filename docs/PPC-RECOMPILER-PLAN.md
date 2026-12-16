@@ -132,14 +132,16 @@ What follows from them:
 - **Code is not rewritten.** No set runs `icbi` more than once in 1800 frames (14 sets
   once).
   Only one set stores to words it has run as code: 19310 stores, each to a different word, all after
-  frame 600, which looks like a loader overwriting old code, not patching.
+  frame 600, and they turned out to be its error handler's stack (below), not code being changed.
 - **Floating point is uneven.** The median set runs almost none, but the 3D sports and action titles
   run 5-17% FP instructions, a third to a half of them arithmetic.
-- **Two families look stuck rather than typical.** Four revisions of one title run 85% of the time
-  with translation off, in a storm of 45000 DTLB misses and as many segment register writes per
-  frame; one other set (the only one rewriting code) takes 220000 program exceptions per frame. Both
-  may be emulation faults, not the games' design, and are worth checking before their numbers carry
-  weight. The rest of the conclusions hold without them.
+- **Two families looked stuck rather than typical.** Four revisions of one title ran 85% of the
+  time with translation off, in a storm of 45000 DTLB misses and as many segment register writes
+  per frame: an emulation fault (they were given the wrong PCI bridge), fixed in f81e178, after
+  which they play their attract. One other set (the only one rewriting code) takes 220000 program
+  exceptions per frame after its own fatal-error screen, as in MAME; its stores to code are that
+  error handler's stack running down over everything. The table above predates the fix; the rest
+  of the conclusions hold without these sets.
 
 ## Questions for Jake (mechanisms arqGBA lacks)
 
