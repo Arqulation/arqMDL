@@ -19,21 +19,9 @@ static inline uint32_t le32(const uint8_t* p) {
 	return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
 }
 
-// A layer's pen at a point of its 512x512 map (MAME's tilemap pixmap): its 8x8 tile's entry, then the
+// A layer's pens come from its 512x512 map (MAME's tilemap pixmap): its 8x8 tile's entry, then the
 // character's pixel in its colour. 4-bit characters are 32 bytes, a row's eight pixels in a
 // little-endian word, two to a byte (the first high); 8-bit ones 64 bytes, a row's in two words.
-static uint32_t layerPen(const struct M3Tilegen* t, int layer, bool depth4, unsigned px, unsigned py) {
-	unsigned const ti = (py >> 3) * 64 + (px >> 3);
-	uint32_t const e = le16(t->tileRam + 0x2000 * layer + ((ti * 2) ^ 2));
-	unsigned const x = px & 7, y = py & 7;
-	if (depth4) {
-		unsigned const tile = (((e << 1) & 0x7ffe) | ((e >> 15) & 1)) % CHARS4;
-		uint8_t const b = t->charRam[tile * 32 + y * 4 + ((x >> 1) ^ 3)];
-		return ((e & 0x7ff0) >> 4) * 16 + ((x & 1) ? b & 15 : b >> 4);
-	}
-	unsigned const tile = (e & 0x3fff) % CHARS8;
-	return ((e & 0x7f00) >> 8) * 256 + t->charRam[tile * 64 + y * 8 + (x ^ 3)];
-}
 
 static inline uint32_t pal5(uint32_t v) {
 	v &= 31;
@@ -65,14 +53,43 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, unsig
 		if (rx2 > W - 1) {
 			rx2 = W - 1;
 		}
-		for (int x = rx1; x <= rx2; x++, iix++) {
-			if (rowmask & (1u << ((iix & 0x1ff) >> 5))) {
-				uint32_t const pen = layerPen(t, layer, depth4, iix & 0x1ff, iy & 0x1ff);
-				uint32_t const c = le16(t->palette + 4 * pen);
-				if (!(c & 0x8000)) {
-					dst[x] = pal5(c) << 16 | pal5(c >> 5) << 8 | pal5(c >> 10);
+		// a tile's pixels at a time: a tile is always in one of the mask's 32-pixel spans
+		unsigned const py = iy & 0x1ff, cy = py & 7;
+		const uint8_t* const map = t->tileRam + 0x2000 * layer + (py >> 3) * 128;
+		for (int x = rx1; x <= rx2;) {
+			unsigned const px = iix & 0x1ff;
+			int n = 8 - (int) (px & 7);
+			if (n > rx2 - x + 1) {
+				n = rx2 - x + 1;
+			}
+			if (rowmask & (1u << (px >> 5))) {
+				uint32_t const e = le16(map + (((px >> 3) * 2) ^ 2));
+				unsigned cx = px & 7;
+				if (depth4) {
+					unsigned const tile = (((e << 1) & 0x7ffe) | ((e >> 15) & 1)) % CHARS4;
+					const uint8_t* const row = t->charRam + tile * 32 + cy * 4;
+					uint32_t const base = ((e & 0x7ff0) >> 4) * 16;
+					for (int k = 0; k < n; k++, cx++) {
+						uint8_t const b = row[(cx >> 1) ^ 3];
+						uint32_t const c = le16(t->palette + 4 * (base + ((cx & 1) ? b & 15 : b >> 4)));
+						if (!(c & 0x8000)) {
+							dst[x + k] = pal5(c) << 16 | pal5(c >> 5) << 8 | pal5(c >> 10);
+						}
+					}
+				} else {
+					unsigned const tile = (e & 0x3fff) % CHARS8;
+					const uint8_t* const row = t->charRam + tile * 64 + cy * 8;
+					uint32_t const base = ((e & 0x7f00) >> 8) * 256;
+					for (int k = 0; k < n; k++, cx++) {
+						uint32_t const c = le16(t->palette + 4 * (base + row[cx ^ 3]));
+						if (!(c & 0x8000)) {
+							dst[x + k] = pal5(c) << 16 | pal5(c >> 5) << 8 | pal5(c >> 10);
+						}
+					}
 				}
 			}
+			x += n;
+			iix += (unsigned) n;
 		}
 	}
 }
