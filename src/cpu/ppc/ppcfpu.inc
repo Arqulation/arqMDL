@@ -181,18 +181,79 @@ static PPC_INLINE double ppc_twoProduct(double x, double y, double* err) {
 	return p;
 }
 
+// x + y as a double and its error, exactly (Knuth's two-sum; nothing overflows).
+static PPC_INLINE double ppc_twoSum(double x, double y, double* err) {
+	double const s = x + y, t = s - x;
+	*err = (x - (s - t)) + (y - t);
+	return s;
+}
+
+// The sign (-1, 0 or 1) of p + pe + y + z exactly, where pe is p's product error (|pe| at most half
+// p's last place): the four as a Shewchuk expansion, grown from [pe, p] by y then z with exact sums,
+// whose sign is its largest nonzero term's.
+static PPC_INLINE int ppc_signOf4(double p, double pe, double y, double z) {
+	double h0, h1, g0, g1, g2;
+	double const q1 = ppc_twoSum(ppc_twoSum(y, pe, &h0), p, &h1);
+	double const q2 = ppc_twoSum(ppc_twoSum(ppc_twoSum(z, h0, &g0), h1, &g1), q1, &g2);
+	double const top = q2 != 0 ? q2 : g2 != 0 ? g2 : g1 != 0 ? g1 : g0;
+	return (top > 0) - (top < 0);
+}
+
+// ppc_fpQuick's multiply-adds: a times c plus or minus b, rounded once, its sign then flipped for the
+// negative ones. The double result less the exact one comes from ppc_signOf4; a single precision
+// result is rounded from the double rounded to odd (as ppc_fpCompute does it), which, inexact, is the
+// double neighbor of the exact result whose last bit is 1, and so never a single precision number.
+static PPC_INLINE bool ppc_fpQuickFused(int kind, bool single, double a, double b, double c, double* out,
+		bool* inexact, bool* roundedUp) {
+	double const y = kind == PPC_FMSUB || kind == PPC_FNMSUB ? -b : b;
+	if (!(fabs(a) < 0x1p500 && fabs(c) < 0x1p500 && fabs(y) < 0x1p500 && fabs(a * c) > 0x1p-900)) {
+		return false;
+	}
+	double const r = fma(a, c, y);
+	if (!(fabs(r) > 0x1p-900)) {   // (zero, whose sign is the rounding's, or tiny)
+		return false;
+	}
+	double pe;
+	double const p = ppc_twoProduct(a, c, &pe);
+	int const e = ppc_signOf4(p, pe, y, -r);   // the exact result less r
+	double f = r;
+	int sign;   // the result less the exact one
+	if (single) {
+		if (!(fabs(r) > 0x1p-120 && fabs(r) < 0x1p126)) {
+			return false;
+		}
+		uint64_t bits = ppc_b(r);
+		if (e != 0 && !(bits & 1)) {
+			bits += (e > 0) == (r > 0) ? 1 : (uint64_t) -1;   // to odd: the other neighbor
+		}
+		double const odd = ppc_d(bits);
+		volatile float const v = (float) odd;
+		f = v;
+		sign = f != odd ? (f > odd) - (f < odd) : -e;
+	} else {
+		sign = -e;
+	}
+	*out = kind >= PPC_FNMADD ? -f : f;
+	*inexact = sign != 0;
+	*roundedUp = sign != 0 && (sign > 0) == (f > 0);
+	return true;
+}
+
 // The common case without the host's floating-point environment, which costs several library calls an
-// operation: round to nearest; an add, subtract, multiply or divide of finite numbers whose result is
-// well inside the target precision's normal range, so nothing overflows or underflows. Gives what
-// ppc_fpArith would: the result, whether it is inexact, and whether its magnitude was rounded up (FR,
-// which ppc_fpArith finds by doing the operation again toward zero). Here the sign of the exact result
+// operation: round to nearest; an add, subtract, multiply, divide or multiply-add of finite numbers
+// whose result is well inside the target precision's normal range, so nothing overflows or underflows.
+// Gives what ppc_fpArith would: the result, whether it is inexact, and whether its magnitude was rounded
+// up (FR, which ppc_fpArith finds by doing the operation again toward zero). Here the sign of the exact result
 // less the rounded one comes from an error-free sum, product or division remainder; a single
 // precision result is rounded from the double one, and is the exact result's neighbor on the side
 // that difference and the double's error say. False for any other case.
 static PPC_INLINE bool ppc_fpQuick(int kind, bool single, double a, double b, double c, double* out, bool* inexact,
 		bool* roundedUp) {
-	if ((ppc.fpscr & 3) != 0 || kind >= PPC_FMADD) {
+	if ((ppc.fpscr & 3) != 0) {
 		return false;
+	}
+	if (kind >= PPC_FMADD) {
+		return ppc_fpQuickFused(kind, single, a, b, c, out, inexact, roundedUp);
 	}
 	double const y = kind == PPC_FMUL ? c : kind == PPC_FSUB ? -b : b;
 	if (!(fabs(a) < 0x1p500 && fabs(y) < 0x1p500)) {   // (NaNs and infinities too)
