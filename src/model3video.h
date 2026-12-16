@@ -41,6 +41,10 @@ struct M3Real3D {
 // Draws the field into out (496x384, XRGB8888): the layers under the 3D, the Real3D's frame buffer
 // (model3real3d.c), then the layers over it.
 void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* out);
+// The palette's colours as the layers draw them, kept from the palette: after a write to its bytes at
+// offset (8 of them), or all of it (at power-on and after a state is loaded).
+void model3VideoPaletteWritten(const struct M3Tilegen* t, uint32_t offset);
+void model3VideoPaletteAll(const struct M3Tilegen* t);
 // The layers alone, for a GPU renderer: those under the 3D into back (XRGB8888), those over it into front
 // (0xff000000 where none is drawn).
 void model3VideoLayers(const struct M3Tilegen* t, uint32_t* back, uint32_t* front);

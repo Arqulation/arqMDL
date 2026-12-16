@@ -1019,6 +1019,7 @@ static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
 		}
 		if (a < 0xf1120000) {
 			putMasked(t->palette + (a - 0xf1100000), data, mask);
+			model3VideoPaletteWritten(t, a - 0xf1100000);
 			return;
 		}
 		if (a >= 0xf1180000 && a < 0xf1180100) {
@@ -1266,6 +1267,7 @@ void model3Power(void) {
 	lsi53c810Power(&m3.scsi);
 	crypt5881Reset(&m3.crypt);
 	model3Real3dPower(step);
+	model3VideoPaletteAll(&m3.tilegen);
 	model2sndPower();  // the 68000 and two SCSPs (Model 2A-CRX's board with a second SCSP)
 	dsbPower();
 	dsb2Power();
@@ -1338,6 +1340,7 @@ bool model3StateLoad(const void* data, size_t size) {
 	memcpy(&m3, p, sizeof(m3));
 	model3Real3dLoaded();
 	model3Real3dRedraw(&m3.real3d);
+	model3VideoPaletteAll(&m3.tilegen);
 	p += sizeof(m3) + sizeof(sizes);
 	if (sizes[0]) {
 		model2sndStateLoad(p);

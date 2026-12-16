@@ -28,6 +28,28 @@ static inline uint32_t pal5(uint32_t v) {
 	return v << 3 | v >> 2;
 }
 
+// Each palette entry's colour as the layers draw it (0xRRGGBB), or TRANSPARENT where its bit 15 is set:
+// the entry's first 16 bits, of its 4 bytes (little-endian).
+enum { PALETTE_ENTRIES = 0x20000 / 4, TRANSPARENT = 0x80000000u };
+static uint32_t colours[PALETTE_ENTRIES];
+
+static uint32_t colourOf(const struct M3Tilegen* t, uint32_t entry) {
+	uint32_t const c = le16(t->palette + 4 * entry);
+	return c & 0x8000 ? TRANSPARENT : pal5(c) << 16 | pal5(c >> 5) << 8 | pal5(c >> 10);
+}
+
+void model3VideoPaletteWritten(const struct M3Tilegen* t, uint32_t offset) {
+	uint32_t const first = (offset & 0x1ffff) / 4;
+	colours[first] = colourOf(t, first);
+	colours[(first + 1) % PALETTE_ENTRIES] = colourOf(t, (first + 1) % PALETTE_ENTRIES);
+}
+
+void model3VideoPaletteAll(const struct M3Tilegen* t) {
+	for (uint32_t i = 0; i < PALETTE_ENTRIES; i++) {
+		colours[i] = colourOf(t, i);
+	}
+}
+
 // MAME's draw_layer: a layer's rows each scrolled across by their row scroll, and shown only in the
 // 32-pixel spans their row mask has (the layers in pairs, the second of each with the mask inverted),
 // where the palette's colour isn't transparent.
@@ -71,9 +93,9 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, unsig
 					uint32_t const base = ((e & 0x7ff0) >> 4) * 16;
 					for (int k = 0; k < n; k++, cx++) {
 						uint8_t const b = row[(cx >> 1) ^ 3];
-						uint32_t const c = le16(t->palette + 4 * (base + ((cx & 1) ? b & 15 : b >> 4)));
-						if (!(c & 0x8000)) {
-							dst[x + k] = pal5(c) << 16 | pal5(c >> 5) << 8 | pal5(c >> 10);
+						uint32_t const c = colours[base + ((cx & 1) ? b & 15 : b >> 4)];
+						if (c != TRANSPARENT) {
+							dst[x + k] = c;
 						}
 					}
 				} else {
@@ -81,9 +103,9 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, unsig
 					const uint8_t* const row = t->charRam + tile * 64 + cy * 8;
 					uint32_t const base = ((e & 0x7f00) >> 8) * 256;
 					for (int k = 0; k < n; k++, cx++) {
-						uint32_t const c = le16(t->palette + 4 * (base + row[cx ^ 3]));
-						if (!(c & 0x8000)) {
-							dst[x + k] = pal5(c) << 16 | pal5(c >> 5) << 8 | pal5(c >> 10);
+						uint32_t const c = colours[base + row[cx ^ 3]];
+						if (c != TRANSPARENT) {
+							dst[x + k] = c;
 						}
 					}
 				}
