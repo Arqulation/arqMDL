@@ -6,6 +6,7 @@
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
 //          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-state file]
+//          [-from file]
 //          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
@@ -32,7 +33,8 @@
 // the GPU too (src/gpu: Model 2's polygons, from the board's scene), with Vulkan or GL (a GLES 3.0 context of EGL's
 // own, no window), at -scale times the boards' resolution; -shot is then the GPU's picture, read back, and its
 // CRC is printed (the frames' "picture" hash is then of Model 2's tile layers alone, the CPU's part). -pictures prints a hash of every frame's picture, one after another. -state writes
-// the whole machine's save state to a file once the frames are run. -tdrive writes each change in a drive
+// the whole machine's save state to a file once the frames are run, and -from loads one before the first
+// frame (of the same set, written by a build of the same state layout). -tdrive writes each change in a drive
 // board's I/O to a file, with the frame, as tools' MAME script for it does; -mamedrive has the drive board
 // read 0xff from its A/D converter, as MAME (with nothing wired to it) does, not the wheel's position.
 
@@ -201,7 +203,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
-		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-drawthread] [-soundthread] "
+		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-from file] [-drawthread] [-soundthread] "
 		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
@@ -216,6 +218,7 @@ int main(int argc, char** argv) {
 	const char* inputPath = NULL;
 	const char* savePath = NULL;
 	const char* statePath = NULL;
+	const char* fromPath = NULL;
 	bool quiet = false, drawThread = false, soundThread = false, pictures = false;
 	long frameLines = -1;
 	enum MdlMode mode = MDL_EXACT;
@@ -238,6 +241,8 @@ int main(int argc, char** argv) {
 			traceStart = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-save") && i + 1 < argc) {
 			savePath = argv[++i];
+		} else if (!strcmp(argv[i], "-from") && i + 1 < argc) {
+			fromPath = argv[++i];
 		} else if (!strcmp(argv[i], "-state") && i + 1 < argc) {
 			statePath = argv[++i];
 		} else if (!strcmp(argv[i], "-input") && i + 1 < argc) {
@@ -395,6 +400,20 @@ int main(int argc, char** argv) {
 			fclose(f);
 			printf("save: %zu bytes read from %s\n", got, savePath);
 		}
+	}
+	if (fromPath) {
+		size_t const size = mdlStateSize();
+		uint8_t* const from = malloc(size);
+		FILE* f = from ? fopen(fromPath, "rb") : NULL;
+		bool const read = f && fread(from, 1, size, f) == size;
+		if (f) {
+			fclose(f);
+		}
+		if (!read || !mdlStateLoad(from, size)) {
+			fprintf(stderr, "mdlrun: %s isn't a state of this set\n", fromPath);
+			return 1;
+		}
+		free(from);
 	}
 	if ((drawThread || frameLines >= 0) && model2Active) {
 		model2SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M2_DRAW_LINES : 0, drawThread);
