@@ -1337,6 +1337,7 @@ bool model3StateLoad(const void* data, size_t size) {
 	}
 	memcpy(&m3, p, sizeof(m3));
 	model3Real3dLoaded();
+	model3Real3dRedraw(&m3.real3d);
 	p += sizeof(m3) + sizeof(sizes);
 	if (sizes[0]) {
 		model2sndStateLoad(p);

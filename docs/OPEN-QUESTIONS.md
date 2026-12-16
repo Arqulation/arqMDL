@@ -670,8 +670,11 @@ ported from its devices. Where it differs, or stops short:
   itself rounds as either does isn't known.
 - **States** now hold the texture RAM (8 MB) and the 3D frame buffer, about 32 MB in all; the decoded
   textures are dropped at each load and decoded again from the texture RAM as they are drawn. With the
-  GPU renderer the 3D frame buffer is not drawn, so a state saved there differs from the CPU's in it;
-  after a load the GPU shows the last display list it drew until the board ends its next one.
+  GPU renderer the 3D frame buffer is not drawn, so a state saved there differs from the CPU's in it.
+  The GPU has no picture of the state's last display list, so a load walks the list in the Real3D's
+  memory again (`model3Real3dRedraw`); `mdlrun -statetest` with `-gpu` checks the GPU's first and last
+  pictures from the state, and they matched on five 3D scenes. A game that had begun writing its next
+  list into that memory when the state was saved would show that one, for a field.
 - **The GPU renderer** (`src/gpu/m3gpu.c`) draws each pixel's texel, filter and color as the CPU does,
   but its own interpolation and blending put many pixels a level or a few off the CPU's, leaning a level
   brighter (on four 3D scenes: half the pixels or fewer, most by 1-3, a few hundred by more than 32 at

@@ -24,6 +24,9 @@ void model3Real3dRender(struct M3Real3D* r);
 void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t header);
 // After a state is loaded: the textures decoded from texture RAM are dropped.
 void model3Real3dLoaded(void);
+// After a state is loaded, with a scene (model3Real3dScene): the display list in the Real3D's memory made
+// into the scene again, as the GPU has no picture of the state's last list. (The CPU's is in the state.)
+void model3Real3dRedraw(struct M3Real3D* r);
 
 // Triangles drawn since power-on.
 extern uint64_t model3Real3dTriangles;

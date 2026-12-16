@@ -23,7 +23,8 @@
 // first frame if it is there, written once the frames are run. -statetest saves a state before the frame given, and once the
 // frames are run powers the board on again, runs a few frames, loads the state and runs the same frames
 // again from it: the state saved again straight after the load, the picture and the sound from that
-// frame on and the whole state at the end must be what they were (it exits with 1 if they aren't).
+// frame on and the whole state at the end must be what they were (it exits with 1 if they aren't); with
+// -gpu, so must the GPU's first picture from the state and its last.
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
@@ -93,6 +94,22 @@ static void gpuFrame(void) {
 }
 
 // The GPU's last picture as an RGB PNG, with its CRC-32 (of the RGB bytes) printed
+static uint32_t crc32(uint32_t crc, const void* data, size_t size);
+
+// The CRC-32 of the GPU's last picture (its RGBA bytes), for the state test
+static uint32_t gpuCrc(void) {
+	int const w = MDL_VIDEO_WIDTH * gpuScale, h = MDL_VIDEO_HEIGHT * gpuScale;
+	GfxReadback* readback = gfxCreateReadback(device, (size_t) w * h * 4);
+	uint32_t crc = 0;
+	if (readback) {
+		gfxReadTexture(device, readback, gpuPicture, 0, 0, w, h);
+		const uint8_t* rgba = gfxReadbackWait(device, readback);
+		crc = rgba ? crc32(0, rgba, (size_t) w * h * 4) : 0;
+		gfxDestroyReadback(device, readback);
+	}
+	return crc;
+}
+
 static bool writeGpuShot(const char* path) {
 	int const w = MDL_VIDEO_WIDTH * gpuScale, h = MDL_VIDEO_HEIGHT * gpuScale;
 	GfxReadback* readback = gfxCreateReadback(device, (size_t) w * h * 4);
@@ -386,6 +403,7 @@ int main(int argc, char** argv) {
 	}
 	model1sndThread(soundThread);
 	uint32_t sound = 0, soundFromState = 0, everyPicture = 0;
+	uint32_t gpuFirst = 0, gpuEnd = 0;  // (the GPU's pictures at the state's frame and the last, for the state test)
 	uint8_t* state = NULL;
 	size_t stateSize = 0;
 	struct MdlPad padsAtState[MDL_PADS];
@@ -419,6 +437,9 @@ int main(int argc, char** argv) {
 #ifdef ARQ_MDL_GPU
 		if (gpu) {
 			gpuFrame();
+			if (f == stateFrame) {
+				gpuFirst = gpuCrc();
+			}
 		}
 #endif
 		sound = crc32(sound, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
@@ -531,6 +552,10 @@ int main(int argc, char** argv) {
 	int status = 0;
 	if (state) {
 		uint32_t const picture = crc32(0, mdlVideo, sizeof(mdlVideo));
+		uint32_t gpuFirst2 = 0, gpuEnd2 = 0;
+#ifdef ARQ_MDL_GPU
+		gpuEnd = gpu ? gpuCrc() : 0;
+#endif
 		uint8_t* end = malloc(stateSize);
 		uint8_t* again = malloc(stateSize);
 		if (!end || !again) {
@@ -555,8 +580,19 @@ int main(int argc, char** argv) {
 				}
 			}
 			mdlRunFrame();
+#ifdef ARQ_MDL_GPU
+			if (gpu) {
+				gpuFrame();
+				if (f == stateFrame) {
+					gpuFirst2 = gpuCrc();
+				}
+			}
+#endif
 			sound2 = crc32(sound2, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		}
+#ifdef ARQ_MDL_GPU
+		gpuEnd2 = gpu ? gpuCrc() : 0;
+#endif
 		uint32_t const picture2 = crc32(0, mdlVideo, sizeof(mdlVideo));
 		mdlStateSave(again);
 		size_t differ = 0;
@@ -564,11 +600,17 @@ int main(int argc, char** argv) {
 			differ += again[i] != end[i];
 		}
 		bool const good = shortRefused && loaded && sameState && picture2 == picture && sound2 == soundFromState &&
-			!differ;
+			!differ && gpuFirst2 == gpuFirst && gpuEnd2 == gpuEnd;
 		printf("state test: %zu bytes saved before frame %ld; %s; from it, picture %08x and sound %08x (%08x "
 			"before), %zu bytes of the end's state different: %s\n", stateSize, stateFrame, !loaded ? "not loaded" :
 			!shortRefused ? "a short one loaded" : sameState ? "saved again the same" : "saved again different",
 			picture2, sound2, soundFromState, differ, good ? "the same" : "DIFFERENT");
+#ifdef ARQ_MDL_GPU
+		if (gpu) {
+			printf("state test, GPU: from it, the first picture %08x (%08x before), the last %08x (%08x before)\n",
+				gpuFirst2, gpuFirst, gpuEnd2, gpuEnd);
+		}
+#endif
 		status = good ? 0 : 1;
 		free(again);
 		free(end);

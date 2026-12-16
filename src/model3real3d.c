@@ -1169,6 +1169,8 @@ void model3Real3dField(struct Model3Scene* s) {
 
 // ---- The display list's end (MAME's real3d_display_list_end)
 
+static void traverse(struct M3Real3D* r);
+
 void model3Real3dRender(struct M3Real3D* r) {
 	uint32_t i = 0;
 	while (i < r->textureFifoPos) {
@@ -1181,7 +1183,11 @@ void model3Real3dRender(struct M3Real3D* r) {
 		i += length;
 	}
 	r->textureFifoPos = 0;
+	traverse(r);
+}
 
+// The display list walked and drawn: into the frame buffer, or into the scene for the GPU
+static void traverse(struct M3Real3D* r) {
 	if (!scene) {
 		memset(r->fb, 0, sizeof(r->fb));
 	}
@@ -1218,6 +1224,14 @@ void model3Real3dRender(struct M3Real3D* r) {
 				drawTri(r->fb, &alphaTris[tia + t], true);
 			}
 		}
+	}
+}
+
+void model3Real3dRedraw(struct M3Real3D* r) {
+	if (scene) {
+		uint64_t const triangles = model3Real3dTriangles;
+		traverse(r);
+		model3Real3dTriangles = triangles;
 	}
 }
 
