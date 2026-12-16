@@ -40,8 +40,8 @@ i960's: `ARQMDL_PPC_JIT_STATS`, `_PERFMAP`, `_DUMP`, `_SMCLOG`, `_STEP`.
 
 - **Compiled code counts its own cycles.** It uses the interpreter's MAME cycle counts, so the time
   base and decrementer read exactly as they do now.
-- **The exact fallback.** When an event falls inside a block, a careful copy with a check before each
-  instruction takes over, and the exact CPU (`ppc.inc`) runs the instruction an event lands in.
+- **The exact fallback.** When an event falls inside a block, a careful copy with a check before
+  each instruction takes over, and the exact CPU (`ppc.inc`) runs the instruction an event lands in.
   Events inside a slice are:
   - the decrementer passing zero with MSR[EE] set;
   - an interrupt line the board raises during a store (I/O writes);
@@ -50,17 +50,19 @@ i960's: `ARQMDL_PPC_JIT_STATS`, `_PERFMAP`, `_DUMP`, `_SMCLOG`, `_STEP`.
   - `mtmsr`, `rfi`, `sc`;
   - the BAT, SR and TLB writes and `tlbie`;
   - the SPRs other than LR, CTR and XER;
-  - `mftb`, which compiled code first brings up to date;
   - cache-control instructions other than the no-ops;
   - any exception.
+- **The time base.** `mftb` is compiled, reading the time base from compiled code's own count: it
+  is up to 6.4% of one family's instructions, inside its waiting loops.
 - **Block linking**, with the lookup table and block hash.
-- **Hot and cold code** in stretches, as `jit-layout.h` lays them out, and **tiny routines** on AArch64.
+- **Hot and cold code** in stretches, as `jit-layout.h` lays them out, and **tiny routines** on
+  AArch64.
 - **Code maps and self-modifying code.** Code runs from the program ROM (never changes) and from
   RAM. RAM words that compiled code depends on are marked baked, patchable, tail or checked. Writes
   to them recompile, patch, or switch between up to four forms, as in arqGBA.
 - **Idle loops.** Provably idle loops, and waiting loops that span calls once the exact CPU has seen
-  them go round twice the same way, skip to the next event. Model 3 games wait for the vertical blank
-  and the Real3D's status, so this may matter more than anything else.
+  them go round twice the same way, skip to the next event. Model 3 games wait for the vertical
+  blank and the Real3D's status, so this may matter more than anything else.
 - **Loads and stores.** Pages map straight to memory for RAM and ROM, as in arqGBA. Anything else
   calls the board's read and write. The guest is big-endian, so loads and stores swap bytes (`rev`,
   `bswap` or `movbe`).
@@ -69,14 +71,7 @@ i960's: `ARQMDL_PPC_JIT_STATS`, `_PERFMAP`, `_DUMP`, `_SMCLOG`, `_STEP`.
 
 ## Order of work
 
-0. **Measure before building.** Record, without changing behaviour, on all 62 complete sets:
-   - how often translation is on and how the BATs map code and data;
-   - where code runs (ROM or RAM);
-   - how often RAM code is written;
-   - which instructions are run most, the floating-point share among them;
-   - where the games' waiting loops are.
-
-   These counts decide items 1 to 3 of the questions below.
+0. **Measure before building.** Done; see "What the games do" below.
 1. **x86-64 backend**, integer instructions, loads and stores, branches and linking. Everything else
    goes to the exact CPU.
 2. **Run-by-run checks.** Every set against the interpreter, registers and memory at each slice end,
@@ -84,7 +79,7 @@ i960's: `ARQMDL_PPC_JIT_STATS`, `_PERFMAP`, `_DUMP`, `_SMCLOG`, `_STEP`.
    and compared with the interpreter.
 3. **Floating point**: compiled loads, stores and moves. The arithmetic calls the interpreter's
    (`ppc_fpArith`, now with its quick path), so FPSCR stays exact.
-4. **Code maps, forms and idle loops**, each measured with every set's hashes unchanged.
+4. **Idle loops first, then code maps and forms**, each measured with every set's hashes unchanged.
 5. **AArch64 backend** with tiny routines. Timed on the Pi 5, the Nova and the RP5.
 6. **The Mode option.** If the recompiler is exact, every mode may use it; otherwise only Balanced
    and Fast, as for the i960.
@@ -92,18 +87,78 @@ i960's: `ARQMDL_PPC_JIT_STATS`, `_PERFMAP`, `_DUMP`, `_SMCLOG`, `_STEP`.
 Each step ends with the 62-set sweep: every frame's picture, the sound and the end state, the same
 as the interpreter's.
 
+## What the games do (measured)
+
+A counting build of `mdlrun` (in a scratch copy, nothing of it committed) ran all 62 complete Model
+3 sets for 1800 frames each, from power-on, on 2026-12-16. Figures are min / median / max over the
+sets.
+
+| What | Min | Median | Max |
+|---|---|---|---|
+| PowerPC instructions per frame | 0.31 M | 1.66 M | 3.15 M |
+| Cycles per slice (`ppcRun` call) | 2686 | 6626 | 6783 |
+| Instructions run with translation on (MSR[IR]) | 15% | 99% | 99.7% |
+| Instructions run from RAM (the rest from the program ROM) | 80% | 99.4% | 99.9% |
+| Instructions in loops that branch back to their own start | 0.4% | 55% | 98% |
+| Instructions per taken branch | 2.6 | 3.2 | 9.0 |
+| The same, those loops aside | 2.3 | 7.3 | 15 |
+| Distinct blocks run | 63 | 1573 | 12240 |
+| Distinct code words run | 410 | 10040 | 49350 |
+| Floating-point instructions, all kinds | 0% | 0.02% | 17% |
+| FP arithmetic, single / double | | | 7.1% / 1.5% |
+| `mftb` | 0.03% | 0.09% | 6.4% |
+| `mtmsr`, `mfmsr` | 0.03% | 0.08% | 10% |
+| `sc`, `rfi` | 0% | 0.04% | 0.39% |
+| BAT and SDR1 writes per frame | 0.009 | 0.017 | 0.019 |
+| Segment register writes per frame | 0.009 | 1.4 | 45000 |
+| TLB loads and invalidates per frame | 0.04 | 3.8 | 940 |
+| External interrupts per frame | 0 | 406 | 1316 |
+| ITLB misses per frame | 0 | 0 | 8.3 |
+| `icbi` per frame | 0 | 0 | 0.0006 |
+| `isync` per frame | 0.006 | 415 | 1332 |
+
+What follows from them:
+
+- **Waiting dominates.** In 41 of 62 sets the hottest block is a loop branching to itself, and the
+  median set spends 55% of its instructions in such loops (up to 98%). Idle-loop handling is likely
+  worth more than anything else in the plan, so it moves up the order below.
+- **Blocks are short.** Outside those loops a taken branch comes every 7 instructions or so, so
+  linking and cheap block entry matter more than optimising long blocks.
+- **Code is fetched untranslated in effect.** Every translated code fetch in all 62 sets has the
+  same physical as effective address. In 58 sets code goes only through BATs, written about 30 times
+  per run, all during boot. In the other 4 (two titles) code also goes through pages, still with
+  EA = PA, with at most 8 ITLB misses a frame. Data translation is busier: up to 940 TLB loads and
+  45000 segment register writes a frame.
+- **Code is not rewritten.** No set runs `icbi` more than once in 1800 frames (14 sets
+  once).
+  Only one set stores to words it has run as code: 19310 stores, each to a different word, all after
+  frame 600, which looks like a loader overwriting old code, not patching.
+- **Floating point is uneven.** The median set runs almost none, but the 3D sports and action titles
+  run 5-17% FP instructions, a third to a half of them arithmetic.
+- **Two families look stuck rather than typical.** Four revisions of one title run 85% of the time
+  with translation off, in a storm of 45000 DTLB misses and as many segment register writes per
+  frame; one other set (the only one rewriting code) takes 220000 program exceptions per frame. Both
+  may be emulation faults, not the games' design, and are worth checking before their numbers carry
+  weight. The rest of the conclusions hold without them.
+
 ## Questions for Jake (mechanisms arqGBA lacks)
 
 1. **Address translation.** arqGBA has no MMU. The 603e translates through BATs and software-loaded
-   TLBs. The plan keys blocks by effective address and a translation generation number. The number
-   goes up whenever the exact CPU writes a BAT, a segment register or the TLB, or changes MSR[IR],
-   [DR] or [PR], and compiled code checks it at block entry. Is that addition OK, or should
-   translated code be left to the exact CPU entirely, if step 0 shows the games rarely need it?
+   TLBs. A generation number bumped on every BAT, segment register or TLB write would flush the
+   block lookups up to tens of thousands of times a frame, so the numbers argue against the first
+   draft's idea. They suggest instead: blocks keyed by physical address (EA = PA for all code in all
+   sets), each block entry translating its address through the same fetch-page cache the interpreter
+   uses, and lookups dropped only on instruction BAT writes or a change of MSR[IR]. Data accesses
+   translate through a compiled-in check of the data BATs and fall back to the exact CPU's
+   translation otherwise. Is that addition OK?
 2. **Floating point.** arqGBA has no FPU. The plan compiles FP loads, stores and register moves, and
    calls the interpreter's routines for the arithmetic to keep FPSCR exact. Compiling the arithmetic
-   inline would be faster but is new design. Is calling out fine to start with?
-3. **Instruction cache instructions.** PowerPC games run `icbi` and `isync` after writing code. The
-   plan leaves arqGBA's code maps as the only way stale code is caught, and treats `icbi` as a no-op.
-   Should `icbi` also drop blocks, which arqGBA has no equivalent of?
-4. **Backends.** arqGBA has x86-64, AArch64 and 32-bit ARM. The i960's has x86-64 and AArch64. Model 3
-   on 32-bit ARM devices is unlikely to reach full speed. Skip the 32-bit ARM backend, as the i960 did?
+   inline would be faster but is new design. Calls out cost most in the FP-heavy titles (up to 7%
+   single-precision arithmetic). Is calling out fine to start with?
+3. **Instruction cache instructions.** The plan leaves arqGBA's code maps as the only way stale code
+   is caught. `icbi` runs at most once per run, so it could also safely drop every block, at
+   no measurable cost. `isync` runs hundreds of times a frame and stays a no-op. Should `icbi` drop
+   blocks, which arqGBA has no equivalent of, or be a no-op?
+4. **Backends.** arqGBA has x86-64, AArch64 and 32-bit ARM. The i960's has x86-64 and AArch64. Model
+   3 on 32-bit ARM devices is unlikely to reach full speed. Skip the 32-bit ARM backend, as the i960
+   did?
