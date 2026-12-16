@@ -643,18 +643,17 @@ ported from its devices. Where it differs, or stops short:
   trashing and page faults"). With the MPC105 they play their attract. The other six run as before
   with either bridge: two Step 1.5 sets play the same attract, their timing a little apart; of four
   Step 1.0 sets one plays the same, and three stop on the same I/O board error, as MAME notes.
-- **One Step 2.0 set's error screen:** about 26 seconds into its attract it calls its own fatal-error
-  routine (code 701) and shows "unknown error code", as MAME does. The call is in the program ROM:
-  the attract prints message 701 then 700 (PRESS START BUTTON on each player's side), and the first
-  of those calls (at 0xafc1c in RAM, copied from CROM at 0x6afc1c) reads 4bf6005d, a call to the
-  fatal routine at 0xfc78, one byte from 4bf6735d, the text routine at 0x16f78 that the code around
-  it calls. It runs only when setting 10 of the operator settings, the country, is 0 (Japan), which
-  its defaults hold, so a blank EEPROM reaches it. Tried in a scratch build: with 0x73 put back the
-  attract runs on and prints both lines; with the country set to 1 or 2 it runs on too (2 shows an
-  Australian title). Either the dump has a bad byte (an EPROM losing charge turns 0 bits into 1, so
-  it would be a misread, not decay), or the game has a bug in a path only a Japanese setting takes
-  and its boards were set to another country. Both a patched byte and a default EEPROM with another
-  country would be the set's own fix, not a rule, so they wait for a decision.
+- **One Step 2.0 set's error screen:** from a blank EEPROM its defaults set the country (setting 10)
+  to Japan, and about 26 seconds into that country's attract it calls its own fatal-error routine
+  (code 701), "unknown error code", as MAME does. The call is in the program ROM: the attract prints
+  message 701 then 700 (PRESS START BUTTON on each player's side), and the first of those calls (at
+  0xafc1c in RAM, copied from CROM at 0x6afc1c) reads 4bf6005d, a call to the fatal routine at
+  0xfc78, one byte from 4bf6735d, the text routine at 0x16f78 that the code around it calls. Either
+  the dump has a misread byte (an EPROM losing charge turns 0 bits into 1, not 0x73 into 0x00), or
+  the game has a bug in a path only the Japanese setting takes, and its boards were set to another
+  country. The set now starts with a default EEPROM (`eepromDefaults` in `src/model3.c`): the game's
+  own defaults with the country set to 1, the plain export title (2 shows an Australian one), which
+  the game keeps. Choosing Japan in it would still reach the call.
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.
