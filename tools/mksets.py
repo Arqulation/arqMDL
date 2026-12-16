@@ -291,14 +291,13 @@ class Driver:
 
 	def model3_features(self, game):
 		# What a Model 3 set's init function adds to its board: where its 53C810 is (on Step 1.x), a
-		# Step 1.5 board with the MPC106, a Step 2.x board with the first Real3D's PCI ID, and a second
-		# ROM bank at 0xc3000000. MAME's patches to the program ROMs aren't taken.
+		# Step 2.x board with the first Real3D's PCI ID, and a second ROM bank at 0xc3000000. MAME's
+		# patches to the program ROMs aren't taken, nor its MPC106 on some Step 1.x boards: every
+		# Step 1.x board has the MPC105, as Supermodel has it (docs/OPEN-QUESTIONS.md).
 		body = self.init_text(game["init"])
 		f = []
 		for m in re.finditer(r"install_readwrite_handler\(\s*(0x[0-9a-fA-F]+)\s*,[^;]*scsi_r", body):
 			f.append({0xc0000000: "MDL_M3_SCSI_C0", 0xc1000000: "MDL_M3_SCSI_C1", 0xf9000000: "MDL_M3_SCSI_F9"}[int(m.group(1), 16)])
-		if "m_step15_with_mpc106 = true" in body:
-			f.append("MDL_M3_MPC106")
 		if "m_step20_with_old_real3d = true" in body:
 			f.append("MDL_M3_OLD_REAL3D")
 		if "daytona2_rombank_w" in body:

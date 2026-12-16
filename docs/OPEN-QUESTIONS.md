@@ -636,6 +636,17 @@ ported from its devices. Where it differs, or stops short:
 - **MAME's per-set ROM patches are not taken:** it patches out JTAG checks, force-feedback waits and
   one set's own bug. arqMDL runs the ROMs as dumped; a set that needs one is looked at on its own,
   and the fix goes in the hardware where it can.
+- **The bridge on Step 1.x** is always the MPC105, as Supermodel has it. MAME gives ten Step 1.0 and
+  1.5 sets the MPC106; with it, four Step 1.5 versions of one sports game find the MPC106 and use its
+  second address map, at 0xfec00000, which their page tables don't cover: a data TLB miss there
+  begins a spiral of faults, and they never draw (MAME marks them not working, with "massive memory
+  trashing and page faults"). With the MPC105 they play their attract. The other six run as before
+  with either bridge: two Step 1.5 sets play the same attract, their timing a little apart; of four
+  Step 1.0 sets one plays the same, and three stop on the same I/O board error, as MAME notes.
+- **One Step 2.0 set's error screen:** about 26 seconds into its attract it calls its own fatal-error
+  routine (code 701), on finding 0 in a byte of its settings that both its defaults and its EEPROM
+  hold as 0, and shows "unknown error code" as MAME does. The path that reaches that check is the
+  divergence; it is not found yet.
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.

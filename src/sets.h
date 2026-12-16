@@ -39,7 +39,6 @@ enum {
 	MDL_M3_SCSI_C0 = 1 << 10,     // Model 3: the 53C810 at 0xc0000000
 	MDL_M3_SCSI_C1 = 1 << 11,     // at 0xc1000000
 	MDL_M3_SCSI_F9 = 1 << 12,     // at 0xf9000000
-	MDL_M3_MPC106 = 1 << 13,      // a Step 1.5 board with the MPC106 (not the MPC105)
 	MDL_M3_OLD_REAL3D = 1 << 14,  // a Step 2.x board whose Real3D gives Step 1.x's PCI ID
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
 	MDL_M3_ROM_BANK2 = 1 << 16,   // a second bank of the CROMs at 0xc3000000

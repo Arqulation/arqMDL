@@ -1234,7 +1234,7 @@ void model3Power(void) {
 		set->board == MDL_MODEL3_20 ? 0x20 : 0x21;
 	cpuHz = step == 0x10 ? 66000000 : step == 0x15 ? 100000000 : 166000000;
 	lineCycles = (uint32_t) ((uint64_t) cpuHz * M3_LINE_PIXELS / 16000000);
-	mpc106 = step >= 0x20 || (features & MDL_M3_MPC106);
+	mpc106 = step >= 0x20;
 	real3dId = step < 0x20 || (features & MDL_M3_OLD_REAL3D) ? 0x16c311db : 0x178611db;
 	commBoard = step != 0x10;
 	has5881 = mdlGame.key5881 != 0;
