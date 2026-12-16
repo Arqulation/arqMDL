@@ -754,13 +754,16 @@ static void traverseList(uint32_t address) {
 		return;
 	}
 	w.listDepth++;
+	// Bit 25 of an entry ends the list; bit 24 marks an entry the list skips (as Supermodel reads it; MAME
+	// draws it). A Step 2.0 football game ends some lists with 03030000, where a unit-sized object waits at
+	// the camera with no transform: drawn, it covers the picture.
 	uint32_t ptr = 0;
 	for (;;) {
 		uint32_t const a = mem(address + ptr++);
 		if (a & 0x02000000) {
 			break;
 		}
-		if (a == 0 || (a >> 24) != 0) {
+		if (a == 0 || ((a >> 24) & ~1u) != 0) {
 			ptr--;
 			break;
 		}
@@ -769,8 +772,8 @@ static void traverseList(uint32_t address) {
 		}
 	}
 	while (ptr > 0) {
-		uint32_t const a = mem(address + --ptr) & 0xffffff;
-		if (a != 0 && a != 0x800800) {
+		uint32_t const e = mem(address + --ptr), a = e & 0xffffff;
+		if ((e & 0x01000000) == 0 && a != 0 && a != 0x800800) {
 			drawBlock(a);
 		}
 	}
