@@ -644,9 +644,14 @@ ported from its devices. Where it differs, or stops short:
   with either bridge: two Step 1.5 sets play the same attract, their timing a little apart; of four
   Step 1.0 sets one plays the same, and three stop on the same I/O board error, as MAME notes.
 - **One Step 2.0 set's error screen:** about 26 seconds into its attract it calls its own fatal-error
-  routine (code 701), on finding 0 in a byte of its settings that both its defaults and its EEPROM
-  hold as 0, and shows "unknown error code" as MAME does. The path that reaches that check is the
-  divergence; it is not found yet.
+  routine (code 701) and shows "unknown error code", as MAME does. The call is in the program ROM:
+  where a byte of its settings (0 in both its defaults and its EEPROM) is 0, the attract prints
+  message 701 then 700, and the first of those calls (at 0xafc1c in RAM, copied from CROM at
+  0x6afc1c) reads 4bf6005d, a call to the fatal routine at 0xfc78, one byte from 4bf6735d, the text
+  routine at 0x16f78 that the matching code at 0xa6990 calls. The dump is unlikely to be wrong there:
+  the chip is an EPROM, whose lost charge turns 0 bits into 1, and 0x73 to 0x00 needs five 1 bits
+  turned to 0. More likely the game never reaches that path on a cabinet, so something that should
+  make the setting nonzero, or keep the attract from that branch, is missing here and in MAME.
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.
