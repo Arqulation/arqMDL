@@ -370,6 +370,14 @@ bool mdlScene(struct Model2Scene* scene) {
 	return true;
 }
 
+bool mdlScene3(struct Model3Scene* scene) {
+	if (!model3()) {
+		return false;
+	}
+	model3SetScene(scene);
+	return true;
+}
+
 void mdlMode(enum MdlMode mode) {
 	model2SetBatched(mode != MDL_EXACT);
 }
@@ -377,6 +385,7 @@ void mdlMode(enum MdlMode mode) {
 void mdlUnload(void) {
 	mdlThreads(false);
 	model2SetScene(NULL);
+	model3SetScene(NULL);
 	model2Unload();
 	mdlGameFree(&mdlGame);
 	mdlBindingCount = 0;

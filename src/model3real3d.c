@@ -174,8 +174,23 @@ static const uint8_t decode8[32] = {
 	17, 19, 21, 23, 16, 18, 20, 22, 25, 27, 29, 31, 24, 26, 28, 30,
 };
 
+// The texture RAM's 32-row bands written since a GPU renderer last took them (bit page * 32 + band), and
+// the page an upload writes.
+static uint64_t texDirty;
+static int dirtyPage;
+
+// Rows ypos to ypos + height marked written, and the next band (a texture running past the sheet's right
+// edge carries on into the next row).
+static void markRows(int ypos, int height) {
+	for (int y = ypos; y <= ypos + height; y += 32) {
+		texDirty |= 1ull << (dirtyPage * 32 + ((y >> 5) & 31));
+	}
+	texDirty |= 1ull << (dirtyPage * 32 + (((ypos + height) >> 5) & 31));
+}
+
 // (A texture placed past the sheet's last row wraps to its first, where MAME writes past its end.)
 static void write16(uint16_t* sheet, int xpos, int ypos, int width, int height, const struct TexSource* s, uint32_t* at) {
+	markRows(ypos, height);
 	for (int y = ypos; y < ypos + height; y += 8) {
 		for (int x = xpos; x < xpos + width; x += 8) {
 			uint32_t t = (uint32_t) (y * 2048 + x);
@@ -194,6 +209,7 @@ static void write16(uint16_t* sheet, int xpos, int ypos, int width, int height, 
 
 static void write8(uint16_t* sheet, int xpos, int ypos, int width, int height, bool upper, bool lower,
 		const struct TexSource* s, uint32_t* at) {
+	markRows(ypos, height);
 	for (int y = ypos; y < ypos + height; y += 8) {
 		for (int x = xpos; x < xpos + width; x += 8) {
 			uint32_t t = (uint32_t) (y * 2048 + x);
@@ -258,6 +274,7 @@ static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* 
 	int const page = (header >> 20) & 1;
 	bool const bitdepth = (header >> 23) & 1, upper = (header >> 22) & 1, lower = (header >> 21) & 1;
 	uint16_t* const sheet = r->texture[page];
+	dirtyPage = page;
 	switch (header >> 24) {
 	case 0x00:  // with its mipmaps
 		writeLevels(sheet, xpos, ypos, width, height, xpos, ypos, 0, bitdepth, upper, lower, s);
@@ -326,6 +343,7 @@ static void invalidate(int page, int x, int y, int w, int h) {
 }
 
 void model3Real3dLoaded(void) {
+	texDirty = ~0ull;  // (a GPU renderer takes the whole texture RAM again)
 	for (int p = 0; p < 2; p++) {
 		for (int ty = 0; ty < 32; ty++) {
 			for (int tx = 0; tx < 64; tx++) {
@@ -418,7 +436,7 @@ struct ClipVertex {
 
 struct Tri {
 	struct ClipVertex v[3];
-	const struct Tex* texture;
+	uint32_t texture;  // its place, size, format and sheet, as M3_TEX_ bits (model3real3d.h)
 	uint32_t param;
 	int transparency;
 	uint32_t color;
@@ -692,7 +710,7 @@ static void drawModel(uint32_t addr) {
 		// (MAME works out a back face, then draws it anyway)
 
 		bool colormod = false;
-		const struct Tex* texture = NULL;
+		uint32_t texture = 0;
 		if (header[6] & 0x400) {
 			int const texX = (int) (((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)), texY = (int) (header[5] & 0x1f);
 			int const texW = (int) ((header[3] >> 3) & 7), texH = (int) (header[3] & 7);
@@ -703,10 +721,9 @@ static void drawModel(uint32_t addr) {
 			if (texW >= 6 || texH >= 6) {
 				return;
 			}
-			texture = getTexture(w.r, (header[4] & 0x40) ? 1 : 0, texX, texY, texW, texH, format);
-			if (!texture) {
-				return;
-			}
+			// (decoded as it is drawn, after this display list's uploads, as MAME's are before its walk)
+			texture = (uint32_t) texX << M3_TEX_X | (uint32_t) texY << M3_TEX_Y | (uint32_t) texW << M3_TEX_WIDTH |
+				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | ((header[4] & 0x40) ? 1u << M3_TEX_PAGE : 0);
 		}
 		for (int i = 2; i < n; i++) {
 			// translucent, or any transparency: drawn after, back to front
@@ -1040,7 +1057,16 @@ static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, co
 
 static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
 	struct RVtx v[3];
-	struct TriData const d = {tri->texture, tri->color, tri->param, tri->transparency};
+	const struct Tex* texture = NULL;
+	if (tri->param & TP_TEXTURE) {
+		uint32_t const t = tri->texture;
+		texture = getTexture(w.r, (t >> M3_TEX_PAGE) & 1, (t >> M3_TEX_X) & 63, (t >> M3_TEX_Y) & 31, (t >> M3_TEX_WIDTH) & 7,
+			(t >> M3_TEX_HEIGHT) & 7, (t >> M3_TEX_FORMAT) & 7);
+		if (!texture) {
+			return;
+		}
+	}
+	struct TriData const d = {texture, tri->color, tri->param, tri->transparency};
 	model3Real3dTriangles++;
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
@@ -1066,6 +1092,81 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
 	}
 }
 
+// ---- For a GPU renderer: the triangles as corners, in the order they are drawn
+
+static struct Model3Scene* scene;
+static bool listNew, anyList;  // a display list made since the last field, and since power-on
+
+static void addCorners(const struct Tri* tri, bool alpha) {
+	if (scene->cornerCount + 3 > scene->cornerSpace) {
+		uint32_t const space = scene->cornerSpace ? scene->cornerSpace * 2 : 3 * 4096;
+		struct Model3Corner* const more = realloc(scene->corners, sizeof(*more) * space);
+		if (!more) {
+			return;
+		}
+		scene->corners = more;
+		scene->cornerSpace = space;
+	}
+	uint32_t kind;
+	if (tri->param & TP_TEXTURE) {
+		kind = alpha ? M3_KIND_TEX_ALPHA : (tri->param & TP_ALPHA_TEST) ? M3_KIND_CONTOUR :
+			(tri->param & TP_COLOR_MOD) ? M3_KIND_COLORMOD : M3_KIND_TEX;
+	} else {
+		kind = alpha ? M3_KIND_SOLID_TRANS : M3_KIND_SOLID;
+	}
+	uint32_t const tex = tri->texture | ((tri->param & TP_MIRROR_U) ? 1u << M3_TEX_MIRROR_U : 0) |
+		((tri->param & TP_MIRROR_V) ? 1u << M3_TEX_MIRROR_V : 0);
+	for (int i = 0; i < 3; i++) {
+		const struct ClipVertex* const v = &tri->v[i];
+		scene->corners[scene->cornerCount++] = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2],
+			{tex, kind, tri->color & 0xffffff, (uint32_t) tri->transparency}};
+	}
+	model3Real3dTriangles++;
+}
+
+static void toScene(const struct M3Real3D* r) {
+	for (uint64_t dirty = texDirty; dirty; dirty &= dirty - 1) {
+		int const i = __builtin_ctzll(dirty), page = i >> 5, band = i & 31;
+		size_t const at = (size_t) band * 32 * 2048;
+		memcpy(scene->texture[page] + at, r->texture[page] + at, sizeof(uint16_t) * 32 * 2048);
+	}
+	scene->textureDirty |= texDirty;
+	texDirty = 0;
+	scene->cornerCount = 0;
+	for (int pri = 0; pri < 4; pri++) {
+		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
+		int const count = (pri < 3 ? w.triIndex[pri + 1] : w.triCount) - ti;
+		int const alphaCount = (pri < 3 ? w.alphaIndex[pri + 1] : w.alphaCount) - tia;
+		scene->start[pri] = scene->cornerCount;
+		for (int t = 0; t < count; t++) {
+			addCorners(&tris[ti + t], false);
+		}
+		scene->alpha[pri] = scene->cornerCount;
+		for (int t = alphaCount - 1; t >= 0; t--) {
+			addCorners(&alphaTris[tia + t], true);
+		}
+	}
+	scene->start[4] = scene->cornerCount;
+	listNew = anyList = true;
+}
+
+void model3Real3dScene(struct Model3Scene* s) {
+	scene = s;
+	texDirty = ~0ull;
+	listNew = anyList = false;
+	if (s) {
+		s->textureDirty = ~0ull;
+		s->cornerCount = 0;
+		memset(s->start, 0, sizeof(s->start));
+		memset(s->alpha, 0, sizeof(s->alpha));
+	}
+}
+
+void model3Real3dField(struct Model3Scene* s) {
+	s->polys = listNew ? M3_POLYS_NEW : anyList ? M3_POLYS_AGAIN : M3_POLYS_NONE;
+	listNew = false;
+}
+
 // ---- The display list's end (MAME's real3d_display_list_end)
 
 void model3Real3dRender(struct M3Real3D* r) {
@@ -1081,7 +1182,9 @@ void model3Real3dRender(struct M3Real3D* r) {
 	}
 	r->textureFifoPos = 0;
 
-	memset(r->fb, 0, sizeof(r->fb));
+	if (!scene) {
+		memset(r->fb, 0, sizeof(r->fb));
+	}
 	w.r = r;
 	w.triCount = w.alphaCount = 0;
 	memset(w.stack[0], 0, sizeof(Matrix));
@@ -1095,6 +1198,10 @@ void model3Real3dRender(struct M3Real3D* r) {
 		w.triIndex[pri] = w.triCount;
 		w.alphaIndex[pri] = w.alphaCount;
 		drawViewport(pri, 0x800000, 0);
+	}
+	if (scene) {
+		toScene(r);
+		return;
 	}
 	for (int pri = 0; pri < 4; pri++) {
 		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
@@ -1119,6 +1226,7 @@ void model3Real3dRender(struct M3Real3D* r) {
 void model3Real3dPower(int boardStep) {
 	step = boardStep;
 	model3Real3dTriangles = 0;
+	listNew = anyList = false;
 	model3Real3dLoaded();
 	const struct MdlRegionData* const r3 = &mdlGame.region[MDL_REGION_USER3];
 	const struct MdlRegionData* const r4 = &mdlGame.region[MDL_REGION_USER4];

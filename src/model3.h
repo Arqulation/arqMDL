@@ -27,6 +27,9 @@ enum {
 
 void model3Power(void);
 void model3RunFrame(void);
+// Fields made into scene (model3real3d.h), for a GPU renderer, instead of pictures (NULL: pictures again).
+struct Model3Scene;
+void model3SetScene(struct Model3Scene* scene);
 bool model3Stopped(void);
 void model3NvramSave(uint8_t* data);
 void model3NvramLoad(const uint8_t* data);

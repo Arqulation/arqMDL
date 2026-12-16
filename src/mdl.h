@@ -49,6 +49,9 @@ void mdlMode(enum MdlMode mode);
 // Set after a load and between frames; mdlUnload sets it back.
 struct Model2Scene;
 bool mdlScene(struct Model2Scene* scene);
+// The same for a Model 3 set (model3real3d.h's struct Model3Scene): false for the others.
+struct Model3Scene;
+bool mdlScene3(struct Model3Scene* scene);
 
 // The players' pads, as the frontend reads them before each frame: libretro's RetroPad, its buttons as
 // bits numbered as libretro numbers them (MDL_PAD_B is RETRO_DEVICE_ID_JOYPAD_B), its left stick (-32768

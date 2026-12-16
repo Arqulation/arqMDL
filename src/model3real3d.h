@@ -28,4 +28,47 @@ void model3Real3dLoaded(void);
 // Triangles drawn since power-on.
 extern uint64_t model3Real3dTriangles;
 
+// ---- For a GPU renderer (src/gpu/m3gpu.c)
+//
+// A triangle's corner: its place in the field's pixels; w, the depth MAME's z buffer compares (nearer is
+// smaller, "less or equal" passes); 1/w, u/w and v/w (in 256ths of a texel), which MAME carries across
+// the triangle in straight lines in screen space, and the lighting's intensity (0-255). The triangle's
+// words, the same at each corner: a[0] its texture (M3_TEX_ bits), a[1] its kind (M3_KIND_), a[2] its
+// color (0xRRGGBB), a[3] its transparency (0-32).
+struct Model3Corner {
+	float x, y, w, ooz, uoz, voz, in;
+	uint32_t a[4];
+};
+enum {
+	M3_TEX_X = 0,        // 6 bits: the texture's x in the sheet, in 32 texels
+	M3_TEX_Y = 6,        // 5 bits: its y, in 32 texels
+	M3_TEX_WIDTH = 11,   // 3 bits: log2 of its width over 32
+	M3_TEX_HEIGHT = 14,  // 3 bits: log2 of its height over 32
+	M3_TEX_FORMAT = 17,  // 3 bits
+	M3_TEX_PAGE = 20,
+	M3_TEX_MIRROR_U = 21, M3_TEX_MIRROR_V = 22,
+};
+// MAME's spans: solid, solid_trans, tex, tex_colormod, tex_contour, tex_alpha
+enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIND_CONTOUR, M3_KIND_TEX_ALPHA };
+// A field as the GPU draws it: the tile layers under the 3D (back) and over it (front, 0xff000000 where
+// none is drawn), both XRGB8888; the 3D's triangles (corners, three a triangle), by priority: priority
+// p's from start[p] to start[p + 1], with a cleared depth buffer, those that write depth first, in
+// order, then from alpha[p] those that don't; and the texture RAM as it was when they were made, with
+// the 32-row bands of it changed since the GPU last read it (bit page * 32 + band). polys is what to
+// draw: none, the last display list's again, or these.
+enum { M3_POLYS_NONE, M3_POLYS_AGAIN, M3_POLYS_NEW };
+struct Model3Scene {
+	uint32_t back[496 * 384], front[496 * 384];
+	int polys;
+	struct Model3Corner* corners;
+	uint32_t cornerCount, cornerSpace;
+	uint32_t start[5], alpha[4];
+	uint16_t texture[2][2048 * 1024];
+	uint64_t textureDirty;
+};
+// Display lists made into scene's triangles instead of drawn (NULL: drawn again). Set between frames.
+void model3Real3dScene(struct Model3Scene* scene);
+// At the field's end: whether scene's triangles are new since the last field (model3.c fills its layers).
+void model3Real3dField(struct Model3Scene* scene);
+
 #endif

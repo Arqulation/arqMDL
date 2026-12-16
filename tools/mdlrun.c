@@ -60,7 +60,9 @@ static uint32_t crc32(uint32_t crc, const void* data, size_t size);
 #include "gfx-egl.h"
 #include "gfx-vulkan.h"
 #include "gpu/m2gpu.h"
+#include "gpu/m3gpu.h"
 #include "model2video.h"
+#include "model3real3d.h"
 
 static void gfxSaid(void* user, const char* message) {
 	(void) user;
@@ -72,6 +74,9 @@ static struct GfxEgl* egl;
 static struct M2Gpu* gpu;
 static struct Model2Scene* scene;
 static bool sceneOn;
+static struct M3Gpu* gpu3;
+static struct Model3Scene* scene3;
+static bool scene3On;
 static int gpuScale = 1;
 static GfxTexture* gpuPicture;
 
@@ -79,6 +84,8 @@ static GfxTexture* gpuPicture;
 static void gpuFrame(void) {
 	if (sceneOn) {
 		m2gpuDraw(gpu, scene, gpuPicture);
+	} else if (scene3On) {
+		m3gpuDraw(gpu3, scene3, gpuPicture);
 	} else {
 		m2gpuPixels(gpu, mdlVideo, gpuPicture);
 	}
@@ -342,14 +349,17 @@ int main(int argc, char** argv) {
 		}
 		scene = calloc(1, sizeof(*scene));
 		gpu = device && scene ? m2gpuCreate(device, gpuScale, error, sizeof(error)) : NULL;
-		gpuPicture = gpu ? gfxCreateTexture(device, &(struct GfxTextureInfo) { MDL_VIDEO_WIDTH * gpuScale, MDL_VIDEO_HEIGHT * gpuScale,
+		gpu3 = gpu ? m3gpuCreate(device, gpuScale, error, sizeof(error)) : NULL;
+		gpuPicture = gpu && gpu3 ? gfxCreateTexture(device, &(struct GfxTextureInfo) { MDL_VIDEO_WIDTH * gpuScale, MDL_VIDEO_HEIGHT * gpuScale,
 			GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 }) : NULL;
 		if (!gpuPicture) {
 			fprintf(stderr, "mdlrun: no GPU renderer: %s\n", error[0] ? error : gfxError(device));
 			return 1;
 		}
 		sceneOn = mdlScene(scene);
-		printf("GPU: %s, at %dx%s\n", gfxCaps(device)->renderer, gpuScale, sceneOn ? "" : " (Model 1: the CPU's pictures)");
+		scene3 = sceneOn || !mdlScene3(NULL) ? NULL : calloc(1, sizeof(*scene3));
+		scene3On = scene3 && mdlScene3(scene3);
+		printf("GPU: %s, at %dx%s\n", gfxCaps(device)->renderer, gpuScale, sceneOn || scene3On ? "" : " (Model 1: the CPU's pictures)");
 #else
 		fprintf(stderr, "mdlrun: built without the GPU renderer (ARQ_MDL_GPU)\n");
 		return 1;
@@ -584,8 +594,10 @@ int main(int argc, char** argv) {
 #ifdef ARQ_MDL_GPU
 	if (gpu) {
 		mdlScene(NULL);
+		mdlScene3(NULL);
 		gfxDestroyTexture(device, gpuPicture);
 		m2gpuDestroy(gpu);
+		m3gpuDestroy(gpu3);
 		gfxDestroy(device);
 		gfxEglDestroy(egl);
 	}

@@ -106,3 +106,28 @@ void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* 
 		}
 	}
 }
+
+void model3VideoLayers(const struct M3Tilegen* t, uint32_t* back, uint32_t* front) {
+	uint32_t data[4];
+	for (int i = 0; i < 4; i++) {
+		uint64_t const v = t->layerScroll[i >> 1] >> ((i & 1) ? 0 : 32);
+		data[i] = __builtin_bswap32((uint32_t) v);
+	}
+	memset(back, 0, sizeof(uint32_t) * W * H);
+	for (int i = 0; i < W * H; i++) {
+		front[i] = 0xff000000;
+	}
+	static const int under[4] = {3, 2, 1, 0}, over[4] = {3, 2, 0, 1};
+	for (int i = 0; i < 4; i++) {
+		int const l = under[i];
+		if ((data[l] & 0x80000000) && !(t->layerPriority & (1u << l))) {
+			drawLayer(t, back, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		int const l = over[i];
+		if ((data[l] & 0x80000000) && (t->layerPriority & (1u << l))) {
+			drawLayer(t, front, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+		}
+	}
+}

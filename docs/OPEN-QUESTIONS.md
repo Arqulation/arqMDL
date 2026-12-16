@@ -669,7 +669,15 @@ ported from its devices. Where it differs, or stops short:
   blinking out of step; the others are the link screen and the JTAG stall above. Whether the Real3D
   itself rounds as either does isn't known.
 - **States** now hold the texture RAM (8 MB) and the 3D frame buffer, about 32 MB in all; the decoded
-  textures are dropped at each load and decoded again from the texture RAM as they are drawn.
+  textures are dropped at each load and decoded again from the texture RAM as they are drawn. With the
+  GPU renderer the 3D frame buffer is not drawn, so a state saved there differs from the CPU's in it;
+  after a load the GPU shows the last display list it drew until the board ends its next one.
+- **The GPU renderer** (`src/gpu/m3gpu.c`) draws each pixel's texel, filter and color as the CPU does,
+  but its own interpolation and blending put many pixels a level or a few off the CPU's, leaning a level
+  brighter (on four 3D scenes: half the pixels or fewer, most by 1-3, a few hundred by more than 32 at
+  polygons' edges). Its depth is w times 2^-34 in a float buffer, so every w keeps its order. A pixel any
+  triangle drew is opaque even if it was blended by 0, as in MAME, where it is blended with the cleared,
+  black frame buffer.
 - **The Real3D's JTAG chain** answers with each ASIC's ID, as MAME's does, and nothing more. A
   Step 2.0 set and a Step 2.1 set, with their clones, then check the chain further (an instruction, 255 data shifts, a 32-bit result it
   waits to see as 0x04000000) and retries for ever; MAME patches those calls out of its ROM. The chain

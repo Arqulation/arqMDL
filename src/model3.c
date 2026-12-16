@@ -1183,10 +1183,23 @@ static void scanTick(uint32_t line) {
 	setIrq(line == M3_VBLANK_LINE ? 0x02 : 0x0c, true);
 }
 
+// Where fields go for a GPU renderer (model3SetScene), or NULL.
+static struct Model3Scene* scene;
+
+void model3SetScene(struct Model3Scene* s) {
+	scene = s;
+	model3Real3dScene(s);
+}
+
 void model3RunFrame(void) {
 	do {
 		if (m3.line == M3_VBLANK_LINE) {
-			model3VideoDraw(&m3.tilegen, m3.real3d.fb, mdlVideo);
+			if (scene) {
+				model3VideoLayers(&m3.tilegen, scene->back, scene->front);
+				model3Real3dField(scene);
+			} else {
+				model3VideoDraw(&m3.tilegen, m3.real3d.fb, mdlVideo);
+			}
 		}
 		if (!m3.firstLine) {
 			scanTick(m3.line);

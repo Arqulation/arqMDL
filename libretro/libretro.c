@@ -18,6 +18,8 @@
 #include "gfx-gl.h"
 #include "gfx-vulkan.h"
 #include "gpu/m2gpu.h"
+#include "gpu/m3gpu.h"
+#include "model3real3d.h"
 #include "model2video.h"
 #endif
 
@@ -51,13 +53,14 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"in any mode.",
 		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_mdl_renderer", "Renderer", NULL,
-		"Auto draws Model 2's polygons on the GPU with whatever the frontend draws with (Vulkan or OpenGL), else on the "
-		"CPU. Software draws them on the CPU, as MAME does, pixel for pixel. Vulkan and OpenGL draw them on the GPU, at "
-		"the Resolution below, and leave the CPU much more time; their edges and the last bits of a texture's position "
-		"can differ a little from the CPU's. Model 1 is drawn on the CPU either way. Applies when a game next starts.",
+		"Auto draws Model 2's and Model 3's polygons on the GPU with whatever the frontend draws with (Vulkan or OpenGL), "
+		"else on the CPU. Software draws them on the CPU, as MAME does, pixel for pixel. Vulkan and OpenGL draw them on "
+		"the GPU, at the Resolution below, and leave the CPU much more time; their edges, the last bits of a texture's "
+		"position and blending can differ a little from the CPU's. Model 1 is drawn on the CPU either way. Applies when "
+		"a game next starts.",
 		NULL, "video", { { "Auto", NULL }, { "Software", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }, { NULL, NULL } }, "Auto" },
 	{ "arq_mdl_resolution", "Resolution", NULL,
-		"How many times the boards' resolution (496x384) the Vulkan and OpenGL renderers draw Model 2's polygons at. "
+		"How many times the boards' resolution (496x384) the Vulkan and OpenGL renderers draw Model 2's and Model 3's polygons at. "
 		"Applies when a game next starts.",
 		NULL, "video", { { "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL },
 			{ "7x", NULL }, { "8x", NULL }, { NULL, NULL } }, "1x" },
@@ -79,9 +82,13 @@ static struct retro_hw_render_callback hw;
 static const struct retro_hw_render_interface_vulkan* vulkan;
 static GfxDevice* device;
 static struct M2Gpu* gpu;
-// Model 2's fields, as the board leaves them for the GPU (mdlScene), and whether the set gives them
+// Model 2's fields, as the board leaves them for the GPU (mdlScene), and whether the set gives them; the
+// same for Model 3 (mdlScene3), with its renderer
 static struct Model2Scene* scene;
 static bool sceneOn;
+static struct M3Gpu* gpu3;
+static struct Model3Scene* scene3;
+static bool scene3On;
 // Compiled programs (GL program binaries, Vulkan pipelines) are kept in system/arqMDL/cache, so a game
 // started again doesn't compile them again.
 static char cacheDir[4096];
@@ -100,15 +107,22 @@ static void* glProc(const char* name) {
 // The board's fields for the GPU while there's a renderer and a set, its pictures otherwise
 static void sceneUse(void) {
 	sceneOn = loaded && gpu && scene && mdlScene(scene);
+	if (loaded && gpu3 && !scene3 && mdlScene3(NULL)) {
+		scene3 = calloc(1, sizeof(*scene3));  // (only for a Model 3 set: it holds a copy of the texture RAM)
+	}
+	scene3On = loaded && gpu3 && scene3 && mdlScene3(scene3);
 }
 
 static void gpuStop(void) {
 	if (loaded) {
 		mdlScene(NULL);
+		mdlScene3(NULL);
 	}
-	sceneOn = false;
+	sceneOn = scene3On = false;
 	m2gpuDestroy(gpu);
 	gpu = NULL;
+	m3gpuDestroy(gpu3);
+	gpu3 = NULL;
 	if (device) {
 		gfxDestroy(device);
 	}
@@ -123,6 +137,11 @@ static void gpuStart(GfxDevice* made, const char* error) {
 		scene = calloc(1, sizeof(*scene));
 	}
 	gpu = made && scene ? m2gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	gpu3 = gpu ? m3gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	if (!gpu3) {
+		m2gpuDestroy(gpu);
+		gpu = NULL;
+	}
 	if (!gpu) {
 		if (log_cb) {
 			log_cb(RETRO_LOG_ERROR, "arqMDL: GPU renderer: %s; the CPU draws\n", made ? why : error);
@@ -509,7 +528,7 @@ void retro_unload_game(void) {
 	memset(mdlPads, 0, sizeof(mdlPads));
 	mdlUnload();
 #ifdef ARQ_MDL_GPU
-	sceneOn = false;
+	sceneOn = scene3On = false;
 #endif
 }
 
@@ -529,7 +548,8 @@ void retro_run(void) {
 		unsigned const w = MDL_VIDEO_WIDTH * (unsigned) scale, h = MDL_VIDEO_HEIGHT * (unsigned) scale;
 		GfxTexture* const target = pictureTarget((int) w, (int) h);
 		if (target) {
-			if (!(sceneOn ? m2gpuDraw(gpu, scene, target) : m2gpuPixels(gpu, mdlVideo, target))) {
+			if (!(sceneOn ? m2gpuDraw(gpu, scene, target) : scene3On ? m3gpuDraw(gpu3, scene3, target)
+					: m2gpuPixels(gpu, mdlVideo, target))) {
 				gfxClearTexture(device, target, (const float[4]) { 0, 0, 0, 1 });
 			}
 			pictureGiven(target);

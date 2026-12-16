@@ -41,5 +41,8 @@ struct M3Real3D {
 // Draws the field into out (496x384, XRGB8888): the layers under the 3D, the Real3D's frame buffer
 // (model3real3d.c), then the layers over it.
 void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* out);
+// The layers alone, for a GPU renderer: those under the 3D into back (XRGB8888), those over it into front
+// (0xff000000 where none is drawn).
+void model3VideoLayers(const struct M3Tilegen* t, uint32_t* back, uint32_t* front);
 
 #endif

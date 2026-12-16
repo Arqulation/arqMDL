@@ -1,0 +1,141 @@
+#version 450
+// A Real3D pixel, as model3real3d.c's spans make it (MAME's model3_renderer): the depth MAME's z buffer
+// holds, the texel from 1/w, u/w and v/w, bilinear from the decoded texture with its mirrored halves, and
+// the color's integer arithmetic. Blending with what is drawn is the GPU's (src alpha); the kinds that
+// write no depth are drawn with depth writes off.
+layout(location = 0) in vec4 vP;
+layout(location = 1) in float vIn;
+layout(location = 2) flat in uvec4 vA;
+layout(location = 0) out vec4 o;
+
+// The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
+layout(set = 0, binding = 0) uniform usampler2D sheets;
+
+// model3real3d.h's M3_TEX_ bits and M3_KIND_ kinds
+const uint TEX_X = 0u, TEX_Y = 6u, TEX_WIDTH = 11u, TEX_HEIGHT = 14u, TEX_FORMAT = 17u, TEX_PAGE = 20u, MIRROR_U = 21u,
+	MIRROR_V = 22u;
+const uint SOLID = 0u, SOLID_TRANS = 1u, TEX = 2u, COLORMOD = 3u, CONTOUR = 4u, TEX_ALPHA = 5u;
+
+// A float to an int as x86-64 converts it: out of range, or NaN, gives the lowest int.
+int toInt(float f) {
+	return f >= -2147483648.0 && f < 2147483648.0 ? int(f) : int(0x80000000u);
+}
+
+// A float to a uint as gcc converts it on x86-64: through a 64-bit integer, its low half.
+uint toU32(float f) {
+	if (f >= 0.0 && f < 4294967296.0) {
+		return uint(f);
+	}
+	if (f < 0.0 && f > -2147483648.0) {
+		return uint(int(f));
+	}
+	if (!(f > -9.2233720e18 && f < 9.2233720e18)) {
+		return 0u;
+	}
+	return uint(f - floor(f / 4294967296.0) * 4294967296.0);
+}
+
+uint pal4(uint v) {
+	return (v & 15u) * 17u;
+}
+
+uint pal5(uint v) {
+	v &= 31u;
+	return (v << 3) | (v >> 2);
+}
+
+uvec4 texel(uint t, uint format) {
+	// as a, r, g, b
+	if (format == 0u) return uvec4((t & 0x8000u) != 0u ? 0u : 255u, pal5(t >> 10), pal5(t >> 5), pal5(t));
+	if (format == 1u || format == 2u) return uvec4(pal4(t >> 4), uvec3(pal4(t)));
+	if (format == 3u) return uvec4(pal4(t >> 12), uvec3(pal4(t >> 8)));
+	if (format == 4u) return uvec4(pal4(t >> 8), uvec3(pal4(t >> 12)));
+	if (format == 5u) return uvec4(255u, uvec3(t & 255u));
+	if (format == 6u) return uvec4(255u, uvec3(t >> 8));
+	return uvec4(pal4(t), pal4(t >> 12), pal4(t >> 8), pal4(t >> 4));
+}
+
+uint field(uint w, uint at, uint bits) {
+	return (w >> at) & ((1u << bits) - 1u);
+}
+
+// A texel of the texture with its mirrored halves, as model3real3d.c's fetch: the sheet's texels in a
+// line, wrapping as written.
+uvec4 fetch(uint u, uint v) {
+	uint pw = 32u << field(vA.x, TEX_WIDTH, 3u), ph = 32u << field(vA.x, TEX_HEIGHT, 3u);
+	if (u >= pw) {
+		u = 2u * pw - 1u - u;
+	}
+	if (v >= ph) {
+		v = 2u * ph - 1u - v;
+	}
+	uint i = ((field(vA.x, TEX_Y, 5u) * 32u + v) * 2048u + field(vA.x, TEX_X, 6u) * 32u + u) & 0x1fffffu;
+	uint t = texelFetch(sheets, ivec2(int(i & 2047u), int((i >> 11) + field(vA.x, TEX_PAGE, 1u) * 1024u)), 0).r;
+	return texel(t, field(vA.x, TEX_FORMAT, 3u));
+}
+
+// rgbaint_t::bilinear_filter as its SSE2 version rounds
+uvec4 bilinear(uvec4 c00, uvec4 c01, uvec4 c10, uvec4 c11, uint u, uint v) {
+	uvec4 top = (c00 * (256u - u) + c01 * u) >> 1;
+	uvec4 bot = (c10 * (256u - u) + c11 * u) >> 1;
+	return min((top * (256u - v) + bot * v) >> 15, uvec4(255u));
+}
+
+uvec4 texFetch() {
+	float intz = 1.0 / vP.y;
+	uint u = toU32(vP.z * intz), v = toU32(vP.w * intz);
+	uint umask = ((field(vA.x, MIRROR_U, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_WIDTH, 3u)) - 1u;
+	uint vmask = ((field(vA.x, MIRROR_V, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_HEIGHT, 3u)) - 1u;
+	uint u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
+	uint u2 = (u1 + 1u) & umask, v2 = (v1 + 1u) & vmask;
+	return bilinear(fetch(u1, v1), fetch(u2, v1), fetch(u1, v2), fetch(u2, v2), u & 255u, v & 255u);
+}
+
+// rgbaint_t's scale_imm_and_clamp (each channel times scale, over 256)
+uvec4 scaleImm(uvec4 c, int scale) {
+	return uvec4(clamp((ivec4(c) * scale) >> 8, 0, 255));
+}
+
+// rgbaint_t's scale_and_clamp (each channel times the other's)
+uvec4 scaleBy(uvec4 c, uvec4 by) {
+	return min((c * by) >> 8, uvec4(255u));
+}
+
+vec4 out8(uvec4 argb, float alpha) {
+	return vec4(vec3(argb.yzw) / 255.0, alpha);
+}
+
+void main() {
+	// w times 2^-34: exact, so every w keeps its order, and below the cleared 1.0 as MAME's are below its
+	// cleared 1e10
+	gl_FragDepth = vP.x * exp2(-34.0);
+	uint kind = vA.y;
+	int in8 = toInt(vIn);
+	uvec4 color = uvec4(0u, (vA.z >> 16) & 255u, (vA.z >> 8) & 255u, vA.z & 255u);
+	if (kind == SOLID) {
+		o = out8(scaleImm(color, in8), 1.0);
+		return;
+	}
+	if (kind == SOLID_TRANS) {
+		uint t = vA.w;
+		uint trans = ((t << 3) | (t >> 2)) & 255u;
+		o = out8(scaleImm(color, in8), trans == 255u ? 1.0 : float(trans) / 256.0);
+		return;
+	}
+	uvec4 tx = texFetch();
+	if (kind == TEX) {
+		o = out8(scaleImm(tx, in8), 1.0);
+	} else if (kind == COLORMOD) {
+		o = out8(scaleImm(scaleBy(tx, color), in8), 1.0);
+	} else if (kind == CONTOUR) {
+		if (tx.x < 248u) {
+			discard;
+		}
+		o = out8(scaleImm(scaleBy(tx, color), in8), float(tx.x) / 256.0);
+	} else {
+		if (tx.x == 0u) {
+			discard;
+		}
+		o = out8(scaleImm(tx, in8), float(tx.x) / 256.0);
+	}
+}

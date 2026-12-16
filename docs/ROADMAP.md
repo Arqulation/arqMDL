@@ -181,7 +181,8 @@ the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or 
 4. **The Real3D Pro-1000:** its display lists, matrices, textures and polygons, from MAME's driver
    and Supermodel's behaviour; drawn in software first, then on the GPU as Model 2 is. Done in
    software (`src/model3real3d.c`): MAME 0.289's renderer, matching its pictures but for MAME's
-   compiler's fused rounding (`docs/OPEN-QUESTIONS.md`). Still to do: the GPU.
+   compiler's fused rounding (`docs/OPEN-QUESTIONS.md`). Done on the GPU (`src/gpu/m3gpu.c`), as
+   Model 2's: the same picture but for rounding, a level or a few on many pixels.
 5. **Protection and checks:** the 315-5881 (`src/crypt5881.c`), the Real3D's JTAG check.
 6. **The PowerPC recompiler**, laid out as arqGBA's, once the interpreter's results are known good.
 
