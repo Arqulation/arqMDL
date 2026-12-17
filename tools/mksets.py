@@ -102,6 +102,19 @@ GUNS = ("P1_Y", "P1_X", "P2_Y", "P2_X")
 # IPT_CUSTOM: bits a set's driver works out. Model 2's gearbox (MAME's <set>_gearbox_r, from its gear
 # buttons) is read as IPT_GEARBOX (ports()), the others are left out.
 IGNORED = ("IPT_UNUSED", "IPT_UNKNOWN", "IPT_CUSTOM", "PORT_DIPNAME", "PORT_DIPUNUSED_DIPLOC", "PORT_DIPUNUSED", "PORT_SERVICE_DIPLOC")
+# Fields put over MAME's ports where MAME's are wrong, by the CRC-32 of the INPUT_PORTS block's name
+# (the table holds no names), as (port, field). One family's rod cabinets: MAME leaves AN2 unused,
+# so it reads 0xff, the line at full tension, and has the reel (AN3) a pedal resting at 0, which the
+# game takes for winding backwards ("Winding opposite!"). The pot ranges the game's program starts
+# with (low, centre, high: the slack pot's 0x06, 0x75, 0xe4 and the reel's 0x00, 0x80, 0xff) give
+# the tension resting at 0x06 and rising to 0xe4, and the reel resting at its centre, wound forward
+# to 0xff.
+PORT_FIXES = {
+	0x34604b30: [
+		("AN2", [0xff, 0x06, "IPT_PEDAL2", 0x06, 0xe4, False, 1, "Line Tension"]),
+		("AN3", [0xff, 0x80, "IPT_PEDAL", 0x80, 0xff, False, 1, "Reel"]),
+	],
+}
 
 
 def fail(message):
@@ -340,6 +353,13 @@ class Driver:
 			f.append("MDL_R360")
 		return f
 
+	def game_ports(self, name):
+		# A set's ports: its INPUT_PORTS block's, with PORT_FIXES put over them.
+		ports = self.ports(name)
+		for tag, field in PORT_FIXES.get(zlib.crc32(name.encode()), []):
+			ports[tag] = [f for f in ports.get(tag, []) if not f[0] & field[0]] + [list(field)]
+		return ports
+
 	def ports(self, name, ports=None, seen=None):
 		# An INPUT_PORTS block's ports, each a list of its fields (mask, default, type, minimum, maximum,
 		# reversed, player, name), with the blocks it includes and the changes it makes to them.
@@ -459,7 +479,7 @@ class Driver:
 		# gives); an R360 cabinet's controller reports the throttle (MAME's r360_w reads THROTTLE), as
 		# the input MDL_INPUT_THROTTLE (8).
 		body = self.config_text(game["machine"])
-		ports = self.ports(game["input"])
+		ports = self.game_ports(game["input"])
 		wired = [("an" if analog else "in", i, string(arg, self.defines))
 			for analog, i, how, arg in self.wiring(body) if how == "set_ioport"]
 		if "MDL_R360" in self.features(game["machine"]):
@@ -524,7 +544,7 @@ class Driver:
 		# The I/O board's digital inputs (three) and analog ones (eight) at rest: what each of its
 		# callbacks gives in the set's configuration (0xff where one isn't connected, as MAME's are).
 		body = self.config_text(game["machine"])
-		ports = self.ports(game["input"])
+		ports = self.game_ports(game["input"])
 		digital, analog = [None] * 3, [None] * 8
 		for is_analog, i, how, arg in self.wiring(body):
 			table = analog if is_analog else digital

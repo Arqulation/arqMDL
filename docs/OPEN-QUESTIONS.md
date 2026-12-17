@@ -676,11 +676,19 @@ ported from its devices. Where it differs, or stops short:
   reports no fault, and its start-up takes the five seconds its program takes when a DIP switch says
   there's no mechanism, where the real one's homing time is unknown. The rod's two buttons reach the
   game through the board's switches, from the pad's buttons MAME gives them; the line's sensors (the
-  rod's direction: up, down, left, right) aren't on any control yet. Nor, likely, is the line's
-  tension: the game's input test shows its analog inputs as the rod's pull and swing positions,
-  TENSION, the reel's speed and the stick, which looks like MAME's AN0 to AN5 with AN2, unused in MAME,
-  the tension (unchecked). With the board, the PowerPC's page-crossing fix and a cleared backup RAM
-  (below), all four sets play their attracts.
+  rod's direction: up, down, left, right, the low half of the D0 report, which the game smooths
+  over six reads and uses for the direction of the line's pull and in the fight) aren't on any
+  control yet, so the rod always reads as centred on the line (open: whether they belong on one).
+  The game's input test shows its analog inputs as the rod's pull and swing positions, TENSION, the
+  reel's speed and the stick: MAME's AN0 to AN5, with AN2, which MAME leaves unused (0xff), the
+  line's tension. The program takes the pull on the line as (AN2 - rest) x 16384 / (max - rest),
+  with the rest and maximum from the pot ranges it keeps (the slack pot's start at 0x06, 0x75 and
+  0xe4, as low, centre and high), so 0xff was more than full tension all the time; and the reel
+  (AN3, centre 0x80) below its centre is wound backwards, which the game shows as "Winding
+  opposite!", where MAME's pedal rests at 0. `PORT_FIXES` in `tools/mksets.py` puts the tension on
+  the left trigger, resting at 0x06 and rising to 0xe4, and the reel on the right trigger, resting
+  at 0x80 and wound forward to 0xff. With the board, the PowerPC's page-crossing fix and a cleared
+  backup RAM (below), all four sets play their attracts and, with a coin, their game.
 - **Backup RAM** starts cleared, as Supermodel has it; MAME fills it with ones. Games keep their
   credits there and don't check it at power-on, so from ones a fresh board had 255 credits: the
   soccer series showed 99 and PRESS START, a rail shooter and three fishing sets 9, and the export
