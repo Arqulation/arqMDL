@@ -225,9 +225,6 @@ static void ppc_setDec(uint32_t v) {
 
 enum { PPC_LOAD, PPC_STORE, PPC_IFETCH };
 
-// Set by ppc_translate: whether the address went through a page (a TLB), not a BAT or real addressing.
-static bool ppc_viaPage;
-
 static uint32_t ppc_pteg(uint32_t hash) {
 	uint32_t const sdr1 = ppc.sdr1;
 	return (sdr1 & 0xfe000000) | (((sdr1 >> 16 & 0x1ff) | (hash >> 10 & sdr1 & 0x1ff)) << 16) | (hash & 0x3ff) << 6;
@@ -235,7 +232,6 @@ static uint32_t ppc_pteg(uint32_t hash) {
 
 // An effective address's physical address, or the exception its access raises.
 static uint32_t ppc_translate(uint32_t ea, int kind) {
-	ppc_viaPage = false;
 	bool const pr = (ppc.msr & PPC_MSR_PR) != 0;
 	uint32_t const *bat = kind == PPC_IFETCH ? ppc.ibat : ppc.dbat;
 	for (int i = 0; i < 8; i += 2) {
@@ -298,7 +294,6 @@ static uint32_t ppc_translate(uint32_t ea, int kind) {
 			goto miss;   // the page's C bit needs setting: the 603e takes a DTLB miss on store for it
 		}
 		*lru = way ^ 1;
-		ppc_viaPage = true;
 		return (rpa & 0xfffff000) | (ea & 0xfff);
 	}
 
@@ -338,7 +333,6 @@ static void ppc_tlbLoad(struct PPCTlb (*tlb)[2], uint8_t *lru, uint32_t ea, uint
 
 static PPC_INLINE uint32_t ppc_dataPa(uint32_t ea, int kind) {
 	if (!(ppc.msr & PPC_MSR_DR)) {
-		ppc_viaPage = false;
 		return ea;
 	}
 	return ppc_translate(ea, kind);
@@ -355,20 +349,17 @@ static PPC_INLINE uint32_t ppc_munge(uint32_t ea, unsigned size) {
 	return ea;
 }
 
-// An access that isn't aligned to its size, a byte at a time: the 603e splits it, unless it crosses
-// from one page to another under page translation (the 603e manual's section 4.5.6.1).
+// An access that isn't aligned to its size, a byte at a time: the 603e splits it, from one page to
+// another too, taking a DSI if the second page's translation fails (its manual's section 4.5.3; the
+// alignment exception its section 4.5.6.1 says such an access can take, the board's programs don't
+// expect: one family's attract copies from a ROM resource at an odd address, a word of it ending at a
+// page's 0xFFD, and its BIOS's handler for the exception stops the board).
 static uint32_t ppc_readSplit(uint32_t ea, unsigned size) {
 	uint32_t const pa = ppc_dataPa(ea, PPC_LOAD);
 	uint32_t pa2 = pa;
 	bool const crosses = (ea & 0xfff) + size > 0x1000;
 	if (crosses) {
-		if (ppc_viaPage) {
-			ppc_alignment(ea);
-		}
 		pa2 = ppc_dataPa((ea + size - 1) & ~0xfffu, PPC_LOAD);
-		if (ppc_viaPage) {
-			ppc_alignment(ea);
-		}
 	}
 	uint32_t v = 0;
 	for (unsigned i = 0; i < size; i++) {
@@ -384,13 +375,7 @@ static void ppc_writeSplit(uint32_t ea, unsigned size, uint32_t v) {
 	uint32_t pa2 = pa;
 	bool const crosses = (ea & 0xfff) + size > 0x1000;
 	if (crosses) {
-		if (ppc_viaPage) {
-			ppc_alignment(ea);
-		}
 		pa2 = ppc_dataPa((ea + size - 1) & ~0xfffu, PPC_STORE);
-		if (ppc_viaPage) {
-			ppc_alignment(ea);
-		}
 	}
 	for (unsigned i = 0; i < size; i++) {
 		uint32_t const e = ea + i;

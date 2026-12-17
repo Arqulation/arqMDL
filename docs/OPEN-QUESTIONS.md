@@ -580,6 +580,13 @@ has it.
 - **Found by Model 3's sets:** a TLB entry matched on the VSID, the API and the set but not on EA
   bits 10-14, so pages 128 KB apart in one segment shared an entry (a Step 1.0 set read a length
   through the wrong page after its title); `ppctest` now checks such a pair.
+- **A misaligned access across a page boundary** is split, as MAME splits it, with a DSI if the second
+  page's translation fails (the 603e manual's section 4.5.3). Its section 4.5.6.1 says such an access
+  under page translation can take an alignment exception, and this core took one; but a Step 1.0
+  family's attract copies from a ROM resource at an odd address, a word of it ending at a
+  page's 0xFFD, and its BIOS's handler for the exception stops the board (in all four of its sets,
+  the upright's too); a Step 2.1 brawler's two sets stopped the same way on their title, and now play
+  their 3D attract. Which accesses, if any, a 603e does raise it for is unknown.
 - **Not checked against anything but the manuals:** the supervisor side (`ppctest`), the cycle
   counts (MAME's front end's, unchecked until a trace of a game can be compared), and little-endian
   mode.
