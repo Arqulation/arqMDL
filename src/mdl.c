@@ -160,6 +160,16 @@ static void bindControls(void) {
 		unsigned const pad = c[i].kind == MDL_CTL_TEST ? 0 : c[i].player - 1u;
 		*b = (struct MdlBinding) {pad < MDL_PADS ? (uint8_t) pad : MDL_UNBOUND, fixed[c[i].kind].id,
 			c[i].name ? c[i].name : fixed[c[i].kind].name};
+		// A paddle beside a stick (a rod's cabinet, whose joystick MAME has as two paddles) goes on the
+		// right stick, as a vertical paddle does.
+		if (c[i].kind == MDL_CTL_PADDLE) {
+			for (unsigned j = 0; j < mdlBindingCount; j++) {
+				if (c[j].kind == MDL_CTL_STICK_X && c[j].player == c[i].player) {
+					b->id = MDL_PAD_RSTICK_X;
+					b->name = c[i].name ? c[i].name : "Paddle Left/Right";
+				}
+			}
+		}
 	}
 	// The headset's look, which MAME has as two analog controls of its own (not the I/O board's), on the
 	// first pad's right stick.

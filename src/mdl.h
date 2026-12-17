@@ -77,7 +77,8 @@ extern struct MdlPad mdlPads[MDL_PADS];
 // a name for the frontend to show. A player's pad has the coin on Select, the start on Start, the
 // buttons on B, A, Y, X, L, R, L2 and R2 in MAME's order (less a trigger a pedal has), a joystick on
 // the d-pad (twin sticks' right one on X, B, Y and A as up, down, left and right, or the right stick), an
-// analog stick or a wheel on the left stick (or the d-pad, all the way), and the first
+// analog stick or a wheel on the left stick (or the d-pad, all the way; a vertical paddle, or a paddle
+// beside a stick, on the right stick), and the first
 // pad the test switch on R3 and the service coin on L3. The set with a headset has its look on the first
 // pad's right stick.
 // One for each of the set's controls, in mdlControls' order, then for a set with a headset its look's
