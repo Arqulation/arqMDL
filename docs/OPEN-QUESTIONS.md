@@ -679,10 +679,16 @@ ported from its devices. Where it differs, or stops short:
   rod's direction: up, down, left, right) aren't on any control yet. Nor, likely, is the line's
   tension: the game's input test shows its analog inputs as the rod's pull and swing positions,
   TENSION, the reel's speed and the stick, which looks like MAME's AN0 to AN5 with AN2, unused in MAME,
-  the tension (unchecked). With the board (and the PowerPC's page-crossing fix), the standard
-  cabinet's set, the Japanese deluxe one and the upright play their attracts; the export deluxe set
-  stops about 44 seconds in, writing a message to a tile layer whose index (from an object at
-  0x1369c8) picks a garbage entry, 0x4325 halfwords long, which runs past mapped memory. Why is open.
+  the tension (unchecked). With the board, the PowerPC's page-crossing fix and a cleared backup RAM
+  (below), all four sets play their attracts.
+- **Backup RAM** starts cleared, as Supermodel has it; MAME fills it with ones. Games keep their
+  credits there and don't check it at power-on, so from ones a fresh board had 255 credits: the
+  soccer series showed 99 and PRESS START, a rail shooter and three fishing sets 9, and the export
+  deluxe fishing set, which doesn't cap them at 9, drew the tens digit of 255 from a glyph table
+  of ten and wrote a message through texture data until it ran off the end of memory (about 44
+  seconds in). Cleared, they show no credits and ask for coins; a motorcycle set that went to its
+  bike-select screen within 20 seconds now waits for coins first. A real board's RAM comes up in no
+  set state; a cleared one is what an operator's backup clear would leave (unchecked).
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.

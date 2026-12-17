@@ -1445,7 +1445,7 @@ void model3Power(void) {
 	// The PowerPC: a 603e, or on Step 2 a 603r; its time base counts once every four bus cycles (66 MHz).
 	ppcPower(step >= 0x20 ? PPC_PVR_603R : PPC_PVR_603E, step == 0x10 ? 4 : step == 0x15 ? 6 : 10);
 
-	memset(m3.backup, 0xff, sizeof(m3.backup));  // MAME's NVRAM default: all ones
+	memset(m3.backup, 0, sizeof(m3.backup));  // cleared (see "Backup RAM" in docs/OPEN-QUESTIONS.md)
 	const uint8_t* eeprom = NULL;
 	for (size_t i = 0; i < sizeof(eepromDefaults) / sizeof(eepromDefaults[0]); i++) {
 		if (eepromDefaults[i].set == set->name) {
