@@ -28,6 +28,22 @@
 bool model3Active;
 struct Model3Counts model3Counts;
 
+// The mechanism board of one family's deluxe cabinets (see "The mechanism board" below): its program's
+// state, as far as the main board sees it.
+struct M3Mech {
+	uint64_t tickAt;      // the PowerPC's cycle its next timer tick comes at
+	uint8_t sample[4];    // the command lines at its last four ticks
+	uint8_t sampled;      // ticks since power-on, modulo 4: where the next sample goes
+	uint8_t command;      // the last command it took
+	uint8_t status;       // bit 7 flips at each command taken, bit 4 ready, bits 5 and 6 faults
+	uint8_t mode;         // which commands it takes (enum MechMode)
+	uint8_t report;       // what it reports (enum MechReport)
+	uint8_t value[2];     // the reported bytes, ports C and D
+	uint8_t test;         // the link test's answer
+	uint16_t initTicks;   // ticks left of the mechanism's initialisation, 0 when there's none
+	uint8_t lines[3];     // what it drives: port B's high half, ports C and D
+};
+
 // The board's memory and chips: no pointers, so that a save state is a copy of it.
 static struct M3 {
 	struct PPC cpu;
@@ -68,6 +84,7 @@ static struct M3 {
 	// The 315-5649 (its ports A to G, their directions, its mode and next analog input) and the
 	// controls bank its port A picks for port B (MAME's m_controls_bank).
 	uint8_t ioPortValue[7], ioPortConfig, ioMode, ioAnalog, controlsBank;
+	struct M3Mech mech;
 	struct Eeprom93c46 eeprom;
 	struct Rtc72421 rtc;
 
@@ -99,7 +116,7 @@ static int step;            // 0x10, 0x15, 0x20 or 0x21
 static uint32_t features;
 static uint32_t cpuHz, lineCycles;
 static uint32_t real3dId;
-static bool mpc106, commBoard, has5881;
+static bool mpc106, commBoard, has5881, hasMech;
 static uint32_t scsiBase;   // 0 for none
 static FILE* traceFile;
 
@@ -608,16 +625,25 @@ static int eeDataOut(void) {
 	return ee93c46DataOut(&m3.eeprom, now());
 }
 
+static void mechCatchUp(void);
+
 static uint8_t ioPortRead(int offset) {
+	if (hasMech && offset >= 1 && offset <= 3) {
+		mechCatchUp();
+	}
 	switch (offset) {
 	case 1:
 		// IN0, or IN1 (the EEPROM's DO in bit 5, the second test and service buttons at rest) with the
-		// controls bank 1 (MAME's input_r)
-		return m3.controlsBank ? (uint8_t) (0xdf | eeDataOut() << 5) : model1ioInputs.digital[0];
+		// controls bank 1 (MAME's input_r); the mechanism board drives IN0's high half
+		if (m3.controlsBank) {
+			return (uint8_t) (0xdf | eeDataOut() << 5);
+		}
+		return hasMech ? (uint8_t) ((model1ioInputs.digital[0] & 0x0f) | m3.mech.lines[0]) :
+			model1ioInputs.digital[0];
 	case 2:
-		return model1ioInputs.digital[1];  // IN2
+		return hasMech ? m3.mech.lines[1] : model1ioInputs.digital[1];  // IN2
 	case 3:
-		return model1ioInputs.digital[2];  // IN3
+		return hasMech ? m3.mech.lines[2] : model1ioInputs.digital[2];  // IN3
 	case 6:
 		return 0xff;  // DSW: all off
 	}
@@ -651,6 +677,9 @@ static uint8_t ioRead(int offset) {
 static void ioWrite(int offset, uint8_t data) {
 	switch (offset) {
 	case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06:
+		if (hasMech && offset == 4) {
+			mechCatchUp();  // (E drives the mechanism board's command lines)
+		}
 		m3.ioPortValue[offset] = data;
 		if (offset == 0) {
 			// MAME's eeprom_w
@@ -667,6 +696,145 @@ static void ioWrite(int offset, uint8_t data) {
 	case 0x0f:
 		m3.ioAnalog = data & 7;
 		break;
+	}
+}
+
+// ---- The mechanism board
+// One family's deluxe cabinets move the rod with motors, run by a board of their own (a KL5C80A16 with
+// a 315-5296 and a 315-5649) that the main board talks to over the 315-5649's ports: it drives port E
+// as a command, and the board answers on ports C and D and on port B's high half, its lines inverted.
+// MAME runs that board's CPU on one set but connects it to nothing, so those sets stop on an I/O
+// board error; here the board's side is followed from its program (the one set's ROM), with the
+// mechanism at rest and never at fault. The board takes a command once its timer interrupt, every
+// 4.002 ms (16 MHz / 2, divided by 16 and by 2001), has seen the same lines four times running, and
+// flips status bit 7 to say so; it reports at the end of each interrupt.
+//
+// Its commands: 0x to Bx, Ex and Fx run the motors, brake and vibrator, which only the mechanism sees;
+// C0 initialises the mechanism and takes nothing but Cx until that's done; C1 to C3 return to normal;
+// C4 starts a link test, answering each Fx and xF from two tables and anything else with itself;
+// D0 to D6 pick what it reports. The initialisation is the one its program runs when a DIP switch
+// says there's no mechanism to move: five steps of a second (10 ticks of its 25-tick counter), each
+// reporting C0 to C4, and then ready.
+
+enum MechMode { MECH_NORMAL, MECH_STANDBY, MECH_LINK_TEST };
+enum MechReport { MECH_VALUES, MECH_LINK, MECH_REPORT_D0 };  // D0 to D6 follow
+enum { MECH_INIT_STEP_TICKS = 250, MECH_STATUS_OK = 0xef };
+
+static const uint8_t mechLinkHigh[16] = {  // its answers to F0 to FF
+	0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f, 0xbf, 0xdf, 0xef, 0xf7, 0xfb, 0xfd, 0xfe, 0xff,
+};
+static const uint8_t mechLinkLow[16] = {  // and to 0F to EF
+	0x7f, 0xbf, 0xdf, 0xef, 0xf7, 0xfb, 0xfd, 0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f, 0xff,
+};
+
+static uint64_t mechTickCycles(void) {
+	return (uint64_t) cpuHz * 4002 / 1000000;
+}
+
+static void mechPower(void) {
+	struct M3Mech* const m = &m3.mech;
+	// After its start-up: ready, reporting two bytes of ones (until told what to report)
+	m->tickAt = mechTickCycles();
+	m->status = 0x10;
+	m->mode = MECH_NORMAL;
+	m->report = MECH_VALUES;
+	m->value[0] = m->value[1] = 0xff;
+	m->command = m3.ioPortValue[4];
+	memset(m->sample, m->command, sizeof(m->sample));
+	m->lines[0] = 0xf0;
+	m->lines[1] = m->lines[2] = 0xff;
+}
+
+// Its switches as the board reads them (set when on): the first port's bits 0 to 3 the swing and pull
+// mechanisms' limits, 4 to 7 the line's sensors (up and down, left and right, in pairs); the second's
+// bit 0 the vibrator's sensor, 2 and 3 the rod's two buttons.
+static void mechSwitches(uint8_t sw[2]) {
+	uint8_t const in2 = model1ioInputs.digital[1];  // the rod's buttons, where MAME puts them
+	sw[0] = 0;
+	sw[1] = (uint8_t) ((in2 & 1 ? 0 : 0x04) | (in2 & 2 ? 0 : 0x08));
+}
+
+static void mechCommand(uint8_t c) {
+	struct M3Mech* const m = &m3.mech;
+	m->status ^= 0x80;
+	if (m->mode == MECH_LINK_TEST) {
+		m->test = (c & 0xf0) == 0xf0 ? mechLinkHigh[c & 15] : (c & 0x0f) == 0x0f ? mechLinkLow[c >> 4] : c;
+	} else if (m->mode == MECH_STANDBY && (c & 0xf0) != 0xc0) {
+		return;
+	}
+	if ((c & 0xf0) == 0xc0) {
+		switch (c & 15) {
+		case 0:
+			m->mode = MECH_STANDBY;
+			m->status &= 0xcf;
+			m->report = MECH_VALUES;
+			m->initTicks = 5 * MECH_INIT_STEP_TICKS;
+			m->value[0] = 0xc0;
+			break;
+		case 1: case 2: case 3:
+			m->mode = MECH_NORMAL;
+			m->status = (uint8_t) ((m->status & 0xcf) | 0x10);
+			m->report = MECH_VALUES;
+			m->initTicks = 0;
+			break;
+		case 4:
+			m->mode = MECH_LINK_TEST;
+			m->test = 0;
+			m->report = MECH_LINK;
+			break;
+		}
+	} else if ((c & 0xf0) == 0xd0 && m->mode == MECH_NORMAL && (c & 15) <= 6) {
+		m->report = (uint8_t) (MECH_REPORT_D0 + (c & 15));
+	}
+}
+
+static void mechTick(void) {
+	struct M3Mech* const m = &m3.mech;
+	m->sample[m->sampled] = m3.ioPortValue[4];
+	m->sampled = (m->sampled + 1) & 3;
+	uint8_t const c = m->sample[0];
+	if (m->sample[1] == c && m->sample[2] == c && m->sample[3] == c && c != m->command) {
+		m->command = c;
+		mechCommand(c);
+	}
+	if (m->initTicks) {
+		m->initTicks--;
+		m->value[0] = (uint8_t) (0xc4 - m->initTicks / MECH_INIT_STEP_TICKS);
+		if (m->initTicks == 0) {
+			m->status |= 0x10;
+			m->mode = MECH_NORMAL;
+		}
+	}
+
+	uint8_t sw[2];
+	mechSwitches(sw);
+	uint8_t const first = (uint8_t) ((sw[1] & 0x3c) << 2 | sw[0] >> 4);   // D0's
+	uint8_t const second = (uint8_t) ((sw[1] & 0x03) << 4 | (sw[0] & 15));  // D1's
+	uint8_t c0, c1;
+	switch (m->report) {
+	case MECH_LINK:
+		m->lines[0] = (uint8_t) (~m->test & 0xf0);
+		m->lines[1] = m->lines[2] = (uint8_t) ~m->test;
+		return;
+	case MECH_REPORT_D0 + 0: c0 = first;          c1 = MECH_STATUS_OK; break;
+	case MECH_REPORT_D0 + 1: c0 = second;         c1 = 0;              break;  // (a register reading 0)
+	case MECH_REPORT_D0 + 2: c0 = 0;              c1 = 0;              break;  // (the same; the reel's count)
+	case MECH_REPORT_D0 + 3: c0 = 0x80;           c1 = 0xff;           break;  // the rod's pull, at rest
+	case MECH_REPORT_D0 + 4: c0 = MECH_STATUS_OK; c1 = 0xff;           break;
+	case MECH_REPORT_D0 + 5: c0 = 0;              c1 = 0;              break;  // its DIP switches, all off
+	case MECH_REPORT_D0 + 6: c0 = first;          c1 = second;         break;
+	default:                 c0 = m->value[0];    c1 = m->value[1];    break;
+	}
+	m->lines[0] = (uint8_t) (~m->status & 0xf0);
+	m->lines[1] = (uint8_t) ~c0;
+	m->lines[2] = (uint8_t) ~c1;
+}
+
+static void mechCatchUp(void) {
+	uint64_t const t = now(), step = mechTickCycles();
+	while (m3.mech.tickAt <= t) {
+		mechTick();
+		m3.mech.tickAt += step;
 	}
 }
 
@@ -1248,6 +1416,10 @@ static const struct {
 	}},
 };
 
+// The sets with the mechanism board: the CRC-32s of their names (the deluxe and standard cabinets'; the
+// upright's has none).
+static const uint32_t mechSets[] = {0x20dedfd9, 0xcf3bdc5e, 0x9232e1df};
+
 void model3Power(void) {
 	const struct MdlSet* set = mdlGame.set;
 	memset(&m3, 0, sizeof(m3));
@@ -1292,6 +1464,13 @@ void model3Power(void) {
 	rtc72421Power(&m3.rtc, days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec);
 	m3.ioPortConfig = 0xff;  // all inputs (its reset)
 	memset(m3.ioPortValue, 0xff, sizeof(m3.ioPortValue));
+	hasMech = false;
+	for (size_t i = 0; i < sizeof(mechSets) / sizeof(mechSets[0]); i++) {
+		hasMech |= mechSets[i] == set->name;
+	}
+	if (hasMech) {
+		mechPower();
+	}
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReady, uartReady};
 	i8251Power(&m3.uart, 0);
 	i8251Reset(&m3.uart);

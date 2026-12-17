@@ -649,7 +649,8 @@ ported from its devices. Where it differs, or stops short:
   begins a spiral of faults, and they never draw (MAME marks them not working, with "massive memory
   trashing and page faults"). With the MPC105 they play their attract. The other six run as before
   with either bridge: two Step 1.5 sets play the same attract, their timing a little apart; of four
-  Step 1.0 sets one plays the same, and three stop on the same I/O board error, as MAME notes.
+  Step 1.0 sets one plays the same, and three stopped on the same I/O board error, as MAME notes (their
+  cabinets' mechanism board, below).
 - **One Step 2.0 set's error screen:** from a blank EEPROM its defaults set the country (setting 10)
   to Japan, and about 26 seconds into that country's attract it calls its own fatal-error routine
   (code 701), "unknown error code", as MAME does. The call is in the program ROM: the attract prints
@@ -661,6 +662,27 @@ ported from its devices. Where it differs, or stops short:
   country. The set now starts with a default EEPROM (`eepromDefaults` in `src/model3.c`): the game's
   own defaults with the country set to 1, the plain export title (2 shows an Australian one), which
   the game keeps. Choosing Japan in it would still reach the call.
+- **The mechanism board.** One family's deluxe and standard cabinets move the rod with motors, run by a
+  board of their own (a KL5C80A16 with a 315-5296 and a 315-5649) that the main board talks to over
+  its 315-5649's ports: it drives port E with a command and reads the board's answers on ports C and
+  D and on port B's high half. At power-on the game sends 32 test commands and wants a fixed answer to
+  each, or shows its I/O board error; then it starts the mechanism (C0) and waits for its ready bit.
+  MAME has the board's CPU and ROM in one of the three sets but connects them to nothing. Here the
+  board's side is followed from that ROM's program (`mech` in `src/model3.c`): it takes a command
+  once its 4 ms timer interrupt has seen the same lines four times running, flips a status bit for
+  each, answers the test from its two tables, and reports what the D0 to D6 commands pick: its
+  switches, its status, its DIP switches. What it doesn't have is the mechanism: the motors and the
+  brake move nothing, the switches rest (the limits open, the line's four sensors off), the board
+  reports no fault, and its start-up takes the five seconds its program takes when a DIP switch says
+  there's no mechanism, where the real one's homing time is unknown. The rod's two buttons reach the
+  game through the board's switches, from the pad's buttons MAME gives them; the line's sensors (the
+  rod's direction: up, down, left, right) aren't on any control yet. Nor, likely, is the line's
+  tension: the game's input test shows its analog inputs as the rod's pull and swing positions,
+  TENSION, the reel's speed and the stick, which looks like MAME's AN0 to AN5 with AN2, unused in MAME,
+  the tension (unchecked). With the board (and the PowerPC's page-crossing fix), the standard
+  cabinet's set, the Japanese deluxe one and the upright play their attracts; the export deluxe set
+  stops about 44 seconds in, writing a message to a tile layer whose index (from an object at
+  0x1369c8) picks a garbage entry, 0x4325 halfwords long, which runs past mapped memory. Why is open.
 - **The comm board** answers as MAME's stub does (its registers read back, its 68000 never runs), so
   sets see no link.
 - **The real-time clock's interrupt** is not wired to anything.
