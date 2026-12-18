@@ -69,6 +69,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 
 #ifndef SHARC_LOG
@@ -249,6 +250,11 @@ static inline int sharc_pm_internal(uint32_t address, unsigned* n, uint32_t* off
 	return 0;
 }
 
+// Accesses that may change something or read what something else changes: every write, and every
+// read but of the internal memory (which, inside a slice, only the core's own writes change). The
+// wait-loop skip in sharc_execute_run watches it.
+static uint32_t sharc_touched;
+
 static uint64_t sharc_pm_read48(uint32_t address) {
 	unsigned n;
 	uint32_t offset;
@@ -256,6 +262,7 @@ static uint64_t sharc_pm_read48(uint32_t address) {
 	if (sharc_pm_internal(address, &n, &offset)) {
 		return sharc_pm_r(n, offset);
 	}
+	sharc_touched++;
 	return SHARC_PM_READ48(address);
 }
 
@@ -263,6 +270,7 @@ static void sharc_pm_write48(uint32_t address, uint64_t data) {
 	unsigned n;
 	uint32_t offset;
 	address &= 0xffffff;
+	sharc_touched++;
 	if (sharc_pm_internal(address, &n, &offset)) {
 		sharc_pm_w(n, offset, data, ~(uint64_t) 0);
 		return;
@@ -279,6 +287,7 @@ static void sharc_pm_write32(uint32_t address, uint32_t data) {
 	unsigned n;
 	uint32_t offset;
 	address &= 0xffffff;
+	sharc_touched++;
 	// TODO: mask should probably be set to all ones
 	if (sharc_pm_internal(address, &n, &offset)) {
 		sharc_pm_w(n, offset, (uint64_t) data << 16, 0x0000ffffffff0000u);
@@ -293,6 +302,7 @@ static void sharc_pm_write32(uint32_t address, uint32_t data) {
 // (MAME's view maps only reads: writes are taken to fall through to the halves underneath.)
 static uint32_t sharc_dm_read32(uint32_t address) {
 	if (address < 0x100) {
+		sharc_touched++;
 		return sharc_iop_r(address);
 	}
 	if ((address & 0xfffe0000) == 0x20000) {
@@ -304,10 +314,12 @@ static uint32_t sharc_dm_read32(uint32_t address) {
 		uint16_t const half = (uint16_t) ((index & 1) ? word >> 16 : word);
 		return sharc.dm_short_se ? (uint32_t) (int32_t) (int16_t) half : half;
 	}
+	sharc_touched++;
 	return SHARC_DM_READ(address);
 }
 
 static void sharc_dm_write32(uint32_t address, uint32_t data) {
+	sharc_touched++;
 	if (address < 0x100) {
 		sharc_iop_w(address, data);
 		return;
@@ -4688,8 +4700,24 @@ static void sharc_execute_run(void) {
 		sharc.idle = 0;
 	}
 
+	// The wait loops: an instruction that runs itself again (a loop of one, or a jump to itself) is
+	// watched for one pass. If the pass left every register as it found it (the cycle count aside)
+	// and touched nothing outside them, every later pass in the slice would do the same, as nothing
+	// outside the core changes during its slice (its flag inputs and IRQs change between slices, and
+	// it has no timer): the slice's remaining cycles are then those passes, and are skipped. (A loop
+	// of one that does work, such as a counted vector operation, changes something each pass: after
+	// four passes that do, it isn't watched again until it ends.)
+	static struct SHARC spinBefore;
+	uint32_t spinAt = ~0u, spinDropped = ~0u;
+	int spinMisses = 0;
 	while (sharc.icount > 0 && !sharc.idle && !sharc.write_stalled && !sharc.slice_abort) {
+		int const watch = sharc.daddr == spinAt;
+		uint32_t const touched = sharc_touched;
+		if (watch) {
+			memcpy(&spinBefore, &sharc, offsetof(struct SHARC, blocks));
+		}
 		sharc.pc = sharc.daddr;
+		uint32_t const at = sharc.pc;
 		sharc.daddr = sharc.faddr;
 		sharc.faddr = sharc.nfaddr;
 		sharc.nfaddr++;
@@ -4756,6 +4784,23 @@ static void sharc_execute_run(void) {
 		}
 
 		--sharc.icount;
+#ifndef SHARC_HOOK
+		if (sharc.daddr != at) {
+			spinAt = spinDropped = ~0u;
+			spinMisses = 0;
+		} else if (!watch) {
+			spinAt = at != spinDropped ? at : ~0u;
+		} else {
+			spinBefore.icount = sharc.icount;
+			if (sharc_touched == touched &&
+					!memcmp(&spinBefore, &sharc, offsetof(struct SHARC, blocks))) {
+				sharc.icount = 0;
+			} else if (++spinMisses == 4) {
+				spinAt = ~0u;
+				spinDropped = at;
+			}
+		}
+#endif
 	}
 }
 
