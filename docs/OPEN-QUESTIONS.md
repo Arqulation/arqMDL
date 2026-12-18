@@ -724,6 +724,10 @@ ported from its devices. Where it differs, or stops short:
   and bit 14 flips the sheet, as Supermodel reads it. MAME has no such offset, so a Step 2.1
   brawler's fighters wear pieces of each other's textures there, and one half-used texture shows as
   colored noise; with it, each wears its own.
+  A polygon's header word 4, bit 7, turns on what Supermodel calls the translator map: its colour is
+  taken times 16. MAME has none, so a Step 2.1 truck game's driver, textured and colored 101010, had
+  a black head; times 16 his face and hair show as the texture has them. Supermodel also inverts the
+  texture when header word 6's top bits are 2, which isn't followed here.
 - **Against MAME 0.289's pictures** on the test machine: its core is built for x86-64-v3, where the
   compiler fuses multiplies and adds into FMA instructions, rounding once instead of twice. This core
   doesn't (its results are the same on ARM and x86), so on textured 3D a third of the pixels differ

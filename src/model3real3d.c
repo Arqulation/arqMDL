@@ -669,7 +669,18 @@ static void drawModel(uint32_t addr) {
 		}
 		memcpy(prev, vertex, sizeof(prev));
 
-		uint32_t const color = (header[1] & 0x2) ? (header[4] >> 8) & 0xffffff : w.r->polygon[0x400 + ((header[4] >> 8) & 0x7ff)];
+		uint32_t color = (header[1] & 0x2) ? (header[4] >> 8) & 0xffffff
+			: w.r->polygon[0x400 + ((header[4] >> 8) & 0x7ff)];
+		if (header[4] & 0x80) {
+			// The translator map (Supermodel's reading; MAME has none): the colour times 16, so a
+			// textured polygon colored 101010 is drawn at the texture's own colors, not near black.
+			uint32_t c = 0;
+			for (int k = 0; k < 24; k += 8) {
+				uint32_t const ch = ((color >> k) & 0xff) * 16;
+				c |= (ch > 0xff ? 0xff : ch) << k;
+			}
+			color = c;
+		}
 		int const transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
 
 		for (int i = 0; i < n; i++) {
