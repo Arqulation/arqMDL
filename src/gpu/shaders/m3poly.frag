@@ -110,7 +110,7 @@ uvec4 fogged(uvec4 c) {
 		return c;
 	}
 	float f = clamp(vFog.x + (vP.x * vFog.y), 0.0, 1.0);
-	uint k = uint((f * vFog.z * 256.0) + 0.5), j = 256u - k;
+	uint k = min(uint((f * vFog.z * 256.0) + 0.5), 256u), j = 256u - k;
 	uvec4 fc = uvec4(0u, (vFogColor >> 16) & 255u, (vFogColor >> 8) & 255u, vFogColor & 255u);
 	return (c * j + fc * k) >> 8;
 }

@@ -617,6 +617,15 @@ static struct Tri* pushTri(bool alpha) {
 	return w.alphaCount < TRI_ALPHA_BUFFER ? &alphaTris[w.alphaCount++] : NULL;
 }
 
+// The light's term for a normal: the normal through the model's transform, dotted with the sun.
+static inline float lightDot(float nx, float ny, float nz, Matrix transform) {
+	float nv[3];
+	for (int j = 0; j < 3; j++) {
+		nv[j] = (nx * transform[j][0]) + (ny * transform[j][1]) + (nz * transform[j][2]);
+	}
+	return (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
+}
+
 static void drawModel(uint32_t addr) {
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
@@ -701,6 +710,9 @@ static void drawModel(uint32_t addr) {
 		}
 		int const transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
 
+		// a polygon lit by its own normal: the same at every vertex
+		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
+			lightDot(face[0], face[1], face[2], transform);
 		for (int i = 0; i < n; i++) {
 			float const vect[4] = {vertex[i].x, vertex[i].y, vertex[i].z, 1.0f};
 			float p[4];
@@ -714,18 +726,8 @@ static void drawModel(uint32_t addr) {
 			clip[i].p[3] = 0.0f;
 			float intensity;
 			if ((header[6] & 0x10000) == 0) {
-				float dot;
-				if (fixedShade) {
-					dot = vertex[i].shade;
-				} else {
-					float const n[3] = {smooth ? vertex[i].nx : face[0], smooth ? vertex[i].ny : face[1],
-						smooth ? vertex[i].nz : face[2]};
-					float nv[3];
-					for (int j = 0; j < 3; j++) {
-						nv[j] = (n[0] * transform[j][0]) + (n[1] * transform[j][1]) + (n[2] * transform[j][2]);
-					}
-					dot = (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
-				}
+				float dot = fixedShade ? vertex[i].shade : smooth ? lightDot(vertex[i].nx, vertex[i].ny,
+					vertex[i].nz, transform) : faceDot;
 				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
 				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
 				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f ? 255.0f : intensity;
@@ -950,23 +952,37 @@ struct TriData {
 	uint32_t color, param;
 	int transparency;
 	bool fog;  // any fog at all
-	float fogStart, fogDensity, fogI;
-	uint32_t fogColor;
+	float fogStart, fogDensity, fogScale;  // fogScale: the polygon's fog intensity times 256
+	uint32_t fogRB, fogG;  // the fog color's red and blue, and its green
 };
 
-// The pixel's color c with the triangle's fog at its w, z.
+// The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
+// fog's times k) over 256, two channels at a time (neither sum reaches 2^16, so none carries over).
 static inline uint32_t fogged(uint32_t c, const struct TriData* td, float z) {
 	if (!td->fog) {
 		return c;
 	}
 	float f = td->fogStart + (z * td->fogDensity);
 	f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
-	uint32_t const k = (uint32_t) ((f * td->fogI * 256.0f) + 0.5f), j = 256 - k;
-	uint32_t o = 0;
-	for (int s = 0; s < 24; s += 8) {
-		o |= (((((c >> s) & 0xff) * j) + (((td->fogColor >> s) & 0xff) * k)) >> 8) << s;
+	uint32_t k = (uint32_t) ((f * td->fogScale) + 0.5f);
+	k = k < 256 ? k : 256;  // an intensity past 1 is all fog
+	uint32_t const j = 256 - k;
+	uint32_t const rb = ((((c & 0xff00ff) * j) + td->fogRB * k) >> 8) & 0xff00ff;
+	uint32_t const g = ((((c & 0xff00) * j) + td->fogG * k) >> 8) & 0xff00;
+	return rb | g;
+}
+
+// Whether any of the triangle's pixels takes some fog. Fog grows with w (the density is its
+// size), so the farthest corner's, a little farther for the steps' rounding, says: a quarter of a
+// 256th there is none anywhere, as each pixel's rounds to the nearest.
+static bool anyFog(const struct Tri* tri) {
+	if (!(tri->fogI > 0.0f) || (tri->fogDensity == 0.0f && !(tri->fogStart > 0.0f))) {
+		return false;
 	}
-	return o;
+	float far = tri->v[0].w > tri->v[1].w ? tri->v[0].w : tri->v[1].w;
+	far = far > tri->v[2].w ? far : tri->v[2].w;
+	float const f = tri->fogStart + (far * 1.01f * tri->fogDensity);
+	return !(f * tri->fogI * 256.0f < 0.25f);
 }
 
 typedef void (*SpanFn)(uint32_t* fb, int y, int x0, int x1, const float* start, const float* dpdx, const struct TriData* d);
@@ -1163,9 +1179,9 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
 			return;
 		}
 	}
-	struct TriData const d = {texture, tri->color, tri->param, tri->transparency,
-		tri->fogI > 0.0f && (tri->fogDensity != 0.0f || tri->fogStart > 0.0f), tri->fogStart,
-		tri->fogDensity, tri->fogI, tri->fogColor};
+	struct TriData const d = {texture, tri->color, tri->param, tri->transparency, anyFog(tri),
+		tri->fogStart, tri->fogDensity, tri->fogI * 256.0f, tri->fogColor & 0xff00ff,
+		tri->fogColor & 0xff00};
 	model3Real3dTriangles++;
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
