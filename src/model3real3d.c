@@ -440,6 +440,10 @@ struct Tri {
 	uint32_t param;
 	int transparency;
 	uint32_t color;
+	// its fog (Supermodel's reading; MAME draws none): fogI times the start plus density times the
+	// pixel's w, held to 0 to 1, of fogColor in place of the pixel's own
+	float fogStart, fogDensity, fogI;
+	uint32_t fogColor;
 };
 
 static struct {
@@ -456,6 +460,9 @@ static struct {
 	// reading; MAME has none): added to a polygon's texture place, in 32 texels, wrapping in the sheet,
 	// and a flip of its sheet.
 	int texOffX, texOffY, texPage;
+	// The viewport's fog: its color times its fog ambient, start and density.
+	uint32_t fogColor;
+	float fogStart, fogDensity;
 	int triCount, alphaCount;
 	int triIndex[4], alphaIndex[4];
 } w;
@@ -600,6 +607,7 @@ static inline uint32_t modelWord(bool vrom, uint32_t a) {
 
 struct Vertex {
 	float x, y, z, u, v, nx, ny, nz;
+	float shade;  // a fixed-shaded polygon's light at the vertex (the x word's low byte)
 };
 
 static struct Tri* pushTri(bool alpha) {
@@ -648,7 +656,16 @@ static void drawModel(uint32_t addr) {
 		}
 		int n = (header[0] & 0x40) ? 4 : 3;
 		float const uvScale = (header[1] & 0x40) ? 1.0f : (1.0f / 8.0f);  // 16.0 or 13.3
-		// (the polygon's normal, header[1] to [3], is only for MAME's back-face test, whose result it ignores)
+		// The light's normal, as Supermodel has it from the hardware (MAME takes every polygon's from its
+		// vertices): a smooth-shaded polygon's (header[1] bit 3) is its vertices', the low bytes of their
+		// x, y and z; any other's is its own, header[1] to [3] (2.22 fixed point), at every vertex. A
+		// fixed-shaded one that isn't smooth (bit 5) has no normal: its vertices carry the light itself
+		// (the sun's term, -1 to 1, signed as the Real3D starts; a render setting through its JTAG port
+		// makes it 0 to 1, not followed here).
+		bool const smooth = (header[1] & 0x8) != 0, fixedShade = !smooth && (header[1] & 0x20) != 0;
+		float const face[3] = {(float) ((int32_t) header[1] >> 8) / 4194304.0f,
+			(float) ((int32_t) header[2] >> 8) / 4194304.0f,
+			(float) ((int32_t) header[3] >> 8) / 4194304.0f};
 		int vi = 0;
 		for (int v = 0; v < 4; v++) {
 			if (header[0] & (1u << v)) {
@@ -666,6 +683,7 @@ static void drawModel(uint32_t addr) {
 			vertex[vi].nx = (float) (int8_t) xw / 127.0f;
 			vertex[vi].ny = (float) (int8_t) yw / 127.0f;
 			vertex[vi].nz = (float) (int8_t) zw / 127.0f;
+			vertex[vi].shade = ((2.0f * (float) (int8_t) xw) + 1.0f) / 255.0f;
 		}
 		memcpy(prev, vertex, sizeof(prev));
 
@@ -694,13 +712,20 @@ static void drawModel(uint32_t addr) {
 			clip[i].p[0] = vertex[i].u * uvScale * 256.0f;  // (8 bits below the texel for the filter)
 			clip[i].p[1] = vertex[i].v * uvScale * 256.0f;
 			clip[i].p[3] = 0.0f;
-			float nv[3];
-			for (int j = 0; j < 3; j++) {
-				nv[j] = (vertex[i].nx * transform[j][0]) + (vertex[i].ny * transform[j][1]) + (vertex[i].nz * transform[j][2]);
-			}
 			float intensity;
 			if ((header[6] & 0x10000) == 0) {
-				float dot = (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
+				float dot;
+				if (fixedShade) {
+					dot = vertex[i].shade;
+				} else {
+					float const n[3] = {smooth ? vertex[i].nx : face[0], smooth ? vertex[i].ny : face[1],
+						smooth ? vertex[i].nz : face[2]};
+					float nv[3];
+					for (int j = 0; j < 3; j++) {
+						nv[j] = (n[0] * transform[j][0]) + (n[1] * transform[j][1]) + (n[2] * transform[j][2]);
+					}
+					dot = (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
+				}
 				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
 				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
 				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f ? 255.0f : intensity;
@@ -755,6 +780,10 @@ static void drawModel(uint32_t addr) {
 			t->texture = texture;
 			t->transparency = transparency;
 			t->color = color;
+			t->fogStart = w.fogStart;
+			t->fogDensity = w.fogDensity;
+			t->fogI = (float) ((header[6] >> 11) & 0x1f) / 16.0f;
+			t->fogColor = w.fogColor;
 			t->param = ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
 				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
 				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0);
@@ -864,8 +893,8 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	if (link != 0x01000000 && link != 0 && depth < VIEWPORT_DEPTH) {
 		drawViewport(pri, link, depth + 1);
 	}
-	uint32_t node[37];
-	for (uint32_t i = 0; i < 37; i++) {
+	uint32_t node[38];
+	for (uint32_t i = 0; i < 38; i++) {
 		node[i] = mem(address + i);
 	}
 	if (pri != (int) ((node[0] >> 3) & 3)) {
@@ -888,6 +917,22 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	w.light[2] = u2f(node[4]);
 	w.lightIntensity = u2f(node[7]);
 	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
+	// Fog, as Supermodel reads it: the color (node 34), the density (35, its size), the start
+	// (37's low half, signed, over 255) and the fog ambient (37's bits 16-23, over 255) the color is
+	// taken by. A density that isn't a number turns it off.
+	float const density = fabsf(u2f(node[35]));
+	if (isinf(density) || isnan(density)) {
+		w.fogColor = 0;
+		w.fogStart = w.fogDensity = 0.0f;
+	} else {
+		uint32_t const amb = (node[37] >> 16) & 0xff;
+		w.fogColor = 0;
+		for (int k = 0; k < 24; k += 8) {
+			w.fogColor |= (((((node[34] >> k) & 0xff) * amb) + 127) / 255) << k;
+		}
+		w.fogStart = (float) (int16_t) (node[37] & 0xffff) / 255.0f;
+		w.fogDensity = density;
+	}
 	loadMatrix(0, w.coordinateSystem);
 	w.texOffX = w.texOffY = w.texPage = 0;
 	processLink(node[2]);
@@ -904,7 +949,25 @@ struct TriData {
 	const struct Tex* texture;
 	uint32_t color, param;
 	int transparency;
+	bool fog;  // any fog at all
+	float fogStart, fogDensity, fogI;
+	uint32_t fogColor;
 };
+
+// The pixel's color c with the triangle's fog at its w, z.
+static inline uint32_t fogged(uint32_t c, const struct TriData* td, float z) {
+	if (!td->fog) {
+		return c;
+	}
+	float f = td->fogStart + (z * td->fogDensity);
+	f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
+	uint32_t const k = (uint32_t) ((f * td->fogI * 256.0f) + 0.5f), j = 256 - k;
+	uint32_t o = 0;
+	for (int s = 0; s < 24; s += 8) {
+		o |= (((((c >> s) & 0xff) * j) + (((td->fogColor >> s) & 0xff) * k)) >> 8) << s;
+	}
+	return o;
+}
 
 typedef void (*SpanFn)(uint32_t* fb, int y, int x0, int x1, const float* start, const float* dpdx, const struct TriData* d);
 
@@ -997,7 +1060,7 @@ static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const
 	float z = s[0], in = s[1];
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			row[x] = 0xff000000 | (scaleImm(td->color, toInt(in)) & 0xffffff);
+			row[x] = 0xff000000 | (fogged(scaleImm(td->color, toInt(in)), td, z) & 0xffffff);
 			zrow[x] = z;
 		}
 		in += d[1];
@@ -1012,7 +1075,7 @@ static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	int const trans = (td->transparency << 3) | (td->transparency >> 2);
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			uint32_t c = scaleImm(td->color, toInt(in));
+			uint32_t c = fogged(scaleImm(td->color, toInt(in)), td, z);
 			if (trans != 0xff) {
 				c = blend(c, row[x], (uint8_t) trans);
 			}
@@ -1039,17 +1102,17 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask);
 			switch (kind) {
 			case TEX_PLAIN:
-				row[x] = 0xff000000 | (scaleImm(tx, toInt(in)) & 0xffffff);
+				row[x] = 0xff000000 | (fogged(scaleImm(tx, toInt(in)), td, z) & 0xffffff);
 				zrow[x] = z;
 				break;
 			case TEX_COLORMOD:
-				row[x] = 0xff000000 | (scaleImm(scaleBy(tx, td->color), toInt(in)) & 0xffffff);
+				row[x] = 0xff000000 | (fogged(scaleImm(scaleBy(tx, td->color), toInt(in)), td, z) & 0xffffff);
 				zrow[x] = z;
 				break;
 			case TEX_CONTOUR: {
 				uint32_t const fa = tx >> 24;
 				if (fa >= 0xf8) {
-					uint32_t const c = scaleImm(scaleBy(tx, td->color), toInt(in));
+					uint32_t const c = fogged(scaleImm(scaleBy(tx, td->color), toInt(in)), td, z);
 					row[x] = 0xff000000 | (blend(c, row[x], (uint8_t) fa) & 0xffffff);
 					zrow[x] = z;
 				}
@@ -1058,7 +1121,8 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			default: {
 				uint32_t const fa = tx >> 24;
 				if (fa != 0) {
-					row[x] = 0xff000000 | (blend(scaleImm(tx, toInt(in)), row[x], (uint8_t) fa) & 0xffffff);
+					uint32_t const c = fogged(scaleImm(tx, toInt(in)), td, z);
+					row[x] = 0xff000000 | (blend(c, row[x], (uint8_t) fa) & 0xffffff);
 				}
 				break;
 			}
@@ -1099,7 +1163,9 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
 			return;
 		}
 	}
-	struct TriData const d = {texture, tri->color, tri->param, tri->transparency};
+	struct TriData const d = {texture, tri->color, tri->param, tri->transparency,
+		tri->fogI > 0.0f && (tri->fogDensity != 0.0f || tri->fogStart > 0.0f), tri->fogStart,
+		tri->fogDensity, tri->fogI, tri->fogColor};
 	model3Real3dTriangles++;
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
@@ -1152,7 +1218,8 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 	for (int i = 0; i < 3; i++) {
 		const struct ClipVertex* const v = &tri->v[i];
 		scene->corners[scene->cornerCount++] = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2],
-			{tex, kind, tri->color & 0xffffff, (uint32_t) tri->transparency}};
+			{tex, kind, tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
+			tri->fogDensity, tri->fogI, tri->fogColor};
 	}
 	model3Real3dTriangles++;
 }

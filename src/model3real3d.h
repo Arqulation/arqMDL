@@ -41,6 +41,8 @@ extern uint64_t model3Real3dTriangles;
 struct Model3Corner {
 	float x, y, w, ooz, uoz, voz, in;
 	uint32_t a[4];
+	float fogStart, fogDensity, fogI;  // the triangle's fog, as model3real3d.c's spans take it
+	uint32_t fogColor;
 };
 enum {
 	M3_TEX_X = 0,        // 6 bits: the texture's x in the sheet, in 32 texels

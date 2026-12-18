@@ -129,6 +129,8 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 				{ GFX_FLOAT4, 1, offsetof(struct Model3Corner, w) },
 				{ GFX_FLOAT, 2, offsetof(struct Model3Corner, in) },
 				{ GFX_UINT4, 3, offsetof(struct Model3Corner, a) },
+				{ GFX_FLOAT3, 4, offsetof(struct Model3Corner, fogStart) },
+				{ GFX_UINT, 5, offsetof(struct Model3Corner, fogColor) },
 			},
 		};
 		struct GfxState translucent = state;

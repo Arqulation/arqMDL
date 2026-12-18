@@ -728,6 +728,21 @@ ported from its devices. Where it differs, or stops short:
   taken times 16. MAME has none, so a Step 2.1 truck game's driver, textured and colored 101010, had
   a black head; times 16 his face and hair show as the texture has them. Supermodel also inverts the
   texture when header word 6's top bits are 2, which isn't followed here.
+- **The light's normal** departs from MAME, following Supermodel's hardware-tested behaviour (so the
+  comparisons below hold only for scenes without it): MAME lights every polygon by the normals in
+  its vertices' low bytes. Only a smooth-shaded polygon (header word 1, bit 3) has those; any
+  other is lit by its own normal (header words 1 to 3), and a fixed-shaded one (bit 5, not smooth)
+  carries the sun's term itself in its vertices' x bytes, signed (a render setting through the
+  JTAG port, not followed, makes it 0 to 1). The change is a slight shift on some polygons (5 of
+  19 parents at frame 2400).
+- **Fog** is drawn as Supermodel reads it; MAME has none. A viewport gives a color (node word 34), a
+  density (35, its size; not a number turns fog off), a start (37's low half, signed, over 255)
+  and a fog ambient (37's bits 16 to 23, over 255) the color is taken by; a polygon gives its fog
+  intensity (header word 6, bits 11 to 15, in 16ths). Each pixel's color moves toward the fog's by
+  the intensity times the start plus the density times its w, held to 0 to 1, before any blending
+  with what is drawn. One fishing set's evening dock is lit by no ambient light with the sun
+  behind it, so it was black against the sunset; in the fog it is a dark blue silhouette.
+  Supermodel's scroll fog (on the tile layers) and its spotlight are not drawn.
 - **Against MAME 0.289's pictures** on the test machine: its core is built for x86-64-v3, where the
   compiler fuses multiplies and adds into FMA instructions, rounding once instead of twice. This core
   doesn't (its results are the same on ARM and x86), so on textured 3D a third of the pixels differ

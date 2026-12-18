@@ -6,6 +6,8 @@
 layout(location = 0) in vec4 vP;
 layout(location = 1) in float vIn;
 layout(location = 2) flat in uvec4 vA;
+layout(location = 3) flat in vec3 vFog;
+layout(location = 4) flat in uint vFogColor;
 layout(location = 0) out vec4 o;
 
 // The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
@@ -101,7 +103,20 @@ uvec4 scaleBy(uvec4 c, uvec4 by) {
 	return min((c * by) >> 8, uvec4(255u));
 }
 
+// The triangle's fog at the pixel's w, as model3real3d.c's fogged: the start plus density times
+// w, held to 0 to 1, times the polygon's fog intensity, of the fog color in 256ths.
+uvec4 fogged(uvec4 c) {
+	if (!(vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0))) {
+		return c;
+	}
+	float f = clamp(vFog.x + (vP.x * vFog.y), 0.0, 1.0);
+	uint k = uint((f * vFog.z * 256.0) + 0.5), j = 256u - k;
+	uvec4 fc = uvec4(0u, (vFogColor >> 16) & 255u, (vFogColor >> 8) & 255u, vFogColor & 255u);
+	return (c * j + fc * k) >> 8;
+}
+
 vec4 out8(uvec4 argb, float alpha) {
+	argb = fogged(argb);
 	return vec4(vec3(argb.yzw) / 255.0, alpha);
 }
 

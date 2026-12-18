@@ -1,14 +1,19 @@
 #version 450
-// A Real3D triangle's corner (model3real3d.h's struct Model3Corner): its place in the field's pixels; its
-// w, 1/w, u/w and v/w; its intensity; and the triangle's words. The GPU's w is 1, so all of them are
-// carried across the triangle in straight lines in screen space, as MAME's renderer carries them.
+// A Real3D triangle's corner (model3real3d.h's struct Model3Corner): its place in the field's
+// pixels; its w, 1/w, u/w and v/w; its intensity; the triangle's words; and its fog. The GPU's w is
+// 1, so all of them are carried across the triangle in straight lines in screen space, as MAME's
+// renderer carries them.
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec4 aP;
 layout(location = 2) in float aIn;
 layout(location = 3) in uvec4 aA;
+layout(location = 4) in vec3 aFog;
+layout(location = 5) in uint aFogColor;
 layout(location = 0) out vec4 vP;
 layout(location = 1) out float vIn;
 layout(location = 2) flat out uvec4 vA;
+layout(location = 3) flat out vec3 vFog;
+layout(location = 4) flat out uint vFogColor;
 
 layout(push_constant) uniform Constants {
 	vec4 screen;
@@ -19,4 +24,6 @@ void main() {
 	vP = aP;
 	vIn = aIn;
 	vA = aA;
+	vFog = aFog;
+	vFogColor = aFogColor;
 }
