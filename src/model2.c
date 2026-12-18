@@ -2910,6 +2910,9 @@ bool model2StateLoad(const void* data, size_t size) {
 	}
 	p += stateParts() * sizeof(uint32_t);
 	memcpy(&m2, p, sizeof(m2));
+	if (sharcBoard) {
+		sharcStateLoaded();
+	}
 #ifdef ARQMDL_JIT
 	// The RAMs code runs from came back with the rest.
 	jitStateLoaded(m2Jit, true);

@@ -38,6 +38,7 @@
 //   sharcExternalDmaWrite(a, v)  the host writing the external port's DMA buffer (external_dma_write)
 //   sharcIopRead(a), sharcIopWrite(a, v)     the IOP registers (MAME's iop_r and iop_w)
 //   sharcAdvanceHalted(cycles)   time passing while the machine holds the core in halt (see below)
+//   sharcStateLoaded()           after a state is loaded into sharc
 // The machine holds the core in reset or halt (MAME's INPUT_LINE_HALT) by not calling sharcRun.
 //
 // Timing: an instruction takes a cycle. MAME runs the DMA a word a cycle after each instruction (or
@@ -254,6 +255,11 @@ static inline int sharc_pm_internal(uint32_t address, unsigned* n, uint32_t* off
 // read but of the internal memory (which, inside a slice, only the core's own writes change). The
 // wait-loop skip in sharc_execute_run watches it.
 static uint32_t sharc_touched;
+// The core is in such a wait loop, proved to repeat (sharc_execute_run): until something outside
+// it changes it (sharcRun's other entry points below, and the delayed IOP write), every slice is
+// passes of that loop alone, so sharcRun only counts them. (Not kept in states: a state loaded runs
+// the loop until it is proved again, with the same results.)
+static int sharc_spinning;
 
 static uint64_t sharc_pm_read48(uint32_t address) {
 	unsigned n;
@@ -4795,6 +4801,7 @@ static void sharc_execute_run(void) {
 			if (sharc_touched == touched &&
 					!memcmp(&spinBefore, &sharc, offsetof(struct SHARC, blocks))) {
 				sharc.icount = 0;
+				sharc_spinning = 1;
 			} else if (++spinMisses == 4) {
 				spinAt = ~0u;
 				spinDropped = at;
@@ -4819,7 +4826,11 @@ static void sharcRun(int cycles) {
 		sharc.slice_budget = budget;
 		sharc.slice_abort = 0;
 		sharc.in_run = 1;
-		sharc_execute_run();
+		if (sharc_spinning) {
+			sharc.icount = 0;
+		} else {
+			sharc_execute_run();
+		}
 		sharc.in_run = 0;
 		sharc.slice_abort = 0;
 		int32_t const ran = budget - sharc.icount;
@@ -4827,6 +4838,7 @@ static void sharcRun(int cycles) {
 		if (sharc.iop_delay_cycles > 0) {
 			sharc.iop_delay_cycles -= ran;
 			if (sharc.iop_delay_cycles <= 0) {
+				sharc_spinning = 0;
 				sharc_iop_delayed_write_callback();
 			}
 		}
@@ -4838,18 +4850,26 @@ static void sharcAdvanceHalted(int cycles) {
 	if (sharc.iop_delay_cycles > 0) {
 		sharc.iop_delay_cycles -= cycles;
 		if (sharc.iop_delay_cycles <= 0) {
+			sharc_spinning = 0;
 			sharc_iop_delayed_write_callback();
 		}
 	}
 }
 
+// A state loaded into sharc: whatever wait loop was proved is forgotten.
+static void sharcStateLoaded(void) {
+	sharc_spinning = 0;
+}
+
 // MAME's device_start: everything zero.
 static void sharcPower(void) {
+	sharc_spinning = 0;
 	memset(&sharc, 0, sizeof(sharc));
 	sharc_build_opcode_table();
 }
 
 static void sharcReset(int bootMode) {
+	sharc_spinning = 0;
 	sharc_build_opcode_table();
 	memset(sharc.blocks, 0, sizeof(sharc.blocks));
 
@@ -4918,6 +4938,7 @@ static void sharcReset(int bootMode) {
 
 // IRQ0-2 (MAME's execute_set_input): line n is interrupt 8 - n.
 static void sharcSetInput(int line, int state) {
+	sharc_spinning = 0;
 	if (line >= 0 && line <= 2) {
 		if (state) {
 			sharc.irq_pending |= 1 << (8 - line);
@@ -4928,6 +4949,7 @@ static void sharcSetInput(int line, int state) {
 }
 
 static void sharcSetFlagInput(int flag_num, int state) {
+	sharc_spinning = 0;
 	// Check if flag is set to input in MODE2 (bit == 0)
 	if ((sharc.mode2 >> (flag_num + 15)) & 1) {
 		SHARC_LOG("sharc_set_flag_input: flag %d is set output!\n", flag_num);
@@ -4938,21 +4960,26 @@ static void sharcSetFlagInput(int flag_num, int state) {
 }
 
 static void sharcWriteStall(int state) {
+	sharc_spinning = 0;
 	sharc.write_stalled = state != 0;
 }
 
 static void sharcExternalIopWrite(uint32_t address, uint32_t data) {
+	sharc_spinning = 0;
 	sharc_external_iop_write(address, data);
 }
 
 static void sharcExternalDmaWrite(uint32_t address, uint64_t data) {
+	sharc_spinning = 0;
 	sharc_external_dma_write(address, data);
 }
 
 static uint32_t sharcIopRead(uint32_t offset) {
+	sharc_spinning = 0;
 	return sharc_iop_r(offset);
 }
 
 static void sharcIopWrite(uint32_t offset, uint32_t data) {
+	sharc_spinning = 0;
 	sharc_iop_w(offset, data);
 }
