@@ -17,6 +17,11 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 enum {
 	FB_W = 496,
@@ -61,49 +66,116 @@ static inline uint32_t toU32(float f) {
 	return f > -9223372036854775808.0f && f < 9223372036854775808.0f ? (uint32_t) (uint64_t) (int64_t) f : 0;
 }
 
-static inline uint32_t clamp255(int32_t v) {
-	return (uint32_t) (v < 0 ? 0 : v > 255 ? 255 : v);
-}
+// The four channels' arithmetic below is done four at a time with SSE2 (every x86-64) or NEON
+// (every AArch64), with the same results as the plain C beside it, which other hosts use. The
+// widths it needs: a channel times a weight of up to 256 fits 16 bits; the filter's second mix 32.
 
-// rgbaint_t's scale_imm_and_clamp on each of the four channels (alpha too).
+// rgbaint_t's scale_imm_and_clamp on each of the four channels (alpha too). A scale below 0 gives 0
+// and one past 65535 gives 255 from any channel but 0, as 0 and 65535 do, so it is held to those.
 static inline uint32_t scaleImm(uint32_t c, int32_t scale) {
+	uint16_t const k = (uint16_t) (scale < 0 ? 0 : scale > 65535 ? 65535 : scale);
+#if defined(__SSE2__)
+	__m128i const z = _mm_setzero_si128(), c16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int) c), z);
+	__m128i const kk = _mm_set1_epi16((short) k);
+	__m128i const lo = _mm_mullo_epi16(c16, kk), hi = _mm_mulhi_epu16(c16, kk);
+	// (the product over 256 is past 255 just when its high half isn't 0)
+	__m128i const over = _mm_andnot_si128(_mm_cmpeq_epi16(hi, z), _mm_set1_epi16(0xff));
+	__m128i const r = _mm_or_si128(_mm_srli_epi16(lo, 8), over);
+	return (uint32_t) _mm_cvtsi128_si32(_mm_packus_epi16(r, r));
+#elif defined(__ARM_NEON)
+	uint16x4_t const c16 = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(c))));
+	uint16x4_t const q = vqshrn_n_u32(vmull_n_u16(c16, k), 8);
+	return vget_lane_u32(vreinterpret_u32_u8(vqmovn_u16(vcombine_u16(q, q))), 0);
+#else
 	uint32_t o = 0;
 	for (int s = 0; s < 32; s += 8) {
-		o |= clamp255((int32_t) (((int64_t) ((c >> s) & 0xff) * scale) >> 8)) << s;
+		uint32_t const r = (((c >> s) & 0xff) * k) >> 8;
+		o |= (r > 255 ? 255 : r) << s;
 	}
 	return o;
+#endif
 }
 
-// rgbaint_t's scale_and_clamp: each channel times the other's.
+// rgbaint_t's scale_and_clamp: each channel times the other's (never past 255).
 static inline uint32_t scaleBy(uint32_t c, uint32_t by) {
+#if defined(__SSE2__)
+	__m128i const z = _mm_setzero_si128();
+	__m128i const p = _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int) c), z),
+		_mm_unpacklo_epi8(_mm_cvtsi32_si128((int) by), z));
+	__m128i const r = _mm_srli_epi16(p, 8);
+	return (uint32_t) _mm_cvtsi128_si32(_mm_packus_epi16(r, r));
+#elif defined(__ARM_NEON)
+	uint8x8_t const a = vreinterpret_u8_u32(vdup_n_u32(c)), b = vreinterpret_u8_u32(vdup_n_u32(by));
+	uint8x8_t const r = vshrn_n_u16(vmull_u8(a, b), 8);
+	return vget_lane_u32(vreinterpret_u32_u8(r), 0);
+#else
 	uint32_t o = 0;
 	for (int s = 0; s < 32; s += 8) {
-		o |= clamp255((int32_t) ((((c >> s) & 0xff) * ((by >> s) & 0xff)) >> 8)) << s;
+		o |= ((((c >> s) & 0xff) * ((by >> s) & 0xff)) >> 8) << s;
 	}
 	return o;
+#endif
 }
 
 // rgbaint_t's blend: factor 256ths of c, the rest of other.
 static inline uint32_t blend(uint32_t c, uint32_t other, uint8_t factor) {
+#if defined(__SSE2__)
+	__m128i const z = _mm_setzero_si128();
+	__m128i const p = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int) c), z),
+		_mm_set1_epi16(factor)), _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int) other), z),
+		_mm_set1_epi16((short) (256 - factor))));
+	__m128i const r = _mm_srli_epi16(p, 8);
+	return (uint32_t) _mm_cvtsi128_si32(_mm_packus_epi16(r, r));
+#elif defined(__ARM_NEON)
+	uint8x8_t const a = vreinterpret_u8_u32(vdup_n_u32(c)), b = vreinterpret_u8_u32(vdup_n_u32(other));
+	uint8x8_t const f = vdup_n_u8(factor);
+	// b times 256 - f, plus a times f
+	uint16x8_t const p = vmlal_u8(vmlsl_u8(vshll_n_u8(b, 8), b, f), a, f);
+	return vget_lane_u32(vreinterpret_u32_u8(vshrn_n_u16(p, 8)), 0);
+#else
 	uint32_t const f1 = factor, f2 = 256 - f1;
 	uint32_t o = 0;
 	for (int s = 0; s < 32; s += 8) {
 		o |= ((((c >> s) & 0xff) * f1 + ((other >> s) & 0xff) * f2) >> 8) << s;
 	}
 	return o;
+#endif
 }
 
 // rgbaint_t::bilinear_filter as its SSE2 version (x86-64's) rounds: each row's mix halved before the
-// columns' mix.
+// columns' mix (never past 255).
 static inline uint32_t bilinear(uint32_t c00, uint32_t c01, uint32_t c10, uint32_t c11, uint8_t u, uint8_t v) {
+#if defined(__SSE2__)
+	__m128i const z = _mm_setzero_si128();
+	__m128i const a = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, (int) c10, (int) c00), z);
+	__m128i const b = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, (int) c11, (int) c01), z);
+	// the top row's four channels, then the bottom's
+	__m128i const rows = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a,
+		_mm_set1_epi16((short) (256 - u))), _mm_mullo_epi16(b, _mm_set1_epi16(u))), 1);
+	// each channel's top and bottom side by side, times 256 - v and v, summed in 32 bits
+	__m128i const tb = _mm_unpacklo_epi16(rows, _mm_srli_si128(rows, 8));
+	__m128i const w = _mm_set1_epi32((int) ((uint32_t) v << 16 | (256u - v)));
+	__m128i const r = _mm_srli_epi32(_mm_madd_epi16(tb, w), 15);
+	__m128i const p = _mm_packs_epi32(r, r);
+	return (uint32_t) _mm_cvtsi128_si32(_mm_packus_epi16(p, p));
+#elif defined(__ARM_NEON)
+	uint8x8_t const a = vreinterpret_u8_u32(vset_lane_u32(c10, vdup_n_u32(c00), 1));
+	uint8x8_t const b = vreinterpret_u8_u32(vset_lane_u32(c11, vdup_n_u32(c01), 1));
+	uint8x8_t const uu = vdup_n_u8(u);
+	uint16x8_t const rows = vshrq_n_u16(vmlal_u8(vmlsl_u8(vshll_n_u8(a, 8), a, uu), b, uu), 1);
+	uint32x4_t const r = vmlal_n_u16(vmull_n_u16(vget_low_u16(rows), (uint16_t) (256 - v)),
+		vget_high_u16(rows), v);
+	uint16x4_t const r16 = vshrn_n_u32(r, 15);
+	return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(r16, r16))), 0);
+#else
 	uint32_t o = 0;
 	for (int s = 0; s < 32; s += 8) {
 		uint32_t const top = (((c00 >> s) & 0xff) * (256u - u) + ((c01 >> s) & 0xff) * u) >> 1;
 		uint32_t const bot = (((c10 >> s) & 0xff) * (256u - u) + ((c11 >> s) & 0xff) * u) >> 1;
-		uint32_t const r = (top * (256u - v) + bot * v) >> 15;
-		o |= (r > 255 ? 255 : r) << s;
+		o |= ((top * (256u - v) + bot * v) >> 15) << s;
 	}
 	return o;
+#endif
 }
 
 static inline uint32_t pal1(uint32_t v) {
