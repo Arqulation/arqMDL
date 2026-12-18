@@ -719,6 +719,11 @@ ported from its devices. Where it differs, or stops short:
   frame); where MAME would read or write past its memory, this port wraps or reads 0, and it stops
   walking a display list that loops. An upload drops every decoded texture it overlaps, where MAME
   drops only those that start in the tiles it covers.
+  A Step 1.5 or later culling node can move the textures of its models and its children's: word 2,
+  bit 15, turns its offset on, bits 7 to 12 and 0 to 4 give it in 32 texels (wrapping in the sheet)
+  and bit 14 flips the sheet, as Supermodel reads it. MAME has no such offset, so a Step 2.1
+  brawler's fighters wear pieces of each other's textures there, and one half-used texture shows as
+  colored noise; with it, each wears its own.
 - **Against MAME 0.289's pictures** on the test machine: its core is built for x86-64-v3, where the
   compiler fuses multiplies and adds into FMA instructions, rounding once instead of twice. This core
   doesn't (its results are the same on ARM and x86), so on textured 3D a third of the pixels differ

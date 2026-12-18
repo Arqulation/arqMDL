@@ -452,6 +452,10 @@ static struct {
 	float light[3], lightIntensity, ambient;
 	int listDepth;
 	uint32_t nodes;  // culling nodes walked this frame
+	// The texture offset a Step 1.5+ culling node gives its models and its children's (Supermodel's
+	// reading; MAME has none): added to a polygon's texture place, in 32 texels, wrapping in the sheet,
+	// and a flip of its sheet.
+	int texOffX, texOffY, texPage;
 	int triCount, alphaCount;
 	int triIndex[4], alphaIndex[4];
 } w;
@@ -712,7 +716,9 @@ static void drawModel(uint32_t addr) {
 		bool colormod = false;
 		uint32_t texture = 0;
 		if (header[6] & 0x400) {
-			int const texX = (int) (((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)), texY = (int) (header[5] & 0x1f);
+			int const texX = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
+			int const texY = (int) ((header[5] & 0x1f) + w.texOffY) & 31;
+			bool const texPage = ((header[4] & 0x40) != 0) != (w.texPage != 0);
 			int const texW = (int) ((header[3] >> 3) & 7), texH = (int) (header[3] & 7);
 			int const format = (int) ((header[6] >> 7) & 7);
 			if (format != 7) {
@@ -723,7 +729,7 @@ static void drawModel(uint32_t addr) {
 			}
 			// (decoded as it is drawn, after this display list's uploads, as MAME's are before its walk)
 			texture = (uint32_t) texX << M3_TEX_X | (uint32_t) texY << M3_TEX_Y | (uint32_t) texW << M3_TEX_WIDTH |
-				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | ((header[4] & 0x40) ? 1u << M3_TEX_PAGE : 0);
+				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | (texPage ? 1u << M3_TEX_PAGE : 0);
 		}
 		for (int i = 2; i < n; i++) {
 			// translucent, or any transparency: drawn after, back to front
@@ -819,11 +825,23 @@ static void drawBlock(uint32_t address) {
 	} else if (nodeMatrix != 0) {
 		multiply(matrix, w.stack[w.stackPtr], w.stack[w.stackPtr]);
 	}
+	int const offX = w.texOffX, offY = w.texOffY, page = w.texPage;
+	if (offset == 0) {
+		uint32_t const n2 = mem(address + 2);
+		if (n2 & 0x8000) {
+			w.texOffX = (int) ((n2 >> 7) & 0x3f);
+			w.texOffY = (int) (n2 & 0x1f);
+			w.texPage = (int) ((n2 >> 14) & 1);
+		}
+	}
 	if (n0 & 0x08) {
 		drawModel(mem(link & 0xffffff) & 0xffffff);  // (traverse_list4: its LOD not looked at)
 	} else {
 		processLink(link);
 	}
+	w.texOffX = offX;
+	w.texOffY = offY;
+	w.texPage = page;
 	w.stackPtr--;
 	if ((n0 & 0x7) != 0x6) {
 		processLink(mem(address + 8 - (uint32_t) offset));
@@ -860,6 +878,7 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	w.lightIntensity = u2f(node[7]);
 	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
 	loadMatrix(0, w.coordinateSystem);
+	w.texOffX = w.texOffY = w.texPage = 0;
 	processLink(node[2]);
 }
 
