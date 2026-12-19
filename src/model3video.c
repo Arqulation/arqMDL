@@ -91,21 +91,52 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, unsig
 					unsigned const tile = (((e << 1) & 0x7ffe) | ((e >> 15) & 1)) % CHARS4;
 					const uint8_t* const row = t->charRam + tile * 32 + cy * 4;
 					uint32_t const base = ((e & 0x7ff0) >> 4) * 16;
-					for (int k = 0; k < n; k++, cx++) {
-						uint8_t const b = row[(cx >> 1) ^ 3];
-						uint32_t const c = colours[base + ((cx & 1) ? b & 15 : b >> 4)];
-						if (c != TRANSPARENT) {
-							dst[x + k] = c;
+					if (n == 8) {
+						// a whole tile's row: its eight pens in a word, the first in the top bits; one pen
+						// throughout is skipped where it's transparent, filled where it isn't
+						uint32_t const word = le32(row);
+						if (word == (word & 15) * 0x11111111u) {
+							uint32_t const c = colours[base + (word & 15)];
+							if (c != TRANSPARENT) {
+								for (int k = 0; k < 8; k++) {
+									dst[x + k] = c;
+								}
+							}
+						} else {
+							for (int k = 0; k < 8; k++) {
+								uint32_t const c = colours[base + ((word >> (28 - 4 * k)) & 15)];
+								if (c != TRANSPARENT) {
+									dst[x + k] = c;
+								}
+							}
+						}
+					} else {
+						for (int k = 0; k < n; k++, cx++) {
+							uint8_t const b = row[(cx >> 1) ^ 3];
+							uint32_t const c = colours[base + ((cx & 1) ? b & 15 : b >> 4)];
+							if (c != TRANSPARENT) {
+								dst[x + k] = c;
+							}
 						}
 					}
 				} else {
 					unsigned const tile = (e & 0x3fff) % CHARS8;
 					const uint8_t* const row = t->charRam + tile * 64 + cy * 8;
 					uint32_t const base = ((e & 0x7f00) >> 8) * 256;
-					for (int k = 0; k < n; k++, cx++) {
-						uint32_t const c = colours[base + row[cx ^ 3]];
+					uint32_t const w0 = le32(row), w1 = le32(row + 4);
+					if (n == 8 && w0 == w1 && w0 == (w0 & 255) * 0x01010101u) {
+						uint32_t const c = colours[base + (w0 & 255)];
 						if (c != TRANSPARENT) {
-							dst[x + k] = c;
+							for (int k = 0; k < 8; k++) {
+								dst[x + k] = c;
+							}
+						}
+					} else {
+						for (int k = 0; k < n; k++, cx++) {
+							uint32_t const c = colours[base + row[cx ^ 3]];
+							if (c != TRANSPARENT) {
+								dst[x + k] = c;
+							}
 						}
 					}
 				}
