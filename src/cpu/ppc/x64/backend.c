@@ -335,29 +335,45 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 bool backendInit(struct Jit* jit) {
 	struct Emitter em = { jit->code, jit->code, jit->codeEnd };
 	struct Emitter* e = &em;
+	// Each routine named in a perf map (ARQMDL_PPC_JIT_PERFMAP) as it is made.
+	uint8_t* named = e->p;
+#define NAMED(name) (jitNameCode(named, e->p, name), named = e->p)
 	syncRoutine = e->p;
 	emitSync(e);
+	NAMED("ppc_jit_sync");
 	reloadRoutine = e->p;
 	emitReload(e);
+	NAMED("ppc_jit_reload");
 	cr0Routine = e->p;
 	emitCr0(e);
+	NAMED("ppc_jit_cr0");
 	jit->enter = (int (*)(struct PPC*, void*)) (void*) e->p;
 	emitEnter(jit, e);
+	NAMED("ppc_jit_enter");
 	jit->exitRoutine = e->p;
 	emitExit(jit, e);
+	NAMED("ppc_jit_exit");
 	jit->exitExactRoutine = e->p;
 	emitExitExact(jit, e);
+	NAMED("ppc_jit_exit_exact");
 	jit->exitLinkRoutine = e->p;
 	emitExitLink(jit, e);
+	NAMED("ppc_jit_exit_link");
 	jit->dispatchKey = e->p;
 	emitDispatchKey(jit, e);
+	NAMED("ppc_jit_dispatch");
+	static const char* const memNames[MEM_KINDS] = {  // (enum MemKind's order)
+		"ppc_jit_load32", "ppc_jit_load16", "ppc_jit_load8", "ppc_jit_loads16", "ppc_jit_load64",
+		"ppc_jit_store32", "ppc_jit_store16", "ppc_jit_store8", "ppc_jit_store64",
+	};
 	for (int kind = 0; kind < MEM_KINDS; ++kind) {
 		jit->memRoutines[kind] = emitMemRoutine(jit, e, kind);
+		NAMED(memNames[kind]);
 	}
+#undef NAMED
 	if (e->p > e->end) {
 		return false;
 	}
-	jitNameCode(jit->code, e->p, "ppc_jit_routines");
 	jit->codeNext = e->p;
 	return true;
 }
