@@ -37,6 +37,20 @@ if(ARQMDL_JIT)
 	endif()
 	target_compile_definitions(arq_mdl PRIVATE ARQMDL_JIT)
 endif()
+# The PowerPC's recompiler (src/cpu/ppc/jit.h, docs/PPC-RECOMPILER-PLAN.md), laid out as arqGBA's, with
+# backends for x86-64 and AArch64; other hosts get src/cpu/ppc/nojit.c. It does just what
+# the interpreter does, so it runs in every mode; ARQMDL_PPC_JIT=0 in the environment turns it off.
+option(ARQMDL_PPC_JIT "Build the PowerPC recompiler, where there is a backend for the host" ON)
+if(ARQMDL_PPC_JIT)
+	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+		target_sources(arq_mdl PRIVATE src/cpu/ppc/jit.c src/cpu/ppc/decode.c src/cpu/ppc/x64/backend.c)
+	elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+		target_sources(arq_mdl PRIVATE src/cpu/ppc/jit.c src/cpu/ppc/decode.c src/cpu/ppc/a64/backend.c)
+	else()
+		target_sources(arq_mdl PRIVATE src/cpu/ppc/nojit.c)
+	endif()
+	target_compile_definitions(arq_mdl PRIVATE ARQMDL_PPC_JIT)
+endif()
 # The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
 set_source_files_properties(src/model1video.c src/model2video.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_include_directories(arq_mdl PUBLIC src
@@ -151,6 +165,14 @@ add_executable(ppcfuzz tools/ppcfuzz.c)
 target_include_directories(ppcfuzz PRIVATE src/cpu/ppc)
 target_link_libraries(ppcfuzz PRIVATE m)
 target_compile_options(ppcfuzz PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+# Where there is a recompiler, "ppcfuzz jit OUT.elf" runs the program through it and the interpreter.
+if(ARQMDL_PPC_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+	target_sources(ppcfuzz PRIVATE src/cpu/ppc/jit.c src/cpu/ppc/decode.c src/cpu/ppc/x64/backend.c)
+	target_compile_definitions(ppcfuzz PRIVATE ARQMDL_PPC_JIT)
+elseif(ARQMDL_PPC_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+	target_sources(ppcfuzz PRIVATE src/cpu/ppc/jit.c src/cpu/ppc/decode.c src/cpu/ppc/a64/backend.c)
+	target_compile_definitions(ppcfuzz PRIVATE ARQMDL_PPC_JIT)
+endif()
 # ppctest runs it on its own, for what qemu-ppc can't check (exceptions, translation, the decrementer).
 add_executable(ppctest tests/ppctest.c)
 target_include_directories(ppctest PRIVATE src/cpu/ppc)

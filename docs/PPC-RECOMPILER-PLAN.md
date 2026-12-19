@@ -5,6 +5,79 @@ the house rule, the recompiler is laid out as arqGBA's (`JBA/src/cpu`): the same
 names where they fit. arqMDL's i960 recompiler (`src/cpu/i960`) already follows that layout and is
 the nearest example. Anything arqGBA lacks is listed as a question at the end, not built on my own.
 
+## Status
+
+Jake answered the four questions below with their suggestions (blocks keyed by address with lookups
+dropped on IBAT or MSR[IR] changes, FP arithmetic called out, `icbi` drops every block, x86-64 and
+AArch64 only), and asked for the recompiler to follow arqGBA's `src/cpu` wherever it can.
+
+- **Steps 1 and 2, done** (branch `ppc-jit`). The x86-64 backend compiles the integer instructions,
+  loads and stores, branches and linking; everything else goes to the exact CPU. Checks:
+  `ARQMDL_PPC_RUNLOG` writes the CPU's state at every slice end and the RAM's hash at every frame's
+  end; all 62 Model 3 sets give the same log, picture, sound and end state as the interpreter over
+  300 frames. `ARQMDL_PPC_STATELOG` logs the state before every instruction the interpreter runs and
+  every block the recompiler enters, to find where two runs part. `ppcfuzz jit` runs a fuzz program
+  through both: 100,000 cases with the same output, cycles and instruction counts.
+- **Step 3, done.** FP loads, stores and moves (`lfs`, `lfd`, `stfs`, `stfd`, `stfiwx` and their
+  update and indexed forms; `fmr`, `fneg`, `fabs`, `fnabs` without Rc) are compiled; a single that
+  would need a denormal, an unaligned double and FP turned off in the MSR go to the exact CPU. FP
+  arithmetic is still called out. The byte-reversed loads and stores are compiled too.
+- **Code and data through the TLB.** Model 3 runs much of its code and data through page tables,
+  which first went to the exact CPU (the slowest sets ran at half the interpreter's speed). Blocks may
+  now be fetched through the TLB: such a block checks the exact CPU's fetch page on entry, filling it
+  as the exact CPU's fetch does, and steps if the page holds other code. Data accesses keep a small
+  table of 4 KB pages the TLB has translated, writing the TLB's LRU bit on a hit as a TLB hit does;
+  `mtsr`, `mtsrin`, `tlbie`, `tlbld`, `tlbli`, a DBAT write and a flush empty it. All 62 sets still
+  match the interpreter in log, picture, sound and end state, and `ppcfuzz jit` still agrees.
+- **Modes.** As it does just what the exact CPU does, the recompiler runs in every mode;
+  `ARQMDL_PPC_JIT=0` in the environment turns it off. `ARQMDL_TIME` fixes the RTC's clock, so that
+  two runs read the same time.
+- **Step 4, idle loops, done** (as arqGBA's loops that span blocks and calls). Model 3 games spend
+  most of their cycles waiting: in the interpreter's profiles (`ARQMDL_PPC_PCPROF`), 40-90% of each
+  set's cycles go round a loop polling RAM or the comm board's registers. A block ending in a branch
+  back makes a span; runs ending in a span often enough make its head an idle head, which leaves for
+  the run loop once per run; there the exact CPU goes round twice, and if both times round match
+  (state, cycles, instructions, loads and stores), later arrivals in that state skip the times round
+  left before the run ends, after checking what the loop reads. A run is the PowerPC's event: the
+  board's devices run between runs, so within one nothing but the CPU changes what a loop reads. The
+  board says what a loop may read (`idlePeek`: the RAM, the ROM and the comm board) and keeps the
+  comm board's access count (`idleRepeat`). Loops that read the time base or the decrementer are
+  left alone, since a probe can't see the time change. All 62 sets still match the interpreter on
+  both backends.
+- **Step 5, AArch64 backend, done** (`a64/backend.c`, a port of the x86-64 one): all 62 sets match
+  the interpreter on the RP5, and `ppcfuzz jit` agrees.
+- **Cheaper slow paths.** An aligned access whose translation raises nothing goes from the slow
+  path straight to the board's bus (`physAccess`); `mftb` and `mfspr` of DEC are made in the
+  execute helper without the exact CPU's fetch and decode; `tlbld` and `tlbie` drop only their set
+  from the TLB translations compiled code keeps. Idle loops may also wait on the system and DMA
+  registers, and their state holds the fetch's page as the head's fetch leaves it.
+- **Timings** (CPU renderer, one core, `ARQMDL_TIME` fixed, the same pictures and sound as the
+  interpreter). The halftop's i7-10510U, 1200 frames (20.9 s of game time): interpreter, then
+  recompiler, in seconds.
+
+  | Set | Interpreter | Recompiler | Speed-up |
+  |---|---|---|---|
+  | Step 1.5 racer | 31.8 | 7.6 | 4.2x |
+  | Step 1.5 endurance racer | 28.0 | 7.4 | 3.8x |
+  | Step 1.0 fighter | 36.4 | 24.6 | 1.5x |
+  | Step 2.1 racer | 58.1 | 12.3 | 4.7x |
+  | Step 2.0 motorbike racer | 51.0 | 41.6 | 1.2x |
+  | Step 2.1 brawler | 25.8 | 17.8 | 1.5x |
+  | Step 2.1 space shooter | 40.5 | 4.8 | 8.5x |
+  | Step 2.1 ambulance driver | 14.1 | 11.0 | 1.3x |
+
+  The RP5's A77 core (2.42 GHz), 600 frames (10.4 s of game time), in the same order: 14.1 to
+  4.2, 13.1 to 4.2, 11.1 to 6.0, 28.4 to 10.3, 18.0 to 12.9, 10.3 to 5.4, 19.1 to 2.9 and 9.6 to
+  7.1 seconds: every set but the motorbike racer faster than full speed on one core, before the
+  GPU renderer takes the drawing. What is left is mostly drawing, sound, and floating-point
+  arithmetic in the exact CPU (its host rounding-mode and exception-flag calls cost as much as the
+  arithmetic).
+- Not yet: step 6 is moot (the recompiler runs in every mode); loops that wait on the decrementer
+  or the time base (left to compiled code, with the time read made cheaply); and from arqGBA the
+  careful copies, patchable words and forms, code memory stretches, and guest registers held in
+  host registers. arqGBA's tiny routines have no counterpart: they share the GBA's wait-state
+  sequences, and the PowerPC's costs are fixed.
+
 ## Why it is needed
 
 On a Pi 5 core, 600 frames from a 3D scene take 13.4 s with the GPU renderer, about 45 fps. The

@@ -397,6 +397,7 @@ void mdlUnload(void) {
 	model2SetScene(NULL);
 	model3SetScene(NULL);
 	model2Unload();
+	model3Unload();
 	mdlGameFree(&mdlGame);
 	mdlBindingCount = 0;
 }

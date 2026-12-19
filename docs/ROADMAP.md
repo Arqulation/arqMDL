@@ -184,7 +184,10 @@ the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or 
    compiler's fused rounding (`docs/OPEN-QUESTIONS.md`). Done on the GPU (`src/gpu/m3gpu.c`), as
    Model 2's: the same picture but for rounding, a level or a few on many pixels.
 5. **Protection and checks:** the 315-5881 (`src/crypt5881.c`), the Real3D's JTAG check.
-6. **The PowerPC recompiler**, laid out as arqGBA's, once the interpreter's results are known good.
+6. **The PowerPC recompiler** (`src/cpu/ppc/jit.h`, `docs/PPC-RECOMPILER-PLAN.md`), laid out as
+   arqGBA's, x86-64 and AArch64: every set's runs, pictures, sound and end states are the
+   interpreter's, so it runs in every mode. With arqGBA's idle loops it runs Model 3 1.2-8.5x as
+   fast as the interpreter.
 
 ## On ARM handhelds
 
@@ -196,8 +199,9 @@ Estimates from the clock rates, not measured yet:
   GPU renderer, and about full speed on the RK3566. 2C (measured): full speed on the Nova's A510s
   with its interpreter. 2B: 0.27-0.41x there, so it needs the SHARC's idle loop skipped or a
   recompiler.
-- Model 3 needs the PowerPC recompiler everywhere. Steps 1.0 and 1.5 look possible on the Pi 5;
-  Step 2.x is unknown until measured.
+- Model 3 (measured, with the PowerPC recompiler and the CPU renderer): faster than full speed on
+  one of the RP5's A77 cores in seven of eight sets tried, Step 1.0 to 2.1; the eighth runs at
+  0.8x, its floating-point arithmetic going through the interpreter.
 
 ## Shared with the other Arqulation emulators
 
