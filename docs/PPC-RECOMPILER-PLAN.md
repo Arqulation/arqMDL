@@ -32,8 +32,23 @@ AArch64 only), and asked for the recompiler to follow arqGBA's `src/cpu` whereve
 - **Modes.** As it does just what the exact CPU does, the recompiler runs in every mode;
   `ARQMDL_PPC_JIT=0` in the environment turns it off. `ARQMDL_TIME` fixes the RTC's clock, so that
   two runs read the same time.
-- Not yet: steps 4 to 6, and from arqGBA the careful copies, patchable words and forms, idle loops,
-  code memory stretches, tiny routines, and guest registers held in host registers.
+- **Step 4, idle loops, done** (as arqGBA's loops that span blocks and calls). Model 3 games spend
+  most of their cycles waiting: in the interpreter's profiles (`ARQMDL_PPC_PCPROF`), 40-90% of each
+  set's cycles go round a loop polling RAM or the comm board's registers. A block ending in a branch
+  back makes a span; runs ending in a span often enough make its head an idle head, which leaves for
+  the run loop once per run; there the exact CPU goes round twice, and if both times round match
+  (state, cycles, instructions, loads and stores), later arrivals in that state skip the times round
+  left before the run ends, after checking what the loop reads. A run is the PowerPC's event: the
+  board's devices run between runs, so within one nothing but the CPU changes what a loop reads. The
+  board says what a loop may read (`idlePeek`: the RAM, the ROM and the comm board) and keeps the
+  comm board's access count (`idleRepeat`). Loops that read the time base or the decrementer are
+  left alone, since a probe can't see the time change. All 62 sets still match the interpreter on
+  both backends.
+- **Step 5, AArch64 backend, done** (`a64/backend.c`, a port of the x86-64 one): all 62 sets match
+  the interpreter on the RP5, and `ppcfuzz jit` agrees.
+- Not yet: step 6 is moot (the recompiler runs in every mode); arqGBA's tiny routines for the ARM
+  backend; loops that wait on the decrementer or the time base; and from arqGBA the careful copies,
+  patchable words and forms, code memory stretches, and guest registers held in host registers.
 
 ## Why it is needed
 

@@ -48,3 +48,11 @@ void jitStateLoaded(struct Jit* jit) {
 void jitPrintStats(struct Jit* jit) {
 	(void) jit;
 }
+
+void jitIdleAccess(struct Jit* jit, uint32_t pa, int size, uint64_t value, bool store) {
+	(void) jit;
+	(void) pa;
+	(void) size;
+	(void) value;
+	(void) store;
+}

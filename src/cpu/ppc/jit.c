@@ -292,6 +292,10 @@ void jitFlush(struct Jit* jit) {
 	clearXlate(jit);
 	jit->codeNext = jit->codeStart;
 	backendReset(jit);
+	memset(jit->idleLoops, 0, sizeof(jit->idleLoops));
+	memset(jit->idleSpans, 0, sizeof(jit->idleSpans));
+	memset(jit->idleHeads, 0, sizeof(jit->idleHeads));
+	memset(jit->idleRejected, 0, sizeof(jit->idleRejected));
 	++jit->flushes;
 }
 
@@ -368,6 +372,8 @@ static void registerBlock(struct Jit* jit, struct Block* block) {
 	}
 }
 
+static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last);
+
 // A block from pc on, at physical address pa: instructions up to a branch, the end of the 4 KB page
 // (the exact CPU translates its fetch again in the next), or MAX_BLOCK_INSTS.
 static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t pa, bool tlb) {
@@ -402,6 +408,7 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 	block->tlb = tlb;
 	block->count = count;
 	block->valid = true;
+	block->idleHead = jitIsIdleHead(jit, block->key);
 	if (!backendCompile(jit, block, insts, count)) {
 		free(block->out);
 		free(block);
@@ -410,6 +417,7 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 	}
 	++jit->compiled;
 	registerBlock(jit, block);
+	idleSpan(jit, block, &insts[count - 1]);
 	return block;
 }
 
@@ -458,8 +466,398 @@ static void stepInstruction(struct Jit* jit) {
 	}
 }
 
+// ---- Idle loops that span blocks and calls (struct IdleLoop), as arqGBA's: the exact CPU goes round
+// one twice to learn it, and later arrivals at its start in the same state skip the times round
+// before the run ends. Within a run nothing but the CPU changes memory or the registers idlePeek
+// reads (the board's devices run between runs), so each time round goes as the one before.
+
+static bool idleOverlaps(const struct IdleAccess* a, uint32_t address, int size) {
+	return address < a->address + (uint32_t) a->size && a->address < address + (uint32_t) size;
+}
+
+// Each time round's loads and stores, in order; the two times round must match. Loads only from what
+// idlePeek reads, stores only to the RAM.
+void jitIdleAccess(struct Jit* jit, uint32_t pa, int size, uint64_t value, bool store) {
+	if (!jit->idleLap || jit->idleBad) {
+		return;
+	}
+	uint64_t peek;
+	if (store ? (uint64_t) pa + (uint64_t) size > jit->board.ramSize : !jit->board.idlePeek(pa, size, &peek)) {
+		jit->idleBad = true;
+		return;
+	}
+	int const lap = jit->idleLap - 1;
+	if (jit->idleAccesses[lap] == IDLE_ACCESSES) {
+		jit->idleBad = true;
+		return;
+	}
+	if (size < 8) {
+		value &= (1ull << (size * 8)) - 1;
+	}
+	jit->idleAccess[lap][jit->idleAccesses[lap]++] = (struct IdleAccess) { pa, size, value, store };
+}
+
+// From the second time round: what it reads without having stored it first, to check on arrival.
+static bool idleSummarize(struct Jit* jit, struct IdleLoop* loop) {
+	const struct IdleAccess* log = jit->idleAccess[1];
+	int const count = jit->idleAccesses[1];
+	loop->reads = 0;
+	for (int i = 0; i < count; ++i) {
+		if (log[i].store) {
+			continue;
+		}
+		bool own = false;
+		for (int w = 0; w < i && !own; ++w) {
+			own = log[w].store && idleOverlaps(&log[w], log[i].address, log[i].size);
+		}
+		if (own) {
+			continue;
+		}
+		if (loop->reads == IDLE_READS) {
+			return false;
+		}
+		loop->read[loop->reads++] = log[i];
+	}
+	loop->accesses = count;
+	memcpy(loop->access, log, (size_t) count * sizeof(*log));
+	return true;
+}
+
+static void idleCapture(const struct PPC* cpu, struct IdleState* s) {
+	memset(s, 0, sizeof(*s));
+	s->pc = cpu->pc;
+	s->msr = cpu->msr;
+	memcpy(s->gpr, cpu->gpr, sizeof(s->gpr));
+	memcpy(s->tgpr, cpu->tgpr, sizeof(s->tgpr));
+	memcpy(s->fpr, cpu->fpr, sizeof(s->fpr));
+	s->cr = cpu->cr;
+	s->xer = cpu->xer;
+	s->lr = cpu->lr;
+	s->ctr = cpu->ctr;
+	s->fpscr = cpu->fpscr;
+	uint32_t const gap = cpu->insn - cpu->crInsn;
+	s->crGap = gap < 2 ? gap : 2;
+	s->reserveAddr = cpu->reserved ? cpu->reserveAddr : 0;
+	s->reserved = cpu->reserved;
+	s->fetchValid = cpu->fetchValid;
+	if (cpu->fetchValid) {
+		s->fetchPageEa = cpu->fetchPageEa;
+		s->fetchPagePa = cpu->fetchPagePa;
+	}
+	s->lines = cpu->lines;
+	s->edges = cpu->edges;
+	s->decPending = cpu->decPending;
+	memcpy(s->itlbLru, cpu->itlbLru, sizeof(s->itlbLru));
+	memcpy(s->dtlbLru, cpu->dtlbLru, sizeof(s->dtlbLru));
+}
+
+static uint32_t idleHash(const struct IdleState* s) {
+	const uint8_t* bytes = (const uint8_t*) s;
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < sizeof(*s); i += 4) {
+		uint32_t w;
+		memcpy(&w, bytes + i, 4);
+		h = (h ^ w) * 16777619u;
+	}
+	return h;
+}
+
+// The cycles left in the run: to its end, or to the decrementer's next underflow.
+static int64_t idleRoom(const struct PPC* cpu) {
+	int64_t room = cpu->icount;
+	if ((int64_t) (cpu->decZero - cpu->cycles) < room) {
+		room = (int64_t) (cpu->decZero - cpu->cycles);
+	}
+	return room;
+}
+
+// Skips the times round that end before the run does: their accesses are accounted, their stores
+// made, and their cycles and instructions counted.
+static void idleSkip(struct Jit* jit, const struct IdleLoop* loop) {
+	struct PPC* cpu = jit->cpu;
+	int64_t const room = idleRoom(cpu);
+	if (room <= loop->period) {
+		return;
+	}
+	int64_t const times = (room - 1) / loop->period;
+	for (int i = 0; i < loop->accesses; ++i) {
+		const struct IdleAccess* a = &loop->access[i];
+		jit->board.idleRepeat(a->address, a->size, a->store, a->value, (uint64_t) times);
+	}
+	int64_t const add = times * loop->period;
+	uint32_t const insns = (uint32_t) times * loop->insns;
+	cpu->cycles += (uint64_t) add;
+	cpu->icount -= (int32_t) add;
+	cpu->insn += insns;
+	// The last CR write is where it was in the last time round, or still before the loop.
+	if (loop->crWritten) {
+		cpu->crInsn = cpu->insn - loop->crGap;
+	}
+	++jit->idleSkips;
+	jit->idleSkippedCycles += (uint64_t) add;
+}
+
+// Instructions a time round may not have: those that change the translation, the MSR or the caches,
+// raise or return from exceptions, reserve or talk to other devices, and those that read the time
+// (the time base and the decrementer), which a probe can't see change.
+static bool idleForbidden(const struct Inst* in) {
+	if (in->kind != I_EXECUTE) {
+		return false;
+	}
+	uint32_t const op = in->opcode >> 26, xo = (in->opcode >> 1) & 0x3ff;
+	uint32_t const spr = ((in->opcode >> 16) & 0x1f) | ((in->opcode >> 6) & 0x3e0);
+	if (op == 31 && (xo == 371 || (xo == 339 && (spr == 22 || spr == 268 || spr == 269)))) {
+		return true;
+	}
+	switch (op) {
+	case 3:   // twi
+	case 17:  // sc
+	case 19:  // rfi
+		return true;
+	case 31:
+		switch (xo) {
+		case 4: case 20: case 86: case 146: case 150: case 210: case 242: case 306: case 310: case 438: case 467:
+		case 470: case 566: case 978: case 982: case 1010: case 1014:
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+// Goes round from here twice with the exact CPU; it's a loop if the two times round match.
+static void idleProbe(struct Jit* jit, const struct IdleState* start) {
+	struct PPC* cpu = jit->cpu;
+	uint64_t from = cpu->cycles;
+	uint32_t insnFrom = cpu->insn;
+	int64_t period = 0;
+	uint32_t insns = 0, crGap = 0;
+	bool crWritten = false;
+	struct IdleState now;
+	++jit->idleProbes;
+	jit->idleLap = 1;
+	jit->idleAccesses[0] = 0;
+	jit->idleAccesses[1] = 0;
+	jit->idleBad = false;
+	*jit->board.idleProbing = true;
+	bool found = false;
+	for (int i = 0; i < IDLE_PROBE_STEPS && !jit->idleBad; ++i) {
+		uint32_t pa;
+		bool tlb;
+		if (cpu->icount <= 0 || exactNext(cpu) || !fetchable(jit, cpu->pc, cpu->msr, &pa, &tlb)) {
+			break;
+		}
+		struct Inst in;
+		decodeInst(&in, cpu->pc, codeWord(jit, pa));
+		if (idleForbidden(&in)) {
+			jit->idleBad = true;
+			break;
+		}
+		stepInstruction(jit);
+		if (cpu->msr != start->msr || cpu->halted) {
+			break;
+		}
+		if (cpu->pc != start->pc) {
+			continue;
+		}
+		idleCapture(cpu, &now);
+		if (memcmp(&now, start, sizeof(now))) {
+			continue;
+		}
+		if (jit->idleLap == 1) {
+			period = (int64_t) (cpu->cycles - from);
+			insns = cpu->insn - insnFrom;
+			from = cpu->cycles;
+			insnFrom = cpu->insn;
+			jit->idleLap = 2;
+			continue;
+		}
+		crWritten = cpu->crInsn - insnFrom < insns;
+		crGap = cpu->insn - cpu->crInsn;
+		found = !jit->idleBad && (int64_t) (cpu->cycles - from) == period && cpu->insn - insnFrom == insns &&
+			jit->idleAccesses[0] == jit->idleAccesses[1];
+		for (int a = 0; a < jit->idleAccesses[0] && found; ++a) {
+			const struct IdleAccess* x = &jit->idleAccess[0][a];
+			const struct IdleAccess* y = &jit->idleAccess[1][a];
+			found = x->address == y->address && x->value == y->value && x->size == y->size && x->store == y->store;
+		}
+		break;
+	}
+	*jit->board.idleProbing = false;
+	jit->idleLap = 0;
+	uint32_t const hash = idleHash(start);
+	unsigned const slot = hash & 255;
+	if (!found || period <= 0) {
+		if (jit->idleSeen[slot].fails < 6) {
+			++jit->idleSeen[slot].fails;
+		}
+		jit->idleSeen[slot].wait = (uint8_t) ((1 << jit->idleSeen[slot].fails) - 1);
+		return;
+	}
+	struct IdleLoop* loop = &jit->idleLoops[jit->idleNext];
+	if (!idleSummarize(jit, loop)) {
+		loop->valid = false;
+		return;
+	}
+	++jit->idleFound;
+	jit->idleSeen[slot].fails = 0;
+	jit->idleNext = (jit->idleNext + 1) % IDLE_LOOPS;
+	loop->valid = true;
+	loop->start = *start;
+	loop->period = (int32_t) period;
+	loop->insns = insns;
+	loop->crWritten = crWritten;
+	loop->crGap = crGap;
+}
+
+bool jitIsIdleHead(const struct Jit* jit, uint32_t key) {
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].key == key) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// When recompiled, a block takes on or drops the start of an idle loop's head.
+static void idleRecompile(struct Jit* jit, uint32_t key) {
+	struct Block* block = findBlock(jit, key);
+	if (block) {
+		removeBlock(jit, block);
+	}
+}
+
+// Counts a probe or a skip at a head; one that keeps probing without ever skipping stops being a
+// head.
+static void idleHeadCount(struct Jit* jit, uint32_t key, bool probe) {
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].key != key) {
+			continue;
+		}
+		if (!probe) {
+			++jit->idleHeads[i].skips;
+		} else if (++jit->idleHeads[i].probes >= IDLE_GIVE_UP && !jit->idleHeads[i].skips) {
+			jit->idleHeads[i].key = 0;
+			jit->idleRejected[jit->idleRejectedNext] = key;
+			jit->idleRejectedNext = (jit->idleRejectedNext + 1) % IDLE_HEADS;
+			idleRecompile(jit, key);
+		}
+		return;
+	}
+}
+
+// A block ending in a branch back to an earlier address: a loop that may be idle. (arqGBA's take an
+// unconditional branch only; the PowerPC's loops end in a conditional one.)
+static void idleSpan(struct Jit* jit, const struct Block* block, const struct Inst* last) {
+	if ((last->kind != I_B && last->kind != I_BC) || last->link || last->target >= last->address ||
+		last->address - last->target > IDLE_SPAN_BYTES) {
+		return;
+	}
+	uint32_t const head = last->target | (block->key & 3);
+	for (int i = 0; i < IDLE_SPANS; ++i) {
+		if (jit->idleSpans[i].head == head) {
+			return;
+		}
+	}
+	jit->idleSpans[jit->idleSpanNext].head = head;
+	jit->idleSpans[jit->idleSpanNext].end = last->address | (block->key & 3);
+	jit->idleSpans[jit->idleSpanNext].hits = 0;
+	jit->idleSpans[jit->idleSpanNext].frame = 0;
+	jit->idleSpanNext = (jit->idleSpanNext + 1) % IDLE_SPANS;
+}
+
+// Called when a run ended in compiled code at key. If that happens often enough in a frame within a
+// loop's span, its head becomes an idle head, replacing the one that has skipped least.
+static void idleNote(struct Jit* jit, uint32_t key) {
+	int found = -1;
+	for (int i = 0; i < IDLE_SPANS; ++i) {
+		uint32_t const head = jit->idleSpans[i].head;
+		if (head && key >= head && key <= jit->idleSpans[i].end && (key & 3) == (head & 3)) {
+			found = i;
+			break;
+		}
+	}
+	if (found < 0) {
+		return;
+	}
+	uint64_t const frame = *jit->board.frame;
+	if (jit->idleSpans[found].frame != frame) {
+		jit->idleSpans[found].frame = frame;
+		jit->idleSpans[found].hits = 0;
+	}
+	uint32_t const head = jit->idleSpans[found].head;
+	if (++jit->idleSpans[found].hits != IDLE_NOMINATE || jitIsIdleHead(jit, head)) {
+		return;
+	}
+	for (int i = 0; i < IDLE_HEADS; ++i) {
+		if (jit->idleRejected[i] == head) {
+			return;
+		}
+	}
+	int slot = 0;
+	for (int i = 1; i < IDLE_HEADS; ++i) {
+		if (jit->idleHeads[i].skips < jit->idleHeads[slot].skips) {
+			slot = i;
+		}
+	}
+	uint32_t const old = jit->idleHeads[slot].key;
+	jit->idleHeads[slot].key = head;
+	jit->idleHeads[slot].probes = 0;
+	jit->idleHeads[slot].skips = 0;
+	if (old) {
+		idleRecompile(jit, old);
+	}
+	idleRecompile(jit, head);
+}
+
+// Called at an idle head compiled code is about to run from. At a known idle loop's start, skips
+// ahead; at an unknown place, probes, unless probes there keep failing. Returns whether the CPU
+// moved on.
+static bool idleCheck(struct Jit* jit) {
+	struct PPC* cpu = jit->cpu;
+	if (idleRoom(cpu) < IDLE_MIN_ROOM || exactNext(cpu) || !jit->board.idlePeek) {
+		return false;
+	}
+	uint32_t const key = blockKey(cpu->pc, cpu->msr);
+	struct IdleState now;
+	idleCapture(cpu, &now);
+	for (int i = 0; i < IDLE_LOOPS; ++i) {
+		const struct IdleLoop* loop = &jit->idleLoops[i];
+		if (!loop->valid || loop->start.pc != cpu->pc || memcmp(&now, &loop->start, sizeof(now))) {
+			continue;
+		}
+		bool same = true;
+		for (int r = 0; r < loop->reads && same; ++r) {
+			uint64_t value;
+			same = jit->board.idlePeek(loop->read[r].address, loop->read[r].size, &value) &&
+				value == loop->read[r].value;
+		}
+		if (same) {
+			idleSkip(jit, loop);
+			idleHeadCount(jit, key, false);
+			return false;
+		}
+	}
+	uint32_t const hash = idleHash(&now);
+	unsigned const slot = hash & 255;
+	if (jit->idleSeen[slot].hash != hash) {
+		jit->idleSeen[slot].hash = hash;
+		jit->idleSeen[slot].wait = 0;
+		jit->idleSeen[slot].fails = 0;
+		return false;
+	}
+	if (jit->idleSeen[slot].wait) {
+		--jit->idleSeen[slot].wait;
+		return false;
+	}
+	idleHeadCount(jit, key, true);
+	idleProbe(jit, &now);
+	return true;
+}
+
 void jitRunLoop(struct Jit* jit) {
 	struct PPC* cpu = jit->cpu;
+	++jit->events;
 	while (cpu->icount > 0 && !cpu->halted) {
 		if (jit->flushRequested) {
 			jit->flushRequested = false;
@@ -522,6 +920,11 @@ void jitRunLoop(struct Jit* jit) {
 			jit->stepUntil = jit->baseCycles + (uint64_t) (int64_t) jit->runEnd;
 			jit->stepping = true;
 			jit->steps = 1;
+			idleNote(jit, blockKey(next, cpu->msr));
+			break;
+		case EXIT_IDLE:
+			jit->idleHeadEvents = jit->events;
+			idleCheck(jit);
 			break;
 		case EXIT_STEP:
 			jit->steps = 1;
@@ -657,6 +1060,10 @@ void jitPrintStats(struct Jit* jit) {
 		(unsigned long long) jit->exits[0], (unsigned long long) jit->exits[1], (unsigned long long) jit->exits[2],
 		(unsigned long long) jit->exits[3], (unsigned long long) jit->exits[4],
 		(size_t) (jit->codeNext - jit->codeStart) / 1024);
+	fprintf(stderr, "  idle loops: %llu head exits, %llu probes, %llu found, %llu skips, %llu cycles skipped\n",
+		(unsigned long long) jit->exits[EXIT_IDLE], (unsigned long long) jit->idleProbes,
+		(unsigned long long) jit->idleFound, (unsigned long long) jit->idleSkips,
+		(unsigned long long) jit->idleSkippedCycles);
 	fprintf(stderr, "  slow accesses: little-endian %llu, TLB %llu, RAM or ROM %llu, devices %llu\n",
 		(unsigned long long) debug.slowLe, (unsigned long long) debug.slowTlb,
 		(unsigned long long) debug.slowMemory, (unsigned long long) debug.slowDevice);

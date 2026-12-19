@@ -365,6 +365,7 @@ struct Stub {
 	int crBack;  // instructions back from insn to the last CR write not yet in the state, or -1
 	bool after;  // after the instruction (op set): an exit after an access; else a check before pc
 	bool step;   // (before pc) the exact CPU runs the instruction alone, then compiled code goes on
+	bool idle;   // (at the block's start) an idle loop's head, for the run loop to look at
 };
 
 struct Ctx {
@@ -419,6 +420,7 @@ static void addStub(struct Ctx* c, uint8_t* site, uint32_t pc, bool after, uint3
 	s->insn = c->pendInsn;
 	s->crBack = c->crDirty ? c->idx - c->crIdx : -1;
 	s->step = false;
+	s->idle = false;
 }
 
 // An instruction compiled code leaves to the exact CPU in some cases: an exit before it when the
@@ -1044,6 +1046,14 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	block->out = calloc(2, sizeof(*block->out));
 	struct Emitter* e = &c->e;
 	block->entry = e->p;
+	if (block->idleHead) {
+		// An idle loop's head (jitIsIdleHead): once a run has begun since the run loop last looked at
+		// one, it leaves for the run loop to look again.
+		xLoad(e, 4, RAX, M(RBP, JOFF(events)));
+		xAluRM(e, X_CMP, 4, RAX, M(RBP, JOFF(idleHeadEvents)));
+		addStub(c, xJcc(e, CC_NE, NULL), block->pc, false, 0);
+		c->stubs[c->stubCount - 1].idle = true;
+	}
 	emitCheck(c, 0);
 	if (block->tlb) {
 		// Where the exact CPU's fetch hasn't this page, it translates it, through the TLB
@@ -1143,7 +1153,7 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 			xStoreI(e, 4, M(R15, OFF(op)), st->opcode);
 		}
 		xStoreI(e, 4, M(RBP, JOFF(exitPc)), st->pc);
-		xStoreI(e, 4, M(RBP, JOFF(exitReason)), st->step ? EXIT_STEP : EXIT_CHECK);
+		xStoreI(e, 4, M(RBP, JOFF(exitReason)), st->idle ? EXIT_IDLE : st->step ? EXIT_STEP : EXIT_CHECK);
 		xJmp(e, jit->exitRoutine);
 	}
 	// The stubs of the links, which leave to have them linked.

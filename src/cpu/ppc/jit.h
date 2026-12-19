@@ -22,6 +22,7 @@
 #define jitFlush ppcJitFlush
 #define jitStateLoaded ppcJitStateLoaded
 #define jitPrintStats ppcJitPrintStats
+#define jitIdleAccess ppcJitIdleAccess
 
 // The PowerPC's recompiler as the board sees it, laid out as arqGBA's (its jit.h, jit.c,
 // jit-internal.h, decode.c, nojit.c and a backend per host). The board's exact CPU (ppc.inc) stays
@@ -66,6 +67,14 @@ struct PpcBoard {
 	// A debugging hook, or NULL: called at the start of every block run, the CPU's state up to date
 	// but for pc (given) and the cycle counts.
 	void (*trace)(uint32_t pc);
+	// Idle loops (jit.c). While *idleProbing is set, the exact CPU's loads and stores (not its
+	// fetches) call jitIdleAccess with the physical address. idlePeek reads what a loop may wait on:
+	// memory and registers nothing but the CPU changes during a run, and that a read leaves as they
+	// were; it returns false for anything else. idleRepeat accounts for an access made times more,
+	// and makes a store (once).
+	bool* idleProbing;
+	bool (*idlePeek)(uint32_t pa, int size, uint64_t* value);
+	void (*idleRepeat)(uint32_t pa, int size, bool store, uint64_t value, uint64_t times);
 };
 
 struct Jit* jitInit(const struct PpcBoard*);
@@ -83,6 +92,9 @@ const uint8_t* jitCodePages(struct Jit*);
 void jitCodeWritten(struct Jit*, uint32_t address, int size);
 void jitFlush(struct Jit*);
 void jitStateLoaded(struct Jit*);
+
+// A load or store the exact CPU made while an idle loop is probed (PpcBoard's idleProbing).
+void jitIdleAccess(struct Jit*, uint32_t pa, int size, uint64_t value, bool store);
 
 // At exit with ARQMDL_PPC_JIT_STATS set: what the recompiler did.
 void jitPrintStats(struct Jit*);
