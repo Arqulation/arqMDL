@@ -367,11 +367,11 @@ static double ppc_fpAdjusted(int kind, bool single, double a, double b, double c
 }
 
 // An arithmetic instruction: frD from frA, frB and frC as kind uses them.
-// Fast floating point (ppc_fpFast, the boards' Fast mode): to nearest with no exception enabled, finite
-// operands and a normal or zero result, the host's own arithmetic. The result is the exact one but for
-// single precision's multiply-adds, which round twice (through double), and so can be one unit off in
-// their last place; and FI, FR and the exception bits (XX among them) are left as they were. Everything
-// else takes the exact path.
+// Fast floating point (ppc_fpFast, the boards' Balanced and Fast modes): to nearest with no exception
+// enabled, finite operands and a normal or zero result, the host's own arithmetic. The result is the
+// exact one but for single precision's multiply-adds, which round twice (through double), and so can
+// be one unit off in their last place; and FI, FR and the exception bits (XX among them) are left as
+// they were. Everything else takes the exact path.
 static bool ppc_fpFast;
 
 // ppc_setFprf for a result known to be normal or zero.

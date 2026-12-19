@@ -38,9 +38,9 @@ void mdlThreads(bool on);
 
 // How closely the boards follow the hardware. Exact runs them clock for clock. Balanced and Fast run
 // Model 2's i960 on its recompiler, where the build has one, and the serial link to its sound board in
-// batches (model2SetBatched): faster, with timing a little different from the hardware's. Fast also
-// runs Model 3's floating point on the host's own arithmetic (model3SetFastFp): nearly identical. Model
-// 1 runs the same in every mode. Exact until asked for; kept over loads. Set between frames; saved
+// batches (model2SetBatched): faster, with timing a little different from the hardware's; and Model 3's
+// floating point on the host's own arithmetic (model3SetFastFp): nearly identical. So far Balanced and
+// Fast are the same, and Model 1 runs the same in every mode. Exact until asked for; kept over loads. Set between frames; saved
 // states load in any mode.
 enum MdlMode { MDL_EXACT, MDL_BALANCED, MDL_FAST };
 void mdlMode(enum MdlMode mode);

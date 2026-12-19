@@ -33,7 +33,7 @@ void model3RunFrame(void);
 // Fields made into scene (model3real3d.h), for a GPU renderer, instead of pictures (NULL: pictures again).
 struct Model3Scene;
 void model3SetScene(struct Model3Scene* scene);
-// The PowerPC's floating point on the host's own arithmetic where it can (the Fast mode): nearly
+// The PowerPC's floating point on the host's own arithmetic where it can (Balanced and Fast): nearly
 // identical, with single precision's multiply-adds at times a unit off in their last place and the
 // FPSCR's inexact and exception bits not kept. Off until asked for; kept over loads.
 void model3SetFastFp(bool on);

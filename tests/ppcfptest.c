@@ -9,10 +9,10 @@
 // the same FPSCR (random rounding mode, enables and sticky bits), frD and the FPSCR compared bit for bit.
 // fctiw's rounding to nearest among them.
 //
-// With "fast", the Fast mode's arithmetic (ppc_fpFast) against the full paths instead: frD and FPRF
-// compared, the rest of the FPSCR not (Fast leaves FI, FR and the exception bits as they were). Single
-// precision's multiply-adds may be a unit off in the last place there, and are counted apart; anything
-// else different fails.
+// With "fast", the arithmetic of Balanced and Fast (ppc_fpFast) against the full paths instead: frD
+// and FPRF compared, the rest of the FPSCR not (Fast leaves FI, FR and the exception bits as they
+// were). Single precision's multiply-adds may be a unit off in the last place there, and are counted
+// apart; anything else different fails.
 //
 //   ppcfptest [cases [seed [fast]]]
 
