@@ -993,20 +993,20 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
 	// Fog, as Supermodel reads it: the color (node 34), the density (35, its size), the start
 	// (37's low half, signed, over 255) and the fog ambient (37's bits 16-23, over 255) the color is
-	// taken by. A density that isn't a number turns it off.
-	float const density = fabsf(u2f(node[35]));
-	if (isinf(density) || isnan(density)) {
-		w.fogColor = 0;
-		w.fogStart = w.fogDensity = 0.0f;
-	} else {
-		uint32_t const amb = (node[37] >> 16) & 0xff;
-		w.fogColor = 0;
-		for (int k = 0; k < 24; k += 8) {
-			w.fogColor |= (((((node[34] >> k) & 0xff) * amb) + 127) / 255) << k;
-		}
-		w.fogStart = (float) (int16_t) (node[37] & 0xffff) / 255.0f;
-		w.fogDensity = density;
+	// taken by. A density of 99999 or more, or not a number, is 0: the games' library writes 99999, for
+	// 1 over the fog's end less its start, when the two are the same, and the fog would otherwise cover
+	// everything.
+	float density = fabsf(u2f(node[35]));
+	if (!(density < 99999.0f)) {
+		density = 0.0f;
 	}
+	uint32_t const amb = (node[37] >> 16) & 0xff;
+	w.fogColor = 0;
+	for (int k = 0; k < 24; k += 8) {
+		w.fogColor |= (((((node[34] >> k) & 0xff) * amb) + 127) / 255) << k;
+	}
+	w.fogStart = (float) (int16_t) (node[37] & 0xffff) / 255.0f;
+	w.fogDensity = density;
 	loadMatrix(0, w.coordinateSystem);
 	w.texOffX = w.texOffY = w.texPage = 0;
 	processLink(node[2]);
