@@ -27,7 +27,6 @@ enum {
 
 void model3Power(void);
 // Balanced and Fast run the PowerPC through its recompiler (cpu/ppc/jit.h), where it is built.
-void model3SetBatched(bool on);
 // The recompiler's memory, given back when a set is unloaded.
 void model3Unload(void);
 void model3RunFrame(void);

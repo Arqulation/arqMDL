@@ -18,7 +18,21 @@ AArch64 only), and asked for the recompiler to follow arqGBA's `src/cpu` whereve
   300 frames. `ARQMDL_PPC_STATELOG` logs the state before every instruction the interpreter runs and
   every block the recompiler enters, to find where two runs part. `ppcfuzz jit` runs a fuzz program
   through both: 100,000 cases with the same output, cycles and instruction counts.
-- Not yet: steps 3 to 6, and from arqGBA the careful copies, patchable words and forms, idle loops,
+- **Step 3, done.** FP loads, stores and moves (`lfs`, `lfd`, `stfs`, `stfd`, `stfiwx` and their
+  update and indexed forms; `fmr`, `fneg`, `fabs`, `fnabs` without Rc) are compiled; a single that
+  would need a denormal, an unaligned double and FP turned off in the MSR go to the exact CPU. FP
+  arithmetic is still called out. The byte-reversed loads and stores are compiled too.
+- **Code and data through the TLB.** Model 3 runs much of its code and data through page tables,
+  which first went to the exact CPU (the slowest sets ran at half the interpreter's speed). Blocks may
+  now be fetched through the TLB: such a block checks the exact CPU's fetch page on entry, filling it
+  as the exact CPU's fetch does, and steps if the page holds other code. Data accesses keep a small
+  table of 4 KB pages the TLB has translated, writing the TLB's LRU bit on a hit as a TLB hit does;
+  `mtsr`, `mtsrin`, `tlbie`, `tlbld`, `tlbli`, a DBAT write and a flush empty it. All 62 sets still
+  match the interpreter in log, picture, sound and end state, and `ppcfuzz jit` still agrees.
+- **Modes.** As it does just what the exact CPU does, the recompiler runs in every mode;
+  `ARQMDL_PPC_JIT=0` in the environment turns it off. `ARQMDL_TIME` fixes the RTC's clock, so that
+  two runs read the same time.
+- Not yet: steps 4 to 6, and from arqGBA the careful copies, patchable words and forms, idle loops,
   code memory stretches, tiny routines, and guest registers held in host registers.
 
 ## Why it is needed

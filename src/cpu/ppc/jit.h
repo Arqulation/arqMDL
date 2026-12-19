@@ -36,9 +36,11 @@ enum MemKind {
 	MEM_LOAD16,
 	MEM_LOAD8,
 	MEM_LOADS16,
+	MEM_LOAD64,
 	MEM_STORE32,
 	MEM_STORE16,
 	MEM_STORE8,
+	MEM_STORE64,
 	MEM_KINDS,
 };
 
@@ -58,7 +60,7 @@ struct PpcBoard {
 	// The exact CPU's loads and stores (ppc_read32 and the rest) at an effective address, by enum
 	// MemKind: a load's value in *value, a store's from it. An exception the access raises is taken,
 	// counted as ppcRun counts one, and true returned.
-	bool (*access)(int kind, uint32_t ea, uint32_t* value);
+	bool (*access)(int kind, uint32_t ea, uint64_t* value);
 	// The board's frame count, for what the recompiler counts per frame.
 	const uint64_t* frame;
 	// A debugging hook, or NULL: called at the start of every block run, the CPU's state up to date

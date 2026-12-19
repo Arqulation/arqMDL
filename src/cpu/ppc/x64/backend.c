@@ -155,8 +155,8 @@ static void emitDispatchKey(struct Jit* jit, struct Emitter* e) {
 	xJmp(e, jit->exitRoutine);
 }
 
-// A load or store of a byte, halfword or word at the effective address in ecx (ppc.inc's ppc_read32
-// and the rest). Untranslated, or through a data BAT translation the slow path kept, an aligned
+// A load or store of a byte, halfword, word or doubleword at the effective address in ecx (ppc.inc's
+// ppc_read32 and the rest; a doubleword's value in rax or rdx). Untranslated, or through a data BAT translation the slow path kept, an aligned
 // access to the RAM or (a load) the ROM is made here; anything else, and a store to a 64 KB page with
 // compiled code in it, goes through the exact CPU's access (jitSlowAccess).
 static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
@@ -196,6 +196,14 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	case MEM_LOAD8:
 		xMovzx(e, RAX, 1, MI(RBX, RAX, 1, 0));
 		break;
+	case MEM_LOAD64:
+		xLoad(e, 8, RAX, MI(RBX, RAX, 1, 0));
+		xBswap(e, 8, RAX);
+		break;
+	case MEM_STORE64:
+		xBswap(e, 8, RDX);
+		xStore(e, 8, MI(RBX, RAX, 1, 0), RDX);
+		break;
 	case MEM_STORE32:
 		xBswap(e, 4, RDX);
 		xStore(e, 4, MI(RBX, RAX, 1, 0), RDX);
@@ -219,6 +227,10 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 		case MEM_LOAD32:
 			xLoad(e, 4, RAX, MI(R12, RAX, 1, 0));
 			xBswap(e, 4, RAX);
+			break;
+		case MEM_LOAD64:
+			xLoad(e, 8, RAX, MI(R12, RAX, 1, 0));
+			xBswap(e, 8, RAX);
 			break;
 		case MEM_LOAD16:
 		case MEM_LOADS16:
@@ -249,9 +261,27 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	xAluI(e, X_AND, 4, R(R10), DATA_XLATE_SIZE - 1);
 	int32_t const table = store ? JOFF(storeXlate) : JOFF(loadXlate);
 	xAluRM(e, X_CMP, 4, R9, MI(RBP, R10, 8, table));
-	uint8_t* noXlate = xJcc(e, CC_NE, NULL);
+	uint8_t* noBat = xJcc(e, CC_NE, NULL);
 	xMovRR(e, 4, RAX, RCX);
 	xAluRM(e, X_ADD, 4, RAX, MI(RBP, R10, 8, table + 4));
+	xJmp(e, havePa);
+	// Or the kept TLB translation of its 4 KB page, the TLB's order of use set as a hit sets it.
+	patchHere(e, noBat);
+	int32_t const tlbTable = store ? JOFF(storeTlb) : JOFF(loadTlb);
+	xMovRR(e, 4, R9, RCX);
+	xAluI(e, X_AND, 4, R(R9), (int32_t) 0xfffff000);
+	xAluRR(e, X_OR, 4, R(R9), R8);
+	xMovRR(e, 4, R10, RCX);
+	xShiftI(e, X_SHR, 4, R(R10), 12);
+	xAluI(e, X_AND, 4, R(R10), DATA_XLATE_SIZE - 1);
+	xShiftI(e, X_SHL, 4, R(R10), 4);
+	xAluRM(e, X_CMP, 4, R9, MI(RBP, R10, 1, tlbTable));
+	uint8_t* noXlate = xJcc(e, CC_NE, NULL);
+	xLoad(e, 4, R9, MI(RBP, R10, 1, tlbTable + 8));
+	xLoad(e, 4, R11, MI(RBP, R10, 1, tlbTable + 12));
+	xStore(e, 1, MI(R15, R9, 1, 0), R11);
+	xMovRR(e, 4, RAX, RCX);
+	xAluRM(e, X_ADD, 4, RAX, MI(RBP, R10, 1, tlbTable + 4));
 	xJmp(e, havePa);
 	// The slow path: the counts into the state, and the exact CPU's access.
 	patchHere(e, le);
@@ -271,7 +301,7 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	xPush(e, RDX);
 	xCall(e, syncRoutine);
 	// The sync clobbered rcx: the value and the address back from the stack.
-	xLoad(e, 4, RCX, M(RSP, 0));
+	xLoad(e, 8, RCX, M(RSP, 0));
 	xLoad(e, 4, RDX, M(RSP, 8));
 	xMovRR(e, 8, RDI, RBP);
 	xMovI(e, RSI, (uint32_t) kind);
@@ -280,8 +310,8 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	xAluI(e, X_ADD, 8, R(RSP), 8);
 	xPop(e, RDX);
 	xPop(e, RCX);
-	xBtI(e, 8, R(RAX), 32);
-	xJcc(e, CC_B, jit->exitExactRoutine);
+	xAluI(e, X_CMP, 1, M(RBP, JOFF(accessFault)), 0);
+	xJcc(e, CC_NE, jit->exitExactRoutine);
 	xCall(e, reloadRoutine);
 	xRet(e);
 	return start;
@@ -323,7 +353,7 @@ void backendReset(struct Jit* jit) {
 
 // ---- Blocks
 
-enum { MAX_STUBS = 2 * MAX_BLOCK_INSTS + 4 };
+enum { MAX_STUBS = 5 * MAX_BLOCK_INSTS + 4 };
 
 // An exit taken from inside the block's code, emitted after it: its state at that point.
 struct Stub {
@@ -334,6 +364,7 @@ struct Stub {
 	int insn;
 	int crBack;  // instructions back from insn to the last CR write not yet in the state, or -1
 	bool after;  // after the instruction (op set): an exit after an access; else a check before pc
+	bool step;   // (before pc) the exact CPU runs the instruction alone, then compiled code goes on
 };
 
 struct Ctx {
@@ -387,6 +418,14 @@ static void addStub(struct Ctx* c, uint8_t* site, uint32_t pc, bool after, uint3
 	s->cost = c->pendCost;
 	s->insn = c->pendInsn;
 	s->crBack = c->crDirty ? c->idx - c->crIdx : -1;
+	s->step = false;
+}
+
+// An instruction compiled code leaves to the exact CPU in some cases: an exit before it when the
+// condition code holds, after which the exact CPU runs it and compiled code goes on.
+static void stepIf(struct Ctx* c, int cc, const struct Inst* in) {
+	addStub(c, xJcc(&c->e, cc, NULL), in->address, false, 0);
+	c->stubs[c->stubCount - 1].step = true;
 }
 
 // The cycles the instructions from index s up to (not including) index t cost at most.
@@ -752,12 +791,9 @@ static int memKind(const struct Inst* in) {
 	return in->size == 4 ? MEM_STORE32 : in->size == 2 ? MEM_STORE16 : MEM_STORE8;
 }
 
-static void emitMem(struct Ctx* c, const struct Inst* in) {
+// The effective address into ecx: rA (or 0 where it is r0, but for the update forms) plus d or rB.
+static void emitEa(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	syncState(c);
-	xStoreI(e, 4, M(R15, OFF(pc)), in->address);
-	xStoreI(e, 4, M(R15, OFF(op)), in->opcode);
-	// The effective address: rA (or 0 where it is r0, but for the update forms) plus d or rB.
 	if (in->ra || in->update) {
 		loadGpr(e, RCX, in->ra);
 		if (in->indexed) {
@@ -770,19 +806,131 @@ static void emitMem(struct Ctx* c, const struct Inst* in) {
 	} else {
 		xMovI(e, RCX, in->imm);
 	}
+}
+
+static void emitMem(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	syncState(c);
+	xStoreI(e, 4, M(R15, OFF(pc)), in->address);
+	xStoreI(e, 4, M(R15, OFF(op)), in->opcode);
+	emitEa(c, in);
 	if (in->update) {
 		xMovRR(e, 4, R13, RCX);
 	}
 	if (!in->load) {
 		loadGpr(e, RDX, in->rd);
+		if (in->reverse) {
+			xBswap(e, 4, RDX);
+			if (in->size == 2) {
+				xShiftI(e, X_SHR, 4, R(RDX), 16);
+			}
+		}
 	}
 	xCall(e, c->jit->memRoutines[memKind(in)]);
 	if (in->load) {
+		if (in->reverse) {
+			xBswap(e, 4, RAX);
+			if (in->size == 2) {
+				xShiftI(e, X_SHR, 4, R(RAX), 16);
+			}
+		}
 		storeGpr(e, in->rd, RAX);
 	}
 	if (in->update) {
 		storeGpr(e, in->ra, R13);
 	}
+}
+
+#define FPR(n) (OFF(fpr) + 8 * (n))
+
+// Floating-point loads and stores (ppcfpu.inc's ppc_fpLoadStoreEa), with the exact CPU running the
+// cases this leaves out: MSR[FP] clear, a misaligned address (or a double's not on 8 bytes), and
+// stfs of a value that would denormalize.
+static void emitFMem(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	xTestI(e, 4, M(R15, OFF(msr)), PPC_MSR_FP);
+	stepIf(c, CC_E, in);
+	emitEa(c, in);
+	xTestI(e, 4, R(RCX), in->size == 8 ? 7 : 3);
+	stepIf(c, CC_NE, in);
+	if (!in->load) {
+		if (in->single) {
+			// stfs: exponents above 896, and zeros, convert by taking bits; the rest denormalize.
+			xLoad(e, 8, RDX, M(R15, FPR(in->rd)));
+			xMovRR(e, 8, RAX, RDX);
+			xShiftI(e, X_SHR, 8, R(RAX), 52);
+			xAluI(e, X_AND, 4, R(RAX), 0x7ff);
+			xAluI(e, X_CMP, 4, R(RAX), 896);
+			uint8_t* normal = xJcc(e, CC_A, NULL);
+			xMovRR(e, 8, RAX, RDX);
+			xAluRR(e, X_ADD, 8, R(RAX), RAX);
+			stepIf(c, CC_NE, in);
+			patchHere(e, normal);
+			xMovRR(e, 8, RAX, RDX);
+			xShiftI(e, X_SHR, 8, R(RAX), 32);
+			xAluI(e, X_AND, 4, R(RAX), (int32_t) 0xc0000000);
+			xShiftI(e, X_SHR, 8, R(RDX), 29);
+			xAluI(e, X_AND, 4, R(RDX), 0x3fffffff);
+			xAluRR(e, X_OR, 4, R(RDX), RAX);
+		} else {
+			xLoad(e, in->size, RDX, M(R15, FPR(in->rd)));
+		}
+	}
+	syncState(c);
+	xStoreI(e, 4, M(R15, OFF(pc)), in->address);
+	xStoreI(e, 4, M(R15, OFF(op)), in->opcode);
+	if (in->update) {
+		xMovRR(e, 4, R13, RCX);
+	}
+	int const kind = in->load ? (in->size == 8 ? MEM_LOAD64 : MEM_LOAD32) : (in->size == 8 ? MEM_STORE64 : MEM_STORE32);
+	xCall(e, c->jit->memRoutines[kind]);
+	if (in->load) {
+		if (in->single) {
+			// lfs: a NaN or infinity by taking bits (not quieted), the rest as the host converts.
+			xMovRR(e, 4, RDX, RAX);
+			xAluI(e, X_AND, 4, R(RDX), 0x7f800000);
+			xAluI(e, X_CMP, 4, R(RDX), 0x7f800000);
+			uint8_t* finite = xJcc(e, CC_NE, NULL);
+			xMovRR(e, 4, RDX, RAX);
+			xAluI(e, X_AND, 4, R(RDX), (int32_t) 0x80000000);
+			xShiftI(e, X_SHL, 8, R(RDX), 32);
+			xAluI(e, X_AND, 4, R(RAX), 0x7fffff);
+			xShiftI(e, X_SHL, 8, R(RAX), 29);
+			xAluRR(e, X_OR, 8, R(RAX), RDX);
+			xMovI64(e, RDX, UINT64_C(0x7ff0000000000000));
+			xAluRR(e, X_OR, 8, R(RAX), RDX);
+			uint8_t* done = xJmp(e, NULL);
+			patchHere(e, finite);
+			xMovToXmm(e, 4, 0, RAX);
+			xCvtss2sd(e, 0, 0);
+			xMovFromXmm(e, 8, RAX, 0);
+			patchHere(e, done);
+		}
+		xStore(e, 8, M(R15, FPR(in->rd)), RAX);
+	}
+	if (in->update) {
+		storeGpr(e, in->ra, R13);
+	}
+}
+
+// fmr, fneg, fabs, fnabs.
+static void emitFMove(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	xTestI(e, 4, M(R15, OFF(msr)), PPC_MSR_FP);
+	stepIf(c, CC_E, in);
+	xLoad(e, 8, RAX, M(R15, FPR(in->rb)));
+	if (in->op != FMOVE_FMR) {
+		xMovI64(e, RDX, UINT64_C(0x8000000000000000));
+		if (in->op == FMOVE_FNEG) {
+			xAluRR(e, X_XOR, 8, R(RAX), RDX);
+		} else if (in->op == FMOVE_FNABS) {
+			xAluRR(e, X_OR, 8, R(RAX), RDX);
+		} else {
+			xNot(e, 8, R(RDX));
+			xAluRR(e, X_AND, 8, R(RAX), RDX);
+		}
+	}
+	xStore(e, 8, M(R15, FPR(in->rd)), RAX);
 }
 
 // A direct branch out of the block: linked once its target is compiled.
@@ -897,10 +1045,28 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	struct Emitter* e = &c->e;
 	block->entry = e->p;
 	emitCheck(c, 0);
-	// The fetch's page, as the exact CPU's fetch would have translated it.
-	xStoreI(e, 4, M(R15, OFF(fetchPageEa)), block->pc & ~0xfffu);
-	xStoreI(e, 4, M(R15, OFF(fetchPagePa)), block->pa & ~0xfffu);
-	xStoreI(e, 1, M(R15, OFF(fetchValid)), 1);
+	if (block->tlb) {
+		// Where the exact CPU's fetch hasn't this page, it translates it, through the TLB
+		// (jitFetchPage); the block runs where that gives the page it was made from.
+		xAluI(e, X_CMP, 1, M(R15, OFF(fetchValid)), 0);
+		uint8_t* none = xJcc(e, CC_E, NULL);
+		xAluI(e, X_CMP, 4, M(R15, OFF(fetchPageEa)), (int32_t) (block->pc & ~0xfffu));
+		uint8_t* same = xJcc(e, CC_E, NULL);
+		patchHere(e, none);
+		xMovRR(e, 8, RDI, RBP);
+		xMovI(e, RSI, block->pc);
+		callAbs(e, jitFetchPage);
+		xTest(e, 4, R(RAX), RAX);
+		stepIf(c, CC_NE, &insts[0]);
+		patchHere(e, same);
+		xAluI(e, X_CMP, 4, M(R15, OFF(fetchPagePa)), (int32_t) (block->pa & ~0xfffu));
+		stepIf(c, CC_NE, &insts[0]);
+	} else {
+		// The fetch's page, as the exact CPU's fetch would have translated it (with nothing kept).
+		xStoreI(e, 4, M(R15, OFF(fetchPageEa)), block->pc & ~0xfffu);
+		xStoreI(e, 4, M(R15, OFF(fetchPagePa)), block->pa & ~0xfffu);
+		xStoreI(e, 1, M(R15, OFF(fetchValid)), 1);
+	}
 	if (jit->board.trace) {
 		xMovI(e, RDI, block->pc);
 		callAbs(e, jit->board.trace);
@@ -924,8 +1090,16 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 			break;
 		case I_NOP:
 			break;
+		case I_FMOVE:
+			emitFMove(c, in);
+			break;
+		case I_FMEM:
 		case I_MEM:
-			emitMem(c, in);
+			if (in->kind == I_FMEM) {
+				emitFMem(c, in);
+			} else {
+				emitMem(c, in);
+			}
 			done(c, i, cost);
 			// An interrupt the access raised, or code it wrote over, ends the run here.
 			xTest(e, 4, R(R14), R14);
@@ -956,20 +1130,20 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	for (int s = 0; s < c->stubCount; ++s) {
 		struct Stub* st = &c->stubs[s];
 		patchHere(e, st->site);
+		if (st->cost) {
+			xAluI(e, X_ADD, 4, R(R14), st->cost);
+		}
+		if (st->insn) {
+			xAluI(e, X_ADD, 4, M(R15, OFF(insn)), st->insn);
+		}
+		if (st->crBack >= 0) {
+			emitCrInsn(e, st->crBack);
+		}
 		if (st->after) {
-			if (st->cost) {
-				xAluI(e, X_ADD, 4, R(R14), st->cost);
-			}
-			if (st->insn) {
-				xAluI(e, X_ADD, 4, M(R15, OFF(insn)), st->insn);
-			}
-			if (st->crBack >= 0) {
-				emitCrInsn(e, st->crBack);
-			}
 			xStoreI(e, 4, M(R15, OFF(op)), st->opcode);
 		}
 		xStoreI(e, 4, M(RBP, JOFF(exitPc)), st->pc);
-		xStoreI(e, 4, M(RBP, JOFF(exitReason)), EXIT_CHECK);
+		xStoreI(e, 4, M(RBP, JOFF(exitReason)), st->step ? EXIT_STEP : EXIT_CHECK);
 		xJmp(e, jit->exitRoutine);
 	}
 	// The stubs of the links, which leave to have them linked.

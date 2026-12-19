@@ -4,6 +4,7 @@
 #include "jit-internal.h"
 
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -25,6 +26,11 @@ static struct {
 	bool read;
 	bool stats;
 	FILE* perfMap;
+	// The instructions the exact CPU ran for compiled code, by primary opcode and extended opcode.
+	uint64_t executed[64][1024];
+	// Slow accesses: little-endian, through the TLB, to the RAM or ROM (misaligned, or a store over
+	// code), and the rest (the board's devices).
+	uint64_t slowLe, slowTlb, slowMemory, slowDevice;
 } debug;
 
 static void readDebugSettings(void) {
@@ -81,12 +87,79 @@ static bool batTranslate(const uint32_t* bat, uint32_t ea, uint32_t msr, bool st
 	return false;
 }
 
-// Where the instruction at pc is fetched from, when compiled code may run it: untranslated, or
-// through an instruction BAT, and in the RAM or the ROM.
-static bool fetchable(const struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t* pa) {
-	uint32_t a = pc;
-	if ((msr & PPC_MSR_IR) && !batTranslate(jit->cpu->ibat, pc, msr, false, true, &a)) {
+enum { XLATE_LOAD, XLATE_STORE, XLATE_FETCH };
+
+// ppc.inc's ppc_translate through the segment registers and the TLB, where it neither raises an
+// exception nor misses: the physical address, and (update) the TLB's order of use set as the exact
+// CPU sets it. False, with nothing changed, where the exact CPU would take an exception; it then
+// makes the access itself. (A BAT's translation is batTranslate's.)
+static bool tlbTranslate(struct PPC* cpu, uint32_t ea, int kind, bool update, uint32_t* pa, unsigned* wayOut) {
+	uint32_t const sr = cpu->sr[ea >> 28];
+	if ((sr & 0x80000000) || (kind == XLATE_FETCH && (sr & 0x10000000))) {
 		return false;
+	}
+	bool const pr = (cpu->msr & PPC_MSR_PR) != 0;
+	uint32_t const key = (sr >> (pr ? 29 : 30)) & 1;
+	uint32_t const tag = 0x80000000 | (sr & 0x00ffffff) << 7 | (ea >> 22 & 0x3f);
+	unsigned const set = ea >> 12 & 31;
+	struct PPCTlb* const tlb = kind == XLATE_FETCH ? cpu->itlb[set] : cpu->dtlb[set];
+	uint32_t const page = ea >> 17 & 31;
+	unsigned way;
+	if (tlb[0].tag == tag && tlb[0].page == page) {
+		way = 0;
+	} else if (tlb[1].tag == tag && tlb[1].page == page) {
+		way = 1;
+	} else {
+		return false;
+	}
+	uint32_t const rpa = tlb[way].rpa;
+	uint32_t const pp = rpa & 3;
+	if (key ? pp == 0 || (kind == XLATE_STORE && pp != 2) : kind == XLATE_STORE && pp == 3) {
+		return false;
+	}
+	if (kind == XLATE_STORE && !(rpa & 0x80)) {
+		return false;
+	}
+	if (update) {
+		(kind == XLATE_FETCH ? cpu->itlbLru : cpu->dtlbLru)[set] = (uint8_t) (way ^ 1);
+	}
+	*pa = (rpa & 0xfffff000) | (ea & 0xfff);
+	if (wayOut) {
+		*wayOut = way;
+	}
+	return true;
+}
+
+// Whether an instruction the exact CPU ran may have changed what tlbTranslate gives.
+static bool changesTlb(uint32_t op) {
+	if (op >> 26 != 31) {
+		return false;
+	}
+	switch (op >> 1 & 0x3ff) {
+	case 210: case 242: case 306: case 978: case 1010:   // mtsr, mtsrin, tlbie, tlbld, tlbli
+		return true;
+	}
+	return false;
+}
+
+static void clearTlbXlate(struct Jit* jit) {
+	memset(jit->loadTlb, 0, sizeof(jit->loadTlb));
+	memset(jit->storeTlb, 0, sizeof(jit->storeTlb));
+}
+
+// Where the instruction at pc is fetched from, when compiled code may run it: untranslated, through
+// an instruction BAT, or (*tlb set) through the TLB as it is now; and in the RAM or the ROM. A block
+// fetched through the TLB translates its page at its entry as the exact CPU's fetch does (and leaves
+// to the exact CPU when that would take an exception or give another page).
+static bool fetchable(const struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t* pa, bool* tlb) {
+	struct PPC* cpu = jit->cpu;
+	uint32_t a = pc;
+	*tlb = false;
+	if ((msr & PPC_MSR_IR) && !batTranslate(cpu->ibat, pc, msr, false, true, &a)) {
+		if (!tlbTranslate(cpu, pc, XLATE_FETCH, false, &a, NULL)) {
+			return false;
+		}
+		*tlb = true;
 	}
 	*pa = a;
 	return a + 4 <= jit->board.ramSize || a >= jit->board.romBase;
@@ -100,6 +173,8 @@ static uint32_t codeWord(const struct Jit* jit, uint32_t pa) {
 static void clearXlate(struct Jit* jit) {
 	memset(jit->loadXlate, 0, sizeof(jit->loadXlate));
 	memset(jit->storeXlate, 0, sizeof(jit->storeXlate));
+	memset(jit->loadTlb, 0, sizeof(jit->loadTlb));
+	memset(jit->storeTlb, 0, sizeof(jit->storeTlb));
 }
 
 // ---- Blocks
@@ -295,7 +370,7 @@ static void registerBlock(struct Jit* jit, struct Block* block) {
 
 // A block from pc on, at physical address pa: instructions up to a branch, the end of the 4 KB page
 // (the exact CPU translates its fetch again in the next), or MAX_BLOCK_INSTS.
-static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t pa) {
+static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t pa, bool tlb) {
 	struct Inst insts[MAX_BLOCK_INSTS];
 	int count = 0;
 	bool const ram = pa < jit->board.romBase;
@@ -324,6 +399,7 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 	block->end = at;
 	block->pa = pa;
 	block->ram = ram;
+	block->tlb = tlb;
 	block->count = count;
 	block->valid = true;
 	if (!backendCompile(jit, block, insts, count)) {
@@ -337,12 +413,17 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 	return block;
 }
 
-static struct Block* getBlock(struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t pa) {
+// The block for pc, made under the translation the fetch has now: one made under another (a page
+// mapped elsewhere since) is taken away.
+static struct Block* getBlock(struct Jit* jit, uint32_t pc, uint32_t msr, uint32_t pa, bool tlb) {
 	struct Block* block = findBlock(jit, blockKey(pc, msr));
 	if (block && block->valid) {
-		return block;
+		if (block->pa == pa && block->tlb == tlb) {
+			return block;
+		}
+		removeBlock(jit, block);
 	}
-	return compileBlock(jit, pc, msr, pa);
+	return compileBlock(jit, pc, msr, pa, tlb);
 }
 
 static void linkExit(struct Jit* jit, struct Link* link, struct Block* target) {
@@ -372,6 +453,9 @@ static bool exactNext(const struct PPC* cpu) {
 static void stepInstruction(struct Jit* jit) {
 	++jit->stepped;
 	jit->board.step();
+	if (changesTlb(jit->cpu->op)) {
+		clearTlbXlate(jit);
+	}
 }
 
 void jitRunLoop(struct Jit* jit) {
@@ -395,7 +479,8 @@ void jitRunLoop(struct Jit* jit) {
 		}
 		uint32_t const pc = cpu->pc, msr = cpu->msr;
 		uint32_t pa;
-		if (jit->steps || jit->stepping || exactNext(cpu) || !fetchable(jit, pc, msr, &pa)) {
+		bool tlb;
+		if (jit->steps || jit->stepping || exactNext(cpu) || !fetchable(jit, pc, msr, &pa, &tlb)) {
 			if (jit->steps) {
 				--jit->steps;
 			}
@@ -404,9 +489,10 @@ void jitRunLoop(struct Jit* jit) {
 		}
 		uint32_t const key = blockKey(pc, msr);
 		struct LookupEntry* cached = &jit->lookup[lookupHash(key)];
-		void* entry = cached->key == key ? cached->entry : NULL;
+		// (With translation on, the block found is checked against the translation.)
+		void* entry = cached->key == key && !(msr & PPC_MSR_IR) ? cached->entry : NULL;
 		if (!entry) {
-			struct Block* block = getBlock(jit, pc, msr, pa);
+			struct Block* block = getBlock(jit, pc, msr, pa, tlb);
 			if (!block) {
 				stepInstruction(jit);
 				continue;
@@ -453,8 +539,9 @@ void jitRunLoop(struct Jit* jit) {
 		case EXIT_LINK: {
 			struct Link* link = jit->exitLink;
 			uint32_t tpa;
-			if (!jit->flushRequested && link->from->valid && fetchable(jit, next, cpu->msr, &tpa)) {
-				struct Block* target = getBlock(jit, next, cpu->msr, tpa);
+			bool ttlb;
+			if (!jit->flushRequested && link->from->valid && fetchable(jit, next, cpu->msr, &tpa, &ttlb)) {
+				struct Block* target = getBlock(jit, next, cpu->msr, tpa, ttlb);
 				if (target && !jit->flushRequested) {
 					linkExit(jit, link, target);
 				}
@@ -467,13 +554,26 @@ void jitRunLoop(struct Jit* jit) {
 
 // ---- Helpers called from compiled code
 
-uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint32_t value) {
+uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint64_t value) {
 	struct PPC* cpu = jit->cpu;
 	uint64_t const invalidations = jit->invalidations;
-	uint32_t v = value;
+	uint64_t v = value;
 	++jit->slowAccesses;
-	if (jit->board.access(kind, address, &v)) {
-		return UINT64_C(1) << 32;
+	if (debug.stats) {
+		uint32_t a = address;
+		if (cpu->msr & PPC_MSR_LE) {
+			++debug.slowLe;
+		} else if ((cpu->msr & PPC_MSR_DR) && !batTranslate(cpu->dbat, address, cpu->msr, kind >= MEM_STORE32, false, &a)) {
+			++debug.slowTlb;
+		} else if (a < jit->board.ramSize || a >= jit->board.romBase) {
+			++debug.slowMemory;
+		} else {
+			++debug.slowDevice;
+		}
+	}
+	jit->accessFault = jit->board.access(kind, address, &v);
+	if (jit->accessFault) {
+		return 0;
 	}
 	// A data BAT's translation is kept for compiled code to make itself next time.
 	uint32_t pa;
@@ -482,6 +582,15 @@ uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint32_t val
 		struct DataXlate* x = &(store ? jit->storeXlate : jit->loadXlate)[(address >> 17) & (DATA_XLATE_SIZE - 1)];
 		x->tag = (address & 0xfffe0000) | (cpu->msr >> 13 & 2) | 1;
 		x->delta = pa - address;
+	} else if ((cpu->msr & (PPC_MSR_DR | PPC_MSR_LE)) == PPC_MSR_DR) {
+		unsigned way;
+		if (tlbTranslate(cpu, address, store ? XLATE_STORE : XLATE_LOAD, false, &pa, &way)) {
+			struct TlbXlate* x = &(store ? jit->storeTlb : jit->loadTlb)[(address >> 12) & (DATA_XLATE_SIZE - 1)];
+			x->tag = (address & 0xfffff000) | (cpu->msr >> 13 & 2) | 1;
+			x->delta = (pa & 0xfffff000) - (address & 0xfffff000);
+			x->lruOffset = (uint32_t) offsetof(struct PPC, dtlbLru) + (address >> 12 & 31);
+			x->lruValue = way ^ 1;
+		}
 	}
 	// An interrupt the access raised is taken before the next instruction, and code it wrote over
 	// is compiled again.
@@ -491,12 +600,35 @@ uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint32_t val
 	return v;
 }
 
+// A block fetched through the TLB, entered where the exact CPU's fetch has another page (or none):
+// its fetch's translation of pc (ppc_fetch's), nonzero where that would take an exception (the
+// exact CPU then fetches it itself).
+int jitFetchPage(struct Jit* jit, uint32_t pc) {
+	struct PPC* cpu = jit->cpu;
+	uint32_t pa;
+	if (!tlbTranslate(cpu, pc, XLATE_FETCH, true, &pa, NULL)) {
+		return 1;
+	}
+	cpu->fetchPageEa = pc & ~0xfffu;
+	cpu->fetchPagePa = pa & ~0xfffu;
+	cpu->fetchValid = true;
+	return 0;
+}
+
 int jitHelperExecute(struct Jit* jit) {
 	struct PPC* cpu = jit->cpu;
 	uint32_t const pc = cpu->pc, msr = cpu->msr;
 	uint64_t const decZero = cpu->decZero, invalidations = jit->invalidations;
 	++jit->executes;
 	bool const exception = jit->board.step();
+	if (changesTlb(cpu->op)) {
+		clearTlbXlate(jit);
+	}
+	if (debug.stats) {
+		uint32_t const op = cpu->op, primary = op >> 26;
+		++debug.executed[primary][primary == 31 || primary == 19 || primary == 63 ? op >> 1 & 0x3ff :
+			primary == 59 ? op >> 1 & 31 : 0];
+	}
 	if (memcmp(cpu->dbat, jit->dbat, sizeof(jit->dbat))) {
 		memcpy(jit->dbat, cpu->dbat, sizeof(jit->dbat));
 		clearXlate(jit);
@@ -525,6 +657,27 @@ void jitPrintStats(struct Jit* jit) {
 		(unsigned long long) jit->exits[0], (unsigned long long) jit->exits[1], (unsigned long long) jit->exits[2],
 		(unsigned long long) jit->exits[3], (unsigned long long) jit->exits[4],
 		(size_t) (jit->codeNext - jit->codeStart) / 1024);
+	fprintf(stderr, "  slow accesses: little-endian %llu, TLB %llu, RAM or ROM %llu, devices %llu\n",
+		(unsigned long long) debug.slowLe, (unsigned long long) debug.slowTlb,
+		(unsigned long long) debug.slowMemory, (unsigned long long) debug.slowDevice);
+	for (int n = 0; n < 12; ++n) {
+		uint64_t best = 0;
+		int bp = 0, bx = 0;
+		for (int p = 0; p < 64; ++p) {
+			for (int x = 0; x < 1024; ++x) {
+				if (debug.executed[p][x] > best) {
+					best = debug.executed[p][x];
+					bp = p;
+					bx = x;
+				}
+			}
+		}
+		if (!best) {
+			break;
+		}
+		fprintf(stderr, "  executed %d/%d: %llu\n", bp, bx, (unsigned long long) best);
+		debug.executed[bp][bx] = 0;
+	}
 }
 
 struct Jit* jitInit(const struct PpcBoard* board) {

@@ -274,7 +274,7 @@ static bool jitStep(void) {
 	return false;
 }
 
-static bool jitAccess(int kind, uint32_t ea, uint32_t* value) {
+static bool jitAccess(int kind, uint32_t ea, uint64_t* value) {
 	if (setjmp(ppc_jmp)) {
 		ppc.insn++;
 		ppc.cycles++;
@@ -286,17 +286,18 @@ static bool jitAccess(int kind, uint32_t ea, uint32_t* value) {
 	case MEM_LOAD16: *value = ppc_read16(ea); break;
 	case MEM_LOADS16: *value = (uint32_t) (int32_t) (int16_t) ppc_read16(ea); break;
 	case MEM_LOAD8: *value = ppc_read8(ea); break;
-	case MEM_STORE32: ppc_write32(ea, *value); break;
-	case MEM_STORE16: ppc_write16(ea, *value); break;
-	default: ppc_write8(ea, *value); break;
+	case MEM_LOAD64: *value = ppc_read64(ea); break;
+	case MEM_STORE32: ppc_write32(ea, (uint32_t) *value); break;
+	case MEM_STORE16: ppc_write16(ea, (uint32_t) *value); break;
+	case MEM_STORE64: ppc_write64(ea, *value); break;
+	default: ppc_write8(ea, (uint32_t) *value); break;
 	}
 	return false;
 }
 
-// ARQMDL_PPC_JIT in the environment: 0 for no recompiler, 1 for it in every mode (Exact too, where it
-// does just what the exact CPU does), as ARQMDL_JIT for Model 2's i960; otherwise it runs in the
-// Balanced and Fast modes.
-static bool batched;
+// The recompiler does just what the exact CPU does (its runs, pictures, sound and end states are the
+// interpreter's on every set), so it runs in every mode; ARQMDL_PPC_JIT=0 in the environment turns it
+// off.
 static uint64_t jitFrames;
 
 static void jitStop(void) {
@@ -310,8 +311,7 @@ static void jitStop(void) {
 static void jitStart(void) {
 	jitStop();
 	const char* env = getenv("ARQMDL_PPC_JIT");
-	int const wanted = !env ? -1 : !strcmp(env, "0") ? 0 : !strcmp(env, "1") ? 1 : -1;
-	if (wanted == 0 || (wanted < 0 && !batched)) {
+	if (env && !strcmp(env, "0")) {
 		return;
 	}
 	m3Jit = jitInit(&(struct PpcBoard) {
@@ -328,19 +328,6 @@ static void jitStart(void) {
 	jitPages = m3Jit ? jitCodePages(m3Jit) : NULL;
 }
 #endif
-
-void model3SetBatched(bool on) {
-#ifdef ARQMDL_PPC_JIT
-	if (batched != on) {
-		batched = on;
-		if (model3Active) {
-			jitStart();
-		}
-	}
-#else
-	(void) on;
-#endif
-}
 
 void model3Unload(void) {
 #ifdef ARQMDL_PPC_JIT
@@ -402,8 +389,9 @@ static void stateLogLine(uint32_t pc) {
 		stateLog = NULL;
 		return;
 	}
-	fprintf(stateLog, "%u %08X %08X %08X %08X %08X %08X %u %08X\n", ppc.insn, pc, ppc.msr, ppc.cr, ppc.xer,
-		ppc.lr, ppc.ctr, ppc.crInsn, fnv(ppc.gpr, sizeof(ppc.gpr), 2166136261u));
+	fprintf(stateLog, "%u %08X %08X %08X %08X %08X %08X %u %08X %08X %08X\n", ppc.insn, pc, ppc.msr, ppc.cr,
+		ppc.xer, ppc.lr, ppc.ctr, ppc.crInsn, fnv(ppc.gpr, sizeof(ppc.gpr), 2166136261u),
+		fnv(ppc.fpr, sizeof(ppc.fpr), 2166136261u), ppc.fpscr);
 }
 
 static void traceStep(void) {
@@ -1651,7 +1639,9 @@ void model3Power(void) {
 		}
 	}
 	ee93c46Power(&m3.eeprom, eeprom, eeprom ? sizeof(eepromDefaults[0].cells) : 0);
-	time_t const t = time(NULL);
+	// ARQMDL_TIME=<seconds since 1970>: the clock's time at power-on, for runs that must repeat.
+	const char* fixedTime = getenv("ARQMDL_TIME");
+	time_t const t = fixedTime ? (time_t) strtoll(fixedTime, NULL, 10) : time(NULL);
 	struct tm local;
 #if defined(_WIN32)
 	localtime_s(&local, &t);

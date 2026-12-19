@@ -33,14 +33,21 @@ enum InstKind {
 	// bclr and bcctr: a branch to LR or CTR.
 	I_BCLR,
 	I_BCCTR,
+	// Floating-point loads and stores (lfs, lfd, stfs, stfd, their u and x forms, stfiwx), which
+	// leave to the exact CPU where MSR[FP] is clear, the address is misaligned (or a double's is
+	// not on 8 bytes), or stfs's value would denormalize.
+	I_FMEM,
+	// fmr, fneg, fabs and fnabs without Rc.
+	I_FMOVE,
 	// Instructions that do nothing here but take a cycle: sync, eieio and the cache hints.
 	I_NOP,
 	// isync: the fetch is translated afresh.
 	I_ISYNC,
 	// Everything else, run by the exact CPU as an instruction of its own within compiled code: the
 	// MSR, segment, BAT and TLB instructions, the SPRs other than LR, CTR and XER, mftb, sc, rfi,
-	// traps, divides, the overflow-setting (OE) forms, loads and stores of several registers or
-	// byte-reversed, lwarx and stwcx., dcbz, icbi, floating point, and illegal instructions.
+	// traps, divides, the overflow-setting (OE) forms, loads and stores of several registers,
+	// lwarx and stwcx., dcbz, icbi, floating-point arithmetic, compares and FPSCR
+	// instructions, and illegal instructions.
 	I_EXECUTE,
 };
 
@@ -54,6 +61,7 @@ enum AluOp {
 	ALU_RLWINM, ALU_RLWIMI, ALU_RLWNM,
 };
 
+enum FmoveOp { FMOVE_FMR, FMOVE_FNEG, FMOVE_FABS, FMOVE_FNABS };
 enum SprOp { SPR_MFLR, SPR_MFCTR, SPR_MFXER, SPR_MTLR, SPR_MTCTR, SPR_MTXER, SPR_MFCR, SPR_MTCRF };
 
 // One decoded instruction. Each kind uses the fields in its group and leaves the rest alone.
@@ -69,7 +77,7 @@ struct Inst {
 	bool fold;
 	// I_BC: the cycle a taken-or-not branch to itself costs at least (the exact CPU's "target == pc").
 	bool selfTarget;
-	// ALU: enum AluOp; SPR: enum SprOp; CR: the CR instruction's extended opcode over 32 (0: mcrf).
+	// ALU: enum AluOp; SPR: enum SprOp; FMOVE: enum FmoveOp; CR: the CR instruction's extended opcode over 32 (0: mcrf).
 	uint8_t op;
 	// Register fields: rD (or rS), rA, rB; for the CR instructions crbD, crbA, crbB.
 	uint8_t rd;
@@ -91,6 +99,9 @@ struct Inst {
 	bool signExtend;
 	bool update;
 	bool indexed;
+	// FMEM: a single's conversion (lfs, stfs; not stfiwx). MEM: byte-reversed (lwbrx and the rest).
+	bool single;
+	bool reverse;
 	// Branches: BO and BI, the target of a direct one, and LK (LR set to the next address).
 	uint8_t bo;
 	uint8_t bi;

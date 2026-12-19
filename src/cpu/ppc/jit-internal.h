@@ -18,6 +18,7 @@
 #define backendPatchJump ppcBackendPatchJump
 #define backendReset ppcBackendReset
 #define jitSlowAccess ppcJitSlowAccess
+#define jitFetchPage ppcJitFetchPage
 #define jitHelperExecute ppcJitHelperExecute
 #define jitNameCode ppcJitNameCode
 #define jitNameBlock ppcJitNameBlock
@@ -99,6 +100,9 @@ struct Block {
 	uint32_t pa;
 	// From the RAM (its words are in the code map) or the ROM
 	bool ram;
+	// Fetched through the TLB's translation of its page (not untranslated or through a BAT): its
+	// entry checks that the exact CPU's fetch still has that page translated.
+	bool tlb;
 	// Cleared once the code it was compiled from has changed; then nothing links or dispatches to it.
 	bool valid;
 	int count;
@@ -112,6 +116,13 @@ struct Block {
 
 // A data BAT translation compiled code makes itself: the effective address's 128 KB block with
 // MSR[PR] in bit 1 and valid in bit 0, and what to add to make the physical address.
+struct TlbXlate {
+	uint32_t tag;
+	uint32_t delta;
+	uint32_t lruOffset;  // of the set's dtlbLru byte in struct PPC
+	uint32_t lruValue;
+};
+
 struct DataXlate {
 	uint32_t tag;
 	uint32_t delta;
@@ -120,6 +131,8 @@ struct DataXlate {
 struct Jit {
 	// What compiled code reads and writes, first (the backends address it from the struct's address).
 	int32_t exitReason;
+	// Set by jitSlowAccess when the access took an exception.
+	uint8_t accessFault;
 	uint32_t exitPc;
 	struct Link* exitLink;
 	void* hostStack;
@@ -132,6 +145,10 @@ struct Jit {
 	uint64_t baseCycles;
 	struct DataXlate loadXlate[DATA_XLATE_SIZE];
 	struct DataXlate storeXlate[DATA_XLATE_SIZE];
+	// Pages of 4 KB the TLB translated for a load or store the slow path made, tagged as the BATs'
+	// (with MSR[PR]); a hit sets the TLB's order of use as the exact CPU's hit does.
+	struct TlbXlate loadTlb[DATA_XLATE_SIZE];
+	struct TlbXlate storeTlb[DATA_XLATE_SIZE];
 	uint8_t codePages[256];
 	bool jitRunning;
 
@@ -182,6 +199,9 @@ struct Jit {
 
 static inline int accessSize(int kind) {
 	switch (kind) {
+	case MEM_LOAD64:
+	case MEM_STORE64:
+		return 8;
 	case MEM_LOAD32:
 	case MEM_STORE32:
 		return 4;
@@ -198,7 +218,8 @@ void jitNameCode(const void* start, const void* end, const char* name);
 void jitNameBlock(const struct Block*, const void* end);
 // A load or store compiled code couldn't make inline, at an effective address, the instruction's state
 // already in the CPU's: the value loaded, or JIT_EXACT when it took an exception.
-uint64_t jitSlowAccess(struct Jit*, int kind, uint32_t address, uint32_t value);
+uint64_t jitSlowAccess(struct Jit*, int kind, uint32_t address, uint64_t value);
+int jitFetchPage(struct Jit*, uint32_t pc);
 
 // Backend
 bool backendInit(struct Jit*);

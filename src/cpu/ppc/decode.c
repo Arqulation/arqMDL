@@ -31,6 +31,17 @@ static void mem(struct Inst* in, int size, bool load, bool signExtend, bool upda
 	in->cost = 1;
 }
 
+// size 4 with single for lfs and stfs, 8 for lfd and stfd, 4 alone for stfiwx.
+static void fmem(struct Inst* in, int size, bool single, bool load, bool update, bool indexed) {
+	in->kind = I_FMEM;
+	in->size = (uint8_t) size;
+	in->single = single;
+	in->load = load;
+	in->update = update;
+	in->indexed = indexed;
+	in->cost = 1;
+}
+
 // The PEM's MASK(mb, me), as ppc.inc's ppc_mask.
 static uint32_t maskOf(unsigned mb, unsigned me) {
 	uint32_t const m = (0xffffffffu >> mb) ^ (me == 31 ? 0 : 0xffffffffu >> (me + 1));
@@ -97,6 +108,20 @@ static void decode31(struct Inst* in) {
 	case 247: mem(in, 1, false, false, true, true); return;   // stbux
 	case 407: mem(in, 2, false, false, false, true); return;  // sthx
 	case 439: mem(in, 2, false, false, true, true); return;   // sthux
+
+	case 534: mem(in, 4, true, false, false, true); in->reverse = true; return;   // lwbrx
+	case 790: mem(in, 2, true, false, false, true); in->reverse = true; return;   // lhbrx
+	case 662: mem(in, 4, false, false, false, true); in->reverse = true; return;  // stwbrx
+	case 918: mem(in, 2, false, false, false, true); in->reverse = true; return;  // sthbrx
+	case 535: fmem(in, 4, true, true, false, true); return;   // lfsx
+	case 567: fmem(in, 4, true, true, true, true); return;    // lfsux
+	case 599: fmem(in, 8, false, true, false, true); return;  // lfdx
+	case 631: fmem(in, 8, false, true, true, true); return;   // lfdux
+	case 663: fmem(in, 4, true, false, false, true); return;  // stfsx
+	case 695: fmem(in, 4, true, false, true, true); return;   // stfsux
+	case 727: fmem(in, 8, false, false, false, true); return; // stfdx
+	case 759: fmem(in, 8, false, false, true, true); return;  // stfdux
+	case 983: fmem(in, 4, false, false, false, true); return; // stfiwx
 
 	case 54: case 86: case 246: case 278:                     // dcbst, dcbf, dcbtst, dcbt
 	case 598: case 854:                                       // sync, eieio
@@ -235,6 +260,25 @@ void decodeInst(struct Inst* in, uint32_t address, uint32_t opcode) {
 	case 43: mem(in, 2, true, true, true, false); break;
 	case 44: mem(in, 2, false, false, false, false); break;
 	case 45: mem(in, 2, false, false, true, false); break;
+	case 48: fmem(in, 4, true, true, false, false); break;    // lfs
+	case 49: fmem(in, 4, true, true, true, false); break;     // lfsu
+	case 50: fmem(in, 8, false, true, false, false); break;   // lfd
+	case 51: fmem(in, 8, false, true, true, false); break;    // lfdu
+	case 52: fmem(in, 4, true, false, false, false); break;   // stfs
+	case 53: fmem(in, 4, true, false, true, false); break;    // stfsu
+	case 54: fmem(in, 8, false, false, false, false); break;  // stfd
+	case 55: fmem(in, 8, false, false, true, false); break;   // stfdu
+	case 63:
+		switch (opcode & 0x7ff) {
+		case 40 << 1: in->op = FMOVE_FNEG; break;
+		case 72 << 1: in->op = FMOVE_FMR; break;
+		case 136 << 1: in->op = FMOVE_FNABS; break;
+		case 264 << 1: in->op = FMOVE_FABS; break;
+		default: execute(in); return;
+		}
+		in->kind = I_FMOVE;
+		in->cost = 1;
+		return;
 	default: execute(in); return;
 	}
 	in->imm = simm;

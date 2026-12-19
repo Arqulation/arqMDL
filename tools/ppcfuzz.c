@@ -628,7 +628,7 @@ static bool fuzzStep(void) {
 	return false;
 }
 
-static bool fuzzAccess(int kind, uint32_t ea, uint32_t* value) {
+static bool fuzzAccess(int kind, uint32_t ea, uint64_t* value) {
 	if (setjmp(ppc_jmp)) {
 		ppc.insn++;
 		ppc.cycles++;
@@ -641,9 +641,11 @@ static bool fuzzAccess(int kind, uint32_t ea, uint32_t* value) {
 	case MEM_LOAD16: *value = ppc_read16(ea); break;
 	case MEM_LOADS16: *value = (uint32_t) (int32_t) (int16_t) ppc_read16(ea); break;
 	case MEM_LOAD8: *value = ppc_read8(ea); break;
-	case MEM_STORE32: ppc_write32(ea, *value); break;
-	case MEM_STORE16: ppc_write16(ea, *value); break;
-	default: ppc_write8(ea, *value); break;
+	case MEM_LOAD64: *value = ppc_read64(ea); break;
+	case MEM_STORE32: ppc_write32(ea, (uint32_t) *value); break;
+	case MEM_STORE16: ppc_write16(ea, (uint32_t) *value); break;
+	case MEM_STORE64: ppc_write64(ea, *value); break;
+	default: ppc_write8(ea, (uint32_t) *value); break;
 	}
 	return false;
 }
