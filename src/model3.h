@@ -73,5 +73,7 @@ struct Model3Counts {
 	uint64_t commAccesses;     // the comm board's (its 68000 isn't run)
 };
 extern struct Model3Counts model3Counts;
+// How often the PowerPC caught the sound board's thread up (model3SetDrawing).
+extern uint64_t model3SoundSyncs;
 
 #endif

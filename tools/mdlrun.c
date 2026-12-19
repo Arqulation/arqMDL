@@ -519,6 +519,9 @@ int main(int argc, char** argv) {
 				(unsigned long long) m->dmaWords, (unsigned long long) model3Real3dTriangles, (unsigned long long) m->scsiUnknown, m->scsiUnknownAt,
 				(unsigned long long) m->uartBytes, (unsigned long long) model2sndInstructions,
 				(unsigned long long) m->commAccesses);
+			if (model3SoundSyncs) {
+				printf("Sound board thread: caught up %llu times\n", (unsigned long long) model3SoundSyncs);
+			}
 		}
 		const struct Model1Counts* c = &model1Counts;
 		if (!model2Active && !model3Active) {

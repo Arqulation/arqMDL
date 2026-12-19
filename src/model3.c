@@ -20,10 +20,14 @@
 #include "lsi53c810.h"
 #include "rtc72421.h"
 #include "inline.h"
+#include "mdlthread.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+static void soundSync(void);
 
 bool model3Active;
 struct Model3Counts model3Counts;
@@ -401,6 +405,7 @@ static void jitStart(void) {
 static void pcProfileWrite(void);
 
 void model3Unload(void) {
+	soundSync();
 	model3Real3dWait();
 	pcProfileWrite();
 #ifdef ARQMDL_PPC_JIT
@@ -1214,6 +1219,7 @@ static void uartReady(int state) {
 }
 
 static void soundWrite(unsigned offset, uint8_t data) {
+	soundSync();
 	switch (offset) {
 	case 0:
 		setIrq(0x40, false);
@@ -1401,6 +1407,7 @@ static uint64_t ioRead64(uint32_t a, uint64_t mask) {
 		}
 		if (s >= 0xf0080000 && s < 0xf0090000) {
 			// the 8251: its data at the first byte, its status at the rest
+			soundSync();
 			uint64_t r = 0;
 			for (int i = 0; i < 8; i++) {
 				if ((mask >> (56 - 8 * i)) & 0xff) {
@@ -1712,6 +1719,50 @@ static void runEdges(void) {
 	}
 }
 
+// ---- The sound board on a thread of its own
+//
+// A line's edges (runEdges) may run on MDL_THREAD_SOUND, behind the PowerPC, in batches. They touch
+// nothing the PowerPC does but the 8251 (the boards on the far side of the link, the 8251's clocks and the
+// edges' count), so the PowerPC catches them up before it reads or writes the 8251, as does the frame's
+// end (for the sound) and anything that saves, loads or resets the board. The order of everything is then
+// the one the board has without the thread.
+enum { SOUND_BATCH = 8 };
+static bool soundThreaded;
+static uint32_t soundQueued;  // lines whose edges haven't been handed over or run
+static uint32_t soundJobLines;
+uint64_t model3SoundSyncs;
+
+static void soundJob(void) {
+	for (uint32_t i = soundJobLines; i; i--) {
+		runEdges();
+	}
+}
+
+static void soundLine(void) {
+	if (!soundThreaded) {
+		runEdges();
+		return;
+	}
+	soundQueued++;
+	if (soundQueued >= SOUND_BATCH && mdlThreadIdle(MDL_THREAD_SOUND)) {
+		soundJobLines = soundQueued;
+		soundQueued = 0;
+		mdlThreadRun(MDL_THREAD_SOUND, soundJob);
+	}
+}
+
+// Every line's edges run: the sound boards and the 8251 are this thread's again.
+static void soundSync(void) {
+	if (!soundThreaded) {
+		return;
+	}
+	model3SoundSyncs++;
+	mdlThreadWait(MDL_THREAD_SOUND);
+	for (; soundQueued; soundQueued--) {
+		runEdges();
+	}
+}
+
 // MAME's scan_timer_tick: at the vertical blank's line its interrupt, at every other line the two the
 // games time themselves by.
 static void scanTick(uint32_t line) {
@@ -1754,6 +1805,14 @@ static void composeNow(void) {
 
 void model3SetDrawing(bool thread) {
 	composeNow();
+	soundSync();
+	// The sound board's thread wants a third core (the main one and the drawing thread's).
+	if (thread && sysconf(_SC_NPROCESSORS_ONLN) >= 3) {
+		soundThreaded = mdlThreadStart(MDL_THREAD_SOUND);
+	} else {
+		mdlThreadStop(MDL_THREAD_SOUND);
+		soundThreaded = false;
+	}
 	drawThreaded = model3Real3dThread(thread);
 	frameEnd = drawThreaded ? (M3_VBLANK_LINE + M3_DRAW_LINES) % M3_LINES : 0;
 }
@@ -1780,10 +1839,11 @@ void model3RunFrame(void) {
 		m3.firstLine = false;
 		uint64_t const end = m3.lineStart + lineCycles;
 		runTo(end);
-		runEdges();
+		soundLine();
 		m3.lineStart = end;
 		m3.line = (m3.line + 1) % M3_LINES;
 	} while (m3.line != frameEnd);
+	soundSync();
 	composeNow();
 	model3Counts.instructions = ppc.insn;
 	model3Counts.pc = ppc.pc;
@@ -1843,6 +1903,7 @@ static const struct {
 static const uint32_t mechSets[] = {0x20dedfd9, 0xcf3bdc5e, 0x9232e1df};
 
 void model3Power(void) {
+	soundSync();
 	model3Real3dWait();
 	composePending = false;
 	const struct MdlSet* set = mdlGame.set;
@@ -1947,6 +2008,7 @@ size_t model3StateSize(void) {
 }
 
 void model3StateSave(void* data) {
+	soundSync();
 	composeNow();
 	model3Real3dWait();
 	uint8_t* p = data;
@@ -1980,6 +2042,7 @@ bool model3StateLoad(const void* data, size_t size) {
 	if (memcmp(sizes, want, sizeof(sizes)) != 0) {
 		return false;
 	}
+	soundSync();
 	model3Real3dWait();
 	composePending = false;
 	memcpy(&m3, p, sizeof(m3));
