@@ -213,8 +213,27 @@ static inline uint32_t vrom16(uint32_t i) {
 	return v && 2 * k + 1 < size ? (uint32_t) (v[2 * k] | v[2 * k + 1] << 8) : 0;  // (past the end: 0)
 }
 
+// A word's two halves are four bytes in a row of one region, the high half's first (vromStart is even,
+// so both halves are in it, and in the same group of eight), read at once where all four are there.
 static inline uint32_t vromWord(uint32_t w) {
-	return vrom16(2 * w) | vrom16(2 * w + 1) << 16;
+	uint32_t const i = 2 * w;
+	if (i >= vromStart && i < 0x2000000) {
+		uint32_t const r = i - vromStart, x = r & 15;
+		uint32_t const k = ((r >> 4) << 3) + (x & 7);  // the high half's
+		const uint8_t* const v = x < 8 ? vrom1 : vrom2;
+		uint32_t const size = x < 8 ? vrom1Size : vrom2Size;
+		if (v && 2 * k + 3 < size) {
+			uint32_t u;
+			memcpy(&u, v + 2 * k, 4);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+			return u >> 16 | u << 16;
+#else
+			u = __builtin_bswap32(u);
+			return u >> 16 | u << 16;
+#endif
+		}
+	}
+	return vrom16(i) | vrom16(i + 1) << 16;
 }
 
 // ---- Textures (MAME's write_texture16, write_texture8, real3d_upload_texture)
@@ -703,6 +722,10 @@ static inline float lightDot(float nx, float ny, float nz, Matrix transform) {
 	return (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
 }
 
+// A vertex's normal from its signed bytes (each over 127), and a fixed-shaded one's light (twice it plus
+// 1, over 255): worked out once, at power-on, for every byte.
+static float normal[256], shade[256];
+
 static void drawModel(uint32_t addr) {
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
@@ -766,10 +789,10 @@ static void drawModel(uint32_t addr) {
 			vertex[vi].z = (float) ((int32_t) zw >> 8) * fraction;
 			vertex[vi].u = (float) (uint16_t) (uv >> 16);
 			vertex[vi].v = (float) (uint16_t) uv;
-			vertex[vi].nx = (float) (int8_t) xw / 127.0f;
-			vertex[vi].ny = (float) (int8_t) yw / 127.0f;
-			vertex[vi].nz = (float) (int8_t) zw / 127.0f;
-			vertex[vi].shade = ((2.0f * (float) (int8_t) xw) + 1.0f) / 255.0f;
+			vertex[vi].nx = normal[(uint8_t) xw];
+			vertex[vi].ny = normal[(uint8_t) yw];
+			vertex[vi].nz = normal[(uint8_t) zw];
+			vertex[vi].shade = shade[(uint8_t) xw];
 		}
 		memcpy(prev, vertex, sizeof(prev));
 
@@ -1506,6 +1529,10 @@ void model3Real3dRedraw(struct M3Real3D* r) {
 
 void model3Real3dPower(int boardStep) {
 	model3Real3dWait();
+	for (int b = 0; b < 256; b++) {
+		normal[b] = (float) (int8_t) b / 127.0f;
+		shade[b] = ((2.0f * (float) (int8_t) b) + 1.0f) / 255.0f;
+	}
 	step = boardStep;
 	model3Real3dTriangles = 0;
 	listNew = anyList = false;
