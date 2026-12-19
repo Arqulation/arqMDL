@@ -1192,6 +1192,63 @@ static bool timeRead(struct Jit* jit, uint32_t op) {
 	return true;
 }
 
+// ---- Countdown loops (jitCountdownForm)
+
+int jitCountdownForm(const struct Inst* insts, int count, uint32_t pc) {
+	if (count == 2 && insts[0].address == pc && insts[0].opcode >> 26 == 13 &&
+		(insts[0].opcode & 0xffff) == 0xffff && (insts[0].opcode >> 21 & 31) == (insts[0].opcode >> 16 & 31) &&
+		(insts[1].opcode == 0x4082fffc || insts[1].opcode == 0x40a2fffc)) {
+		// addic. rA,rA,-1; bne (BO 4 or 5: CR0[EQ] clear, the CTR left alone) back to it
+		return COUNTDOWN_ADDIC | (int) (insts[0].opcode >> 21 & 31);
+	}
+	if (count == 1 && insts[0].address == pc && (insts[0].opcode == 0x42000000 || insts[0].opcode == 0x42200000)) {
+		// bdnz to itself (BO 16 or 17)
+		return COUNTDOWN_BDNZ;
+	}
+	return -1;
+}
+
+// The times round of a countdown loop whose start is sure to come before the run's end are those
+// the block's check lets start: it lets one start while the cycles before the end (m, from the
+// counter compiled code keeps) are more than the costs before the block's last instruction (1 for
+// addic.; 0 for bdnz). A time round is the exact CPU's 2 cycles and instructions for addic. (1) and
+// bne (1: folded, but CR0 was written by the instruction before), or 1 for bdnz (1: BO 16). The
+// count is left at 1 or more, so the loop's last times round (and its CA, from a count that isn't 0)
+// are compiled code's.
+void jitCountdown(struct Jit* jit, uint32_t form) {
+	struct PPC* cpu = jit->cpu;
+	if (jit->board.trace) {
+		return;
+	}
+	int64_t const m = -(int64_t) (jit->baseIcount - cpu->icount - jit->runEnd);
+	uint32_t const per = form & COUNTDOWN_ADDIC ? 2 : 1;
+	uint32_t* const count = form & COUNTDOWN_ADDIC ? &cpu->gpr[form & 31] : &cpu->ctr;
+	if (*count < 3 || m < (int64_t) per + 2) {
+		return;
+	}
+	// rounds j = 0 .. k-1 start at m - per * j left, each more than the cost before the last
+	int64_t k = form & COUNTDOWN_ADDIC ? (m - 2) / 2 : m - 1;
+	if (k > (int64_t) *count - 1) {
+		k = (int64_t) *count - 1;
+	}
+	if (k <= 0) {
+		return;
+	}
+	uint32_t const left = *count - (uint32_t) k;
+	*count = left;
+	cpu->insn += (uint32_t) (per * (uint64_t) k);
+	cpu->cycles += per * (uint64_t) k;
+	cpu->icount -= (int32_t) (per * (uint64_t) k);
+	if (form & COUNTDOWN_ADDIC) {
+		// the last addic.'s: a carry out (its count wasn't 0), and CR0 from what it left
+		cpu->xer |= PPC_XER_CA;
+		uint32_t const f = (int32_t) left < 0 ? 8 : 4;
+		cpu->cr = (cpu->cr & 0x0fffffff) | (f | cpu->xer >> 31) << 28;
+		cpu->crInsn = cpu->insn - 2;
+	}
+	jit->countdownRounds += (uint64_t) k;
+}
+
 int jitHelperExecute(struct Jit* jit, uint32_t op) {
 	struct PPC* cpu = jit->cpu;
 	if (timeRead(jit, op)) {
@@ -1286,6 +1343,7 @@ void jitPrintStats(struct Jit* jit) {
 	fprintf(stderr, "  slow accesses direct %llu, misaligned %llu, other %llu\n", (unsigned long long) debug.direct,
 		(unsigned long long) debug.misaligned, (unsigned long long) debug.indirect);
 	fprintf(stderr, "  time reads made directly: %llu\n", (unsigned long long) jit->timeReads);
+	fprintf(stderr, "  countdown loops' times round made at once: %llu\n", (unsigned long long) jit->countdownRounds);
 	fprintf(stderr, "  idle loops: %llu head exits, %llu probes, %llu found, %llu skips, %llu cycles skipped\n",
 		(unsigned long long) jit->exits[EXIT_IDLE], (unsigned long long) jit->idleProbes,
 		(unsigned long long) jit->idleFound, (unsigned long long) jit->idleSkips,

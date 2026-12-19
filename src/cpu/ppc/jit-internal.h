@@ -24,6 +24,8 @@
 #define jitNameCode ppcJitNameCode
 #define jitNameBlock ppcJitNameBlock
 #define jitIsIdleHead ppcJitIsIdleHead
+#define jitCountdownForm ppcJitCountdownForm
+#define jitCountdown ppcJitCountdown
 
 enum {
 	MAX_BLOCK_INSTS = 64,
@@ -308,6 +310,7 @@ struct Jit {
 	uint64_t executes;
 	uint64_t slowAccesses;
 	uint64_t deviceAccesses;
+	uint64_t countdownRounds;
 };
 
 // Returned by a helper for compiled code to leave with the state as the exact CPU left it.
@@ -350,6 +353,16 @@ bool backendInit(struct Jit*);
 bool backendCompile(struct Jit*, struct Block*, struct Inst* insts, int count);
 void backendPatchJump(uint8_t* site, const void* target);
 void backendReset(struct Jit*);
+
+// A countdown loop: a block that is all of a waiting loop counting a register down to nothing, as
+// arqGBA's: "addic. rA,rA,-1" and "bne" back to it (COUNTDOWN_ADDIC, rA in the low bits), or "bdnz" to
+// itself (COUNTDOWN_BDNZ). jitCountdownForm gives a block's form (or -1); compiled code calls
+// jitCountdown at the block's start, after its check, with its counts in the state.
+enum { COUNTDOWN_ADDIC = 0x100, COUNTDOWN_BDNZ = 0x200 };
+int jitCountdownForm(const struct Inst* insts, int count, uint32_t pc);
+// Makes, in one go, the times round of the countdown loop (form) that would all start before the
+// run's end, short of its last, as the exact CPU makes them.
+void jitCountdown(struct Jit*, uint32_t form);
 
 // Runs the instruction at the CPU's pc (op, the word compiled there) on the exact CPU: 0 to go on
 // after it, else nonzero, to leave with the state as it is.

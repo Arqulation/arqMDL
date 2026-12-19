@@ -1320,6 +1320,16 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	if (jit->board.trace) {
 		aMovImm(e, 0, block->pc);
 		callAbs(e, jit->board.trace);
+	} else {
+		// A countdown loop makes the times round it surely has room for at once (jitCountdown).
+		int const form = jitCountdownForm(insts, count, block->pc);
+		if (form >= 0) {
+			aBl(e, syncRoutine);
+			aMovX(e, 0, R_JIT);
+			aMovImm(e, 1, (uint32_t) form);
+			callAbs(e, jitCountdown);
+			aBl(e, reloadRoutine);
+		}
 	}
 	bool ended = false;
 	for (int i = 0; i < count; ++i) {
