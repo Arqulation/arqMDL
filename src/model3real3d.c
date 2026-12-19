@@ -18,6 +18,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__ARM_NEON)
@@ -554,6 +555,7 @@ struct Tri {
 	// pixel's w, held to 0 to 1, of fogColor in place of the pixel's own
 	float fogStart, fogDensity, fogI;
 	uint32_t fogColor;
+	const struct Tex* tex;  // its texture decoded, before the drawing (texturesFor)
 };
 
 static struct {
@@ -700,6 +702,33 @@ static int clipAxis(struct ClipVertex* v, int n, int axis, int sign) {
 	return count;
 }
 
+// Whether clipAll is sure to leave nothing of a polygon: every corner in front of the near plane (the
+// first clipped, so exactly), or outside one side by a margin (1/10000 of its size) that the earlier
+// sides' clipping can't carry a corner back over by rounding (each new corner lies between two others,
+// off by a few units in the last place). NaNs are never outside.
+static bool surelyClipped(const struct ClipVertex* v, int n) {
+	bool behind = true;
+	for (int i = 0; i < n; i++) {
+		behind = behind && v[i].w < 0.000001f;
+	}
+	if (behind) {
+		return true;
+	}
+	for (int axis = 0; axis < 3; axis++) {
+		for (int sign = 0; sign < 2; sign++) {
+			bool out = true;
+			for (int i = 0; i < n && out; i++) {
+				float const a = sign ? axisOf(&v[i], axis) : -axisOf(&v[i], axis);
+				out = a - v[i].w > 0.0001f * (fabsf(a) + fabsf(v[i].w));
+			}
+			if (out) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static int clipAll(struct ClipVertex* v, int n) {
 	n = clipW(v, n);
 	for (int axis = 0; axis < 3; axis++) {
@@ -826,9 +855,6 @@ static void drawModel(uint32_t addr) {
 		}
 		int const transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
 
-		// a polygon lit by its own normal: the same at every vertex
-		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
-			lightDot(face[0], face[1], face[2], transform);
 		for (int i = 0; i < n; i++) {
 			float const vect[4] = {vertex[i].x, vertex[i].y, vertex[i].z, 1.0f};
 			float p[4];
@@ -837,6 +863,19 @@ static void drawModel(uint32_t addr) {
 			clip[i].y = p[1];
 			clip[i].z = p[2];
 			clip[i].w = p[3];
+		}
+		// A polygon the clipping would leave nothing of draws nothing: its lighting and the rest are skipped
+		// (after the one check below that ends the model)
+		if (surelyClipped(clip, n)) {
+			if ((header[6] & 0x400) && (((header[3] >> 3) & 7) >= 6 || (header[3] & 7) >= 6)) {
+				return;
+			}
+			continue;
+		}
+		// a polygon lit by its own normal: the same at every vertex
+		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
+			lightDot(face[0], face[1], face[2], transform);
+		for (int i = 0; i < n; i++) {
 			clip[i].p[0] = vertex[i].u * uvScale * 256.0f;  // (8 bits below the texel for the filter)
 			clip[i].p[1] = vertex[i].v * uvScale * 256.0f;
 			clip[i].p[3] = 0.0f;
@@ -1114,8 +1153,19 @@ static int32_t roundCoordinate(float value) {
 	return toInt(ipart) + (value - ipart > 0.5f ? 1 : 0);
 }
 
+// The rows a band draws: from its first, every step-th (all of them: 0 and 1). Each row of a triangle
+// is worked out from its y alone, so the bands draw what one would.
+struct Rows {
+	int32_t first, step;
+};
+
+static inline int32_t bandStart(int32_t y, const struct Rows* rows) {
+	int32_t const k = (y - rows->first) % rows->step;
+	return k == 0 ? y : y + rows->step - (k < 0 ? k + rows->step : k);
+}
+
 static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const struct RVtx* b, const struct RVtx* c,
-		SpanFn span, const struct TriData* d) {
+		SpanFn span, const struct TriData* d, const struct Rows* rows) {
 	const struct RVtx *v1 = a, *v2 = b, *v3 = c, *t;
 	if (v2->y < v1->y) {
 		t = v1, v1 = v2, v2 = t;
@@ -1153,7 +1203,7 @@ static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const str
 			pstart[i] = idet * (v1->p[i] * a02 + v2->p[i] * a12 + v3->p[i] * a22);
 		}
 	}
-	for (int32_t y = v1yclip; y < v3yclip; y++) {
+	for (int32_t y = bandStart(v1yclip, rows); y < v3yclip; y += rows->step) {
 		float const fully = (float) y + 0.5f;
 		float const startx = v1->x + (fully - v1->y) * dxdy13;
 		float const stopx = fully < v2->y ? v1->x + (fully - v1->y) * dxdy12 : v2->x + (fully - v2->y) * dxdy23;
@@ -1284,21 +1334,32 @@ static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, co
 	spanTex(fb, y, x0, x1, s, d, td, TEX_ALPHA);
 }
 
-static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
-	struct RVtx v[3];
-	const struct Tex* texture = NULL;
-	if (tri->param & TP_TEXTURE) {
-		uint32_t const t = tri->texture;
-		texture = getTexture(w.r, (t >> M3_TEX_PAGE) & 1, (t >> M3_TEX_X) & 63, (t >> M3_TEX_Y) & 31, (t >> M3_TEX_WIDTH) & 7,
-			(t >> M3_TEX_HEIGHT) & 7, (t >> M3_TEX_FORMAT) & 7);
-		if (!texture) {
-			return;
+// The triangles' textures decoded (and the triangles counted), before any is drawn, so that bands on
+// two threads only read them.
+static void texturesFor(struct Tri* t, int count) {
+	for (int i = 0; i < count; i++, t++) {
+		t->tex = NULL;
+		if (t->param & TP_TEXTURE) {
+			uint32_t const x = t->texture;
+			t->tex = getTexture(w.r, (x >> M3_TEX_PAGE) & 1, (x >> M3_TEX_X) & 63, (x >> M3_TEX_Y) & 31,
+				(x >> M3_TEX_WIDTH) & 7, (x >> M3_TEX_HEIGHT) & 7, (x >> M3_TEX_FORMAT) & 7);
+			if (!t->tex) {
+				continue;
+			}
 		}
+		model3Real3dTriangles++;
+	}
+}
+
+static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struct Rows* rows) {
+	struct RVtx v[3];
+	const struct Tex* const texture = tri->tex;
+	if ((tri->param & TP_TEXTURE) && !texture) {
+		return;
 	}
 	struct TriData const d = {texture, tri->color, tri->param, tri->transparency, anyFog(tri),
 		tri->fogStart, tri->fogDensity, tri->fogI * 256.0f, tri->fogColor & 0xff00ff,
 		tri->fogColor & 0xff00};
-	model3Real3dTriangles++;
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
@@ -1311,7 +1372,7 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
 		}
 		SpanFn const fn = alpha ? spanTexAlpha : (tri->param & TP_ALPHA_TEST) ? spanTexContour :
 			(tri->param & TP_COLOR_MOD) ? spanTexColormod : spanTexPlain;
-		renderTriangle(fb, 5, &v[0], &v[1], &v[2], fn, &d);
+		renderTriangle(fb, 5, &v[0], &v[1], &v[2], fn, &d, rows);
 	} else {
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
@@ -1319,7 +1380,7 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha) {
 			v[i].p[0] = tri->v[i].w;
 			v[i].p[1] = tri->v[i].p[2];
 		}
-		renderTriangle(fb, 2, &v[0], &v[1], &v[2], alpha ? spanSolidTrans : spanSolid, &d);
+		renderTriangle(fb, 2, &v[0], &v[1], &v[2], alpha ? spanSolidTrans : spanSolid, &d, rows);
 	}
 }
 
@@ -1403,6 +1464,11 @@ void model3Real3dField(struct Model3Scene* s) {
 // ---- The display list's end (MAME's real3d_display_list_end)
 
 static void traverse(struct M3Real3D* r);
+static void drawRows(struct M3Real3D* r, const struct Rows* rows);
+static void evenRows(void);
+// With the drawing thread and four cores or more, the even rows are drawn on one more (MDL_THREAD_DRAW2).
+static bool twoBands;
+static struct M3Real3D* drawn;   // the Real3D the bands draw
 
 // ---- The drawing on a thread of its own (model3Real3dThread)
 
@@ -1451,6 +1517,10 @@ bool model3Real3dThread(bool on) {
 	} else {
 		mdlThreadStop(MDL_THREAD_DRAW);
 		threaded = false;
+	}
+	twoBands = threaded && sysconf(_SC_NPROCESSORS_ONLN) >= 4 && mdlThreadStart(MDL_THREAD_DRAW2);
+	if (!twoBands) {
+		mdlThreadStop(MDL_THREAD_DRAW2);
 	}
 	dirty[0] = dirty[1] = dirty[2] = ~0ull;
 	return threaded;
@@ -1519,22 +1589,42 @@ static void traverse(struct M3Real3D* r) {
 		toScene(r);
 		return;
 	}
+	texturesFor(tris, w.triCount);
+	texturesFor(alphaTris, w.alphaCount);
+	drawn = r;
+	if (twoBands) {
+		mdlThreadRun(MDL_THREAD_DRAW2, evenRows);
+		drawRows(r, &(struct Rows) {1, 2});
+		mdlThreadWait(MDL_THREAD_DRAW2);
+	} else {
+		drawRows(r, &(struct Rows) {0, 1});
+	}
+}
+
+// The triangles by priority, on a band's rows (each priority on a cleared z buffer).
+static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 	for (int pri = 0; pri < 4; pri++) {
 		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
 		int const count = (pri < 3 ? w.triIndex[pri + 1] : w.triCount) - ti;
 		int const alphaCount = (pri < 3 ? w.alphaIndex[pri + 1] : w.alphaCount) - tia;
 		if (count > 0 || alphaCount > 0) {
-			for (int k = 0; k < FB_W * FB_H; k++) {
-				zb[k] = 10000000000.0f;
+			for (int32_t y = rows->first; y < FB_H; y += rows->step) {
+				for (int k = 0; k < FB_W; k++) {
+					zb[y * FB_W + k] = 10000000000.0f;
+				}
 			}
 			for (int t = 0; t < count; t++) {
-				drawTri(r->fb, &tris[ti + t], false);
+				drawTri(r->fb, &tris[ti + t], false, rows);
 			}
 			for (int t = alphaCount - 1; t >= 0; t--) {
-				drawTri(r->fb, &alphaTris[tia + t], true);
+				drawTri(r->fb, &alphaTris[tia + t], true, rows);
 			}
 		}
 	}
+}
+
+static void evenRows(void) {
+	drawRows(drawn, &(struct Rows) {0, 2});
 }
 
 void model3Real3dRedraw(struct M3Real3D* r) {
