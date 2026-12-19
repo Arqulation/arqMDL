@@ -312,6 +312,15 @@ static bool jitStep(void) {
 	return false;
 }
 
+static void jitFpExecute(uint32_t op) {
+	ppc.op = op;
+	if (op >> 26 == 59) {
+		ppc_fpOp59();
+	} else {
+		ppc_fpOp63();
+	}
+}
+
 static bool jitAccess(int kind, uint32_t ea, uint64_t* value) {
 	if (setjmp(ppc_jmp)) {
 		ppc.insn++;
@@ -376,6 +385,7 @@ static void jitStart(void) {
 		.rom = rom,
 		.romBase = 0xff800000,
 		.step = jitStep,
+		.fpExecute = jitFpExecute,
 		.access = jitAccess,
 		.physAccess = jitPhysAccess,
 		.frame = &jitFrames,
@@ -1707,6 +1717,10 @@ static struct Model3Scene* scene;
 void model3SetScene(struct Model3Scene* s) {
 	scene = s;
 	model3Real3dScene(s);
+}
+
+void model3SetFastFp(bool on) {
+	ppc_fpFast = on;
 }
 
 void model3RunFrame(void) {

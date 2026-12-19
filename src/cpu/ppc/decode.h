@@ -39,6 +39,11 @@ enum InstKind {
 	I_FMEM,
 	// fmr, fneg, fabs and fnabs without Rc.
 	I_FMOVE,
+	// Floating-point arithmetic without Rc (the add, subtract, multiply, divide and multiply-add
+	// forms, fres, frsqrte, fsel, frsp, fctiw and fctiwz): the exact CPU's own operation, called
+	// through the board's fpExecute where MSR[FP] is set and FE0 and FE1 clear, so that it raises
+	// nothing; else the exact CPU runs it.
+	I_FARITH,
 	// Instructions that do nothing here but take a cycle: sync, eieio and the cache hints.
 	I_NOP,
 	// isync: the fetch is translated afresh.
@@ -46,7 +51,7 @@ enum InstKind {
 	// Everything else, run by the exact CPU as an instruction of its own within compiled code: the
 	// MSR, segment, BAT and TLB instructions, the SPRs other than LR, CTR and XER, mftb, sc, rfi,
 	// traps, divides, the overflow-setting (OE) forms, loads and stores of several registers,
-	// lwarx and stwcx., dcbz, icbi, floating-point arithmetic, compares and FPSCR
+	// lwarx and stwcx., dcbz, icbi, floating-point arithmetic with Rc, compares and FPSCR
 	// instructions, and illegal instructions.
 	I_EXECUTE,
 };

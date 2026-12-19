@@ -935,6 +935,19 @@ static void emitFMove(struct Ctx* c, const struct Inst* in) {
 	xStore(e, 8, M(R15, FPR(in->rd)), RAX);
 }
 
+// Floating-point arithmetic (I_FARITH): the exact CPU's operation, called where MSR[FP] is set and FE0
+// and FE1 are clear; else the exact CPU runs the instruction. It reads and writes the FPRs and FPSCR
+// alone, which compiled code keeps in the state.
+static void emitFArith(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	xLoad(e, 4, RAX, M(R15, OFF(msr)));
+	xAluI(e, X_XOR, 4, R(RAX), PPC_MSR_FP);
+	xAluI(e, X_AND, 4, R(RAX), PPC_MSR_FP | PPC_MSR_FE0 | PPC_MSR_FE1);
+	stepIf(c, CC_NE, in);
+	xMovI(e, RDI, in->opcode);
+	callAbs(e, c->jit->board.fpExecute);
+}
+
 // A direct branch out of the block: linked once its target is compiled.
 static void emitLinkJump(struct Ctx* c, uint32_t target) {
 	struct Block* block = c->block;
@@ -1103,6 +1116,9 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 			break;
 		case I_FMOVE:
 			emitFMove(c, in);
+			break;
+		case I_FARITH:
+			emitFArith(c, in);
 			break;
 		case I_FMEM:
 		case I_MEM:

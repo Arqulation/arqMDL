@@ -49,8 +49,8 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_mdl_mode", "Mode", NULL,
 		"Exact runs the boards clock for clock. Balanced and Fast run Model 2's main CPU on a recompiler (on 64-bit x86 "
 		"and ARM) and its link to the sound board in batches: faster, with that link's timing a little different from the "
-		"hardware's. So far Balanced and Fast are the same, and Model 1 runs the same in every mode. Saved states load "
-		"in any mode.",
+		"hardware's. Fast also runs Model 3's floating point on the host's own arithmetic: nearly identical, its last "
+		"bits at times a little different. Model 1 runs the same in every mode. Saved states load in any mode.",
 		NULL, "system", { { "Fast", NULL }, { "Balanced", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
 	{ "arq_mdl_renderer", "Renderer", NULL,
 		"Auto draws Model 2's and Model 3's polygons on the GPU with whatever the frontend draws with (Vulkan or OpenGL), "

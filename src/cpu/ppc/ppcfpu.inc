@@ -206,11 +206,43 @@ static PPC_INLINE int ppc_signOf4(double p, double pe, double y, double z) {
 static PPC_INLINE bool ppc_fpQuickFused(int kind, bool single, double a, double b, double c, double* out,
 		bool* inexact, bool* roundedUp) {
 	double const y = kind == PPC_FMSUB || kind == PPC_FNMSUB ? -b : b;
-	if (!(fabs(a) < 0x1p500 && fabs(c) < 0x1p500 && fabs(y) < 0x1p500 && fabs(a * c) > 0x1p-900)) {
+	if (!(fabs(a) < 0x1p500 && fabs(c) < 0x1p500 && fabs(y) < 0x1p500)) {
+		return false;
+	}
+	if (a == 0 || c == 0) {
+		// The product exactly zero: the result is y, or a zero signed as the host rounds to nearest, exactly
+		// (in double; a single precision one rounded from it once, as from the double rounded to odd).
+		double const r = fma(a, c, y);
+		if (r != 0 && !(fabs(r) > 0x1p-900)) {   // (tiny: ppc_fpArith may raise UX)
+			return false;
+		}
+		double f = r;
+		int sign = 0;
+		if (single) {
+			if (r != 0 && !(fabs(r) > 0x1p-120 && fabs(r) < 0x1p126)) {
+				return false;
+			}
+			volatile float const v = (float) r;
+			f = v;
+			sign = (f > r) - (f < r);
+		}
+		*out = kind >= PPC_FNMADD ? -f : f;
+		*inexact = sign != 0;
+		*roundedUp = sign != 0 && (sign > 0) == (f > 0);
+		return true;
+	}
+	if (!(fabs(a * c) > 0x1p-900)) {
 		return false;
 	}
 	double const r = fma(a, c, y);
-	if (!(fabs(r) > 0x1p-900)) {   // (zero, whose sign is the rounding's, or tiny)
+	if (r == 0) {
+		// Exactly zero (the product's last place is above the smallest denormal, so a sum that isn't zero
+		// can't round to one), +0 to nearest.
+		*out = kind >= PPC_FNMADD ? -r : r;
+		*inexact = *roundedUp = false;
+		return true;
+	}
+	if (!(fabs(r) > 0x1p-900)) {   // (tiny)
 		return false;
 	}
 	double pe;
@@ -270,12 +302,19 @@ static PPC_INLINE bool ppc_fpQuick(int kind, bool single, double a, double b, do
 		e = (err > 0) - (err < 0);
 	} else if (kind == PPC_FMUL) {
 		r = a * y;
-		if (!(fabs(r) > 0x1p-900)) {
-			return false;
+		if (a == 0 || y == 0) {
+			e = 0;   // a zero, exactly
+		} else {
+			if (!(fabs(r) > 0x1p-900)) {
+				return false;
+			}
+			double err;
+			ppc_twoProduct(a, y, &err);
+			e = (err > 0) - (err < 0);
 		}
-		double err;
-		ppc_twoProduct(a, y, &err);
-		e = (err > 0) - (err < 0);
+	} else if (a == 0 && y != 0) {
+		r = a / y;   // a zero, exactly
+		e = 0;
 	} else {
 		if (!(fabs(a) > 0x1p-900 && y != 0)) {
 			return false;
@@ -292,7 +331,7 @@ static PPC_INLINE bool ppc_fpQuick(int kind, bool single, double a, double b, do
 	}
 	double f = r, d = 0;   // the result, and it less the double one
 	if (single) {
-		if (!(fabs(r) > 0x1p-120 && fabs(r) < 0x1p126)) {
+		if (r != 0 && !(fabs(r) > 0x1p-120 && fabs(r) < 0x1p126)) {
 			return false;
 		}
 		volatile float const v = (float) r;
@@ -328,7 +367,62 @@ static double ppc_fpAdjusted(int kind, bool single, double a, double b, double c
 }
 
 // An arithmetic instruction: frD from frA, frB and frC as kind uses them.
+// Fast floating point (ppc_fpFast, the boards' Fast mode): to nearest with no exception enabled, finite
+// operands and a normal or zero result, the host's own arithmetic. The result is the exact one but for
+// single precision's multiply-adds, which round twice (through double), and so can be one unit off in
+// their last place; and FI, FR and the exception bits (XX among them) are left as they were. Everything
+// else takes the exact path.
+static bool ppc_fpFast;
+
+// ppc_setFprf for a result known to be normal or zero.
+static PPC_INLINE void ppc_fastFprf(uint64_t b, bool zero) {
+	bool const neg = (b >> 63) != 0;
+	uint32_t const c = zero ? (neg ? 0x12 : 0x02) : (neg ? 0x08 : 0x04);
+	ppc.fpscr = (ppc.fpscr & ~PPC_FPRF) | c << 12;
+}
+
+static PPC_INLINE bool ppc_fpFastArith(int kind, bool single, unsigned d, uint64_t a, uint64_t b, uint64_t c) {
+	if (ppc.fpscr & (3 | PPC_VE | PPC_OE | PPC_UE | PPC_ZE | PPC_XE)) {
+		return false;
+	}
+	bool const usesB = kind != PPC_FMUL, usesC = kind == PPC_FMUL || kind >= PPC_FMADD;
+	if ((~a & PPC_D_EXP) == 0 || (usesB && (~b & PPC_D_EXP) == 0) || (usesC && (~c & PPC_D_EXP) == 0)) {
+		return false;
+	}
+	double const da = ppc_d(a), db = ppc_d(b), dc = ppc_d(c);
+	double r;
+	switch (kind) {
+	case PPC_FADD: r = da + db; break;
+	case PPC_FSUB: r = da - db; break;
+	case PPC_FMUL: r = da * dc; break;
+	case PPC_FDIV:
+		if (db == 0) {
+			return false;
+		}
+		r = da / db;
+		break;
+	case PPC_FMADD: case PPC_FNMADD: r = fma(da, dc, db); break;
+	default: r = fma(da, dc, -db); break;
+	}
+	if (single) {
+		r = (float) r;
+	}
+	if (r != 0 && !(fabs(r) >= (single ? 0x1p-126 : 0x1p-1022) && fabs(r) <= (single ? FLT_MAX : DBL_MAX))) {
+		return false;   // overflow, underflow or a NaN
+	}
+	if (kind >= PPC_FNMADD) {
+		r = -r;
+	}
+	uint64_t const result = ppc_b(r);
+	ppc.fpr[d] = result;
+	ppc_fastFprf(result, r == 0);
+	return true;
+}
+
 static void ppc_fpArith(int kind, bool single, unsigned d, uint64_t a, uint64_t b, uint64_t c) {
+	if (ppc_fpFast && ppc_fpFastArith(kind, single, d, a, b, c)) {
+		return;
+	}
 	bool const usesB = kind != PPC_FMUL, usesC = kind == PPC_FMUL || kind >= PPC_FMADD;
 	uint32_t inv = 0;
 	if (ppc_isSnan(a) || (usesB && ppc_isSnan(b)) || (usesC && ppc_isSnan(c))) {
@@ -469,6 +563,28 @@ static void ppc_frsp(unsigned d, uint64_t b) {
 		ppc_setFprf(ppc.fpr[d]);
 		return;
 	}
+	if (PPC_FP_QUICK && !(ppc.fpscr & 3)) {
+		// To nearest, a zero or a value well inside single precision's normal range: the host's conversion,
+		// which can't overflow or underflow.
+		double const x = ppc_d(b);
+		if (x == 0 || (fabs(x) > 0x1p-120 && fabs(x) < 0x1p126)) {
+			volatile float const v = (float) x;
+			double const f = v;
+			if (ppc_fpFast && !(ppc.fpscr & PPC_XE)) {
+				// Fast: FI, FR and XX left as they were (ppc_fpFastArith)
+				ppc.fpr[d] = ppc_b(f);
+				ppc_fastFprf(ppc.fpr[d], f == 0);
+				return;
+			}
+			bool const inexact = f != x;
+			ppc_fpException(inexact ? PPC_XX : 0);
+			ppc.fpscr = (ppc.fpscr & ~(PPC_FR | PPC_FI)) | (inexact ? PPC_FI : 0) |
+				(fabs(f) > fabs(x) ? PPC_FR : 0);
+			ppc.fpr[d] = ppc_b(f);
+			ppc_setFprf(ppc.fpr[d]);
+			return;
+		}
+	}
 	int const mode = ppc_roundModes[ppc.fpscr & 3];
 	fenv_t env;
 	feholdexcept(&env);
@@ -523,7 +639,9 @@ static void ppc_fctiw(unsigned d, uint64_t b, bool towardZero) {
 		double const x = ppc_d(b);
 		double i;
 		switch (towardZero ? 1 : ppc.fpscr & 3) {
-		case 0: i = x - remainder(x, 1.0); break;   // to nearest, ties to even
+		case 0:   // to nearest, ties to even: the host's own rounding is to nearest outside ppc_fpArith
+			i = PPC_FP_QUICK ? rint(x) : x - remainder(x, 1.0);
+			break;
 		case 1: i = trunc(x); break;
 		case 2: i = ceil(x); break;
 		default: i = floor(x); break;

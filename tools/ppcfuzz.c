@@ -615,6 +615,15 @@ static void stopAtVector(void) {
 	}
 }
 
+static void fuzzFpExecute(uint32_t op) {
+	ppc.op = op;
+	if (op >> 26 == 59) {
+		ppc_fpOp59();
+	} else {
+		ppc_fpOp63();
+	}
+}
+
 static bool fuzzStep(void) {
 	if (setjmp(ppc_jmp)) {
 		ppc.insn++;
@@ -682,7 +691,7 @@ static int runProgram(const uint8_t* elf, long elfSize, bool useJit, struct Case
 		static uint8_t noRam[4];
 		fuzzJit = jitInit(&(struct PpcBoard) {
 			.cpu = &ppc, .ram = noRam, .ramSize = sizeof(noRam), .rom = mem, .romBase = BASE,
-			.step = fuzzStep, .access = fuzzAccess, .physAccess = fuzzPhysAccess, .frame = &(uint64_t) { 0 },
+			.step = fuzzStep, .fpExecute = fuzzFpExecute, .access = fuzzAccess, .physAccess = fuzzPhysAccess, .frame = &(uint64_t) { 0 },
 		});
 		if (!fuzzJit) {
 			return -1;

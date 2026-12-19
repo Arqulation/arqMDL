@@ -435,6 +435,10 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 			break;
 		}
 		decodeInst(&insts[count], at, codeWord(jit, p));
+		if (insts[count].kind == I_FARITH && !jit->board.fpExecute) {
+			insts[count].kind = I_EXECUTE;
+			insts[count].cost = 0;
+		}
 		++count;
 		at += 4;
 		if (instEndsBlock(&insts[count - 1])) {

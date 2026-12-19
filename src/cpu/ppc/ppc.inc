@@ -35,6 +35,7 @@
 #include "ppc.h"
 
 #include <fenv.h>
+#include <float.h>
 #include <math.h>
 #include <setjmp.h>
 #include <string.h>

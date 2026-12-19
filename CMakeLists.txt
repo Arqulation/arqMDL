@@ -179,6 +179,12 @@ target_include_directories(ppctest PRIVATE src/cpu/ppc)
 target_link_libraries(ppctest PRIVATE m)
 target_compile_options(ppctest PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 add_test(NAME ppctest COMMAND ppctest)
+# ppcfptest checks its floating point's quick paths against the full ones, which use the host's environment.
+add_executable(ppcfptest tests/ppcfptest.c)
+target_include_directories(ppcfptest PRIVATE src/cpu/ppc)
+target_link_libraries(ppcfptest PRIVATE m)
+target_compile_options(ppcfptest PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
+add_test(NAME ppcfptest COMMAND ppcfptest)
 
 # The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its
 # own, on programs written from Intel's manual.

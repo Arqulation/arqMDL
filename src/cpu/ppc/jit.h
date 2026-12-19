@@ -65,6 +65,10 @@ struct PpcBoard {
 	// The exact CPU's bus (PPC_READ32 and the rest) at a physical address, by enum MemKind: what
 	// access does once the address is translated. It takes no exception.
 	void (*physAccess)(int kind, uint32_t pa, uint64_t* value);
+	// The exact CPU's floating-point operation for an I_FARITH instruction (decode.h), with MSR[FP] set
+	// and FE0 and FE1 clear, so that it raises nothing: ppc_fpOp59 or ppc_fpOp63 with ppc.op the
+	// instruction. NULL: the exact CPU runs those instructions.
+	void (*fpExecute)(uint32_t op);
 	// The board's frame count, for what the recompiler counts per frame.
 	const uint64_t* frame;
 	// A debugging hook, or NULL: called at the start of every block run, the CPU's state up to date

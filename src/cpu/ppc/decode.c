@@ -268,7 +268,30 @@ void decodeInst(struct Inst* in, uint32_t address, uint32_t opcode) {
 	case 53: fmem(in, 4, true, false, true, false); break;    // stfsu
 	case 54: fmem(in, 8, false, false, false, false); break;  // stfd
 	case 55: fmem(in, 8, false, false, true, false); break;   // stfdu
+	case 59:
+		switch (opcode & 0x3f) {
+		case 18 << 1: case 20 << 1: case 21 << 1: case 24 << 1: case 25 << 1:
+		case 28 << 1: case 29 << 1: case 30 << 1: case 31 << 1:
+			in->kind = I_FARITH;
+			in->cost = 1;
+			return;
+		}
+		execute(in);
+		return;
 	case 63:
+		switch (opcode & 0x3f) {
+		case 18 << 1: case 20 << 1: case 21 << 1: case 23 << 1: case 25 << 1: case 26 << 1:
+		case 28 << 1: case 29 << 1: case 30 << 1: case 31 << 1:
+			in->kind = I_FARITH;
+			in->cost = 1;
+			return;
+		}
+		switch (opcode & 0x7ff) {
+		case 12 << 1: case 14 << 1: case 15 << 1:
+			in->kind = I_FARITH;
+			in->cost = 1;
+			return;
+		}
 		switch (opcode & 0x7ff) {
 		case 40 << 1: in->op = FMOVE_FNEG; break;
 		case 72 << 1: in->op = FMOVE_FMR; break;
