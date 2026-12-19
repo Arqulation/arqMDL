@@ -1225,7 +1225,12 @@ int jitHelperExecute(struct Jit* jit, uint32_t op) {
 	if (!exception && done >> 26 == 31 && (done >> 1 & 0x3ff) == 982) {
 		jit->flushRequested = true;
 	}
-	return exception || cpu->pc != pc + 4 || cpu->msr != msr || cpu->decZero != decZero || cpu->halted ||
+	// An MSR change leaves compiled code where it changes the block's key (IR, PR), the fetch (LE), or
+	// what the exact CPU's next instruction must be (SE, BE, POW): compiled code tests DR, LE, FP, FE0
+	// and FE1 where it uses them, loads the registers afresh after this (TGPR's swap), and EE matters
+	// only with an interrupt waiting (asyncPending).
+	uint32_t const leave = PPC_MSR_IR | PPC_MSR_PR | PPC_MSR_LE | PPC_MSR_SE | PPC_MSR_BE | PPC_MSR_POW;
+	return exception || cpu->pc != pc + 4 || ((cpu->msr ^ msr) & leave) || cpu->decZero != decZero || cpu->halted ||
 		invalidations != jit->invalidations || jit->flushRequested || asyncPending(cpu);
 }
 
