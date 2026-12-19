@@ -5,6 +5,22 @@ the house rule, the recompiler is laid out as arqGBA's (`JBA/src/cpu`): the same
 names where they fit. arqMDL's i960 recompiler (`src/cpu/i960`) already follows that layout and is
 the nearest example. Anything arqGBA lacks is listed as a question at the end, not built on my own.
 
+## Status
+
+Jake answered the four questions below with their suggestions (blocks keyed by address with lookups
+dropped on IBAT or MSR[IR] changes, FP arithmetic called out, `icbi` drops every block, x86-64 and
+AArch64 only), and asked for the recompiler to follow arqGBA's `src/cpu` wherever it can.
+
+- **Steps 1 and 2, done** (branch `ppc-jit`). The x86-64 backend compiles the integer instructions,
+  loads and stores, branches and linking; everything else goes to the exact CPU. Checks:
+  `ARQMDL_PPC_RUNLOG` writes the CPU's state at every slice end and the RAM's hash at every frame's
+  end; all 62 Model 3 sets give the same log, picture, sound and end state as the interpreter over
+  300 frames. `ARQMDL_PPC_STATELOG` logs the state before every instruction the interpreter runs and
+  every block the recompiler enters, to find where two runs part. `ppcfuzz jit` runs a fuzz program
+  through both: 100,000 cases with the same output, cycles and instruction counts.
+- Not yet: steps 3 to 6, and from arqGBA the careful copies, patchable words and forms, idle loops,
+  code memory stretches, tiny routines, and guest registers held in host registers.
+
 ## Why it is needed
 
 On a Pi 5 core, 600 frames from a 3D scene take 13.4 s with the GPU renderer, about 45 fps. The

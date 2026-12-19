@@ -29,6 +29,11 @@
 #include <string.h>
 
 #include "ppc.h"
+#ifdef ARQMDL_PPC_JIT
+#include <setjmp.h>
+#include <sys/mman.h>
+#include "jit.h"
+#endif
 
 // ---- Memory: one flat area, where the program is loaded
 
@@ -596,6 +601,173 @@ static int cmp(const char* elfPath, const char* qemuPath) {
 	return differ != 0;
 }
 
+#ifdef ARQMDL_PPC_JIT
+// ---- ppcfuzz jit OUT.elf: the same program run by the exact CPU and by the recompiler, every case's
+// output and the CPU's counts at each system call compared. The program's memory is given to the
+// recompiler as its "ROM" (loads compiled, stores through the exact CPU), and a run stops at each
+// exception, as cmp's loop does.
+
+static struct Jit* fuzzJit;
+
+static void stopAtVector(void) {
+	if (ppc.pc < 0x2000) {
+		ppc.icount = 0;
+	}
+}
+
+static bool fuzzStep(void) {
+	if (setjmp(ppc_jmp)) {
+		ppc.insn++;
+		ppc.cycles++;
+		ppc.icount--;
+		stopAtVector();
+		return true;
+	}
+	ppcStep();
+	stopAtVector();
+	return false;
+}
+
+static bool fuzzAccess(int kind, uint32_t ea, uint32_t* value) {
+	if (setjmp(ppc_jmp)) {
+		ppc.insn++;
+		ppc.cycles++;
+		ppc.icount--;
+		stopAtVector();
+		return true;
+	}
+	switch (kind) {
+	case MEM_LOAD32: *value = ppc_read32(ea); break;
+	case MEM_LOAD16: *value = ppc_read16(ea); break;
+	case MEM_LOADS16: *value = (uint32_t) (int32_t) (int16_t) ppc_read16(ea); break;
+	case MEM_LOAD8: *value = ppc_read8(ea); break;
+	case MEM_STORE32: ppc_write32(ea, *value); break;
+	case MEM_STORE16: ppc_write16(ea, *value); break;
+	default: ppc_write8(ea, *value); break;
+	}
+	return false;
+}
+
+struct CaseResult {
+	uint8_t out[OUTSIZE];
+	uint64_t cycles;
+	uint32_t insn, crInsn, pc, skip;
+};
+
+// Runs the loaded program to its end; returns the number of cases, their results in *results.
+static int runProgram(const uint8_t* elf, long elfSize, bool useJit, struct CaseResult** results) {
+	memset(mem, 0, MEMSIZE);
+	memcpy(mem, elf, (size_t) elfSize);
+	ppcPower(PPC_PVR_603E, 4);
+	ppc.msr = PPC_MSR_FP | PPC_MSR_PR | PPC_MSR_ME;
+	ppc.pc = be32(elf + 24);
+	undefinedResult = badAccess = false;
+	if (useJit) {
+		static uint8_t noRam[4];
+		fuzzJit = jitInit(&(struct PpcBoard) {
+			.cpu = &ppc, .ram = noRam, .ramSize = sizeof(noRam), .rom = mem, .romBase = BASE,
+			.step = fuzzStep, .access = fuzzAccess, .frame = &(uint64_t) { 0 },
+		});
+		if (!fuzzJit) {
+			return -1;
+		}
+	}
+	int cases = 0, cap = 0;
+	*results = NULL;
+	for (int guard = 0; guard < 100000000; guard++) {
+		if (useJit) {
+			ppc.icount = 1000;
+			jitRunLoop(fuzzJit);
+		} else {
+			ppcRun(1);
+		}
+		if (ppc.pc >= 0x2000) {
+			continue;
+		}
+		if (ppc.pc != PPC_EXC_SC) {
+			ppc_setMsr(ppc.srr1);
+			ppc.pc = ppc.srr0 + 4;
+			continue;
+		}
+		ppc_setMsr(ppc.srr1);
+		ppc.pc = ppc.srr0;
+		if (ppc.gpr[0] == 1) {
+			break;
+		}
+		if (cases == cap) {
+			cap = cap ? cap * 2 : 1024;
+			*results = realloc(*results, (size_t) cap * sizeof(**results));
+		}
+		struct CaseResult* r = &(*results)[cases++];
+		for (int i = 0; i < OUTSIZE; i++) {
+			r->out[i] = (uint8_t) rd8(ppc.gpr[4] + (uint32_t) i);
+		}
+		r->cycles = ppc.cycles;
+		r->insn = ppc.insn;
+		r->crInsn = ppc.crInsn;
+		r->pc = ppc.pc;
+		r->skip = undefinedResult || badAccess;
+		undefinedResult = badAccess = false;
+	}
+	if (useJit) {
+		jitDeinit(fuzzJit);
+		fuzzJit = NULL;
+	}
+	return cases;
+}
+
+static int jitCompare(const char* elfPath) {
+	long elfSize;
+	uint8_t* elf = readAll(elfPath, &elfSize);
+	if (!elf) {
+		fprintf(stderr, "can't read %s\n", elfPath);
+		return 2;
+	}
+	// The whole address space from BASE up, so that compiled loads past the program read zeros.
+	mem = mmap(NULL, 0x100000000ull - BASE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (mem == MAP_FAILED) {
+		return 2;
+	}
+	struct CaseResult *a, *b;
+	int const n = runProgram(elf, elfSize, false, &a);
+	int const m = runProgram(elf, elfSize, true, &b);
+	if (m < 0) {
+		fprintf(stderr, "no recompiler\n");
+		return 2;
+	}
+	int differ = 0, skipped = 0;
+	for (int c = 0; c < n && c < m; c++) {
+		if (a[c].skip) {
+			skipped++;
+			continue;
+		}
+		bool const same = !memcmp(a[c].out, b[c].out, OUTSIZE) && a[c].cycles == b[c].cycles &&
+			a[c].insn == b[c].insn && a[c].crInsn == b[c].crInsn && a[c].pc == b[c].pc;
+		if (!same) {
+			if (differ < 20) {
+				printf("case %d: cycles %llu/%llu insn %u/%u crInsn %u/%u pc %08x/%08x", c,
+					(unsigned long long) a[c].cycles, (unsigned long long) b[c].cycles, a[c].insn, b[c].insn,
+					a[c].crInsn, b[c].crInsn, a[c].pc, b[c].pc);
+				for (int i = 0; i < OUTSIZE; i++) {
+					if (a[c].out[i] != b[c].out[i]) {
+						printf(" out+%03x %02x/%02x", i, a[c].out[i], b[c].out[i]);
+						break;
+					}
+				}
+				printf("\n");
+			}
+			differ++;
+		}
+	}
+	if (n != m) {
+		printf("case counts differ: %d exact, %d recompiled\n", n, m);
+		differ++;
+	}
+	printf("%d cases, %d differ, %d skipped (bad accesses or undefined results)\n", n, differ, skipped);
+	return differ != 0;
+}
+#endif
+
 int main(int argc, char** argv) {
 	if (argc == 5 && !strcmp(argv[1], "gen")) {
 		return gen(strtoull(argv[2], NULL, 0), atoi(argv[3]), argv[4]);
@@ -603,6 +775,11 @@ int main(int argc, char** argv) {
 	if (argc == 4 && !strcmp(argv[1], "cmp")) {
 		return cmp(argv[2], argv[3]);
 	}
+#ifdef ARQMDL_PPC_JIT
+	if (argc == 3 && !strcmp(argv[1], "jit")) {
+		return jitCompare(argv[2]);
+	}
+#endif
 	fprintf(stderr, "usage: ppcfuzz gen SEED CASES OUT.elf | ppcfuzz cmp OUT.elf OUT.qemu\n");
 	return 2;
 }

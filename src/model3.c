@@ -136,6 +136,21 @@ static inline void putBe32(uint8_t* p, uint32_t v) {
 static uint64_t ioRead64(uint32_t a, uint64_t mask);
 static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask);
 
+// ---- The PowerPC's recompiler (cpu/ppc/jit.h), when built with it: the bus tells it of stores to the
+// RAM where it has compiled code.
+#ifdef ARQMDL_PPC_JIT
+#include "cpu/ppc/jit.h"
+static struct Jit* m3Jit;
+static const uint8_t* jitPages;  // jitCodePages(m3Jit), while the recompiler runs the PowerPC
+#define JIT_STORED(a, size) \
+	do { \
+		if (jitPages && jitPages[(a) >> 16]) \
+			jitCodeWritten(m3Jit, (a), (size)); \
+	} while (0)
+#else
+#define JIT_STORED(a, size) ((void) 0)
+#endif
+
 // A read of size bytes at a (aligned to it) through the 64-bit bus: the lanes it takes of the doubleword.
 static OUT_OF_LINE uint32_t slowRead(uint32_t a, unsigned size) {
 	unsigned const shift = (8 - (a & 7) - size) * 8;
@@ -189,6 +204,7 @@ static ALWAYS_INLINE uint64_t rd64(uint32_t a) {
 static ALWAYS_INLINE void wr32(uint32_t a, uint32_t v) {
 	if (a < sizeof(m3.ram)) {
 		putBe32(m3.ram + a, v);
+		JIT_STORED(a, 4);
 		return;
 	}
 	slowWrite(a, 4, v);
@@ -198,6 +214,7 @@ static ALWAYS_INLINE void wr16(uint32_t a, uint32_t v) {
 	if (a < sizeof(m3.ram)) {
 		m3.ram[a] = (uint8_t) (v >> 8);
 		m3.ram[a + 1] = (uint8_t) v;
+		JIT_STORED(a, 2);
 		return;
 	}
 	slowWrite(a, 2, v);
@@ -206,6 +223,7 @@ static ALWAYS_INLINE void wr16(uint32_t a, uint32_t v) {
 static ALWAYS_INLINE void wr8(uint32_t a, uint32_t v) {
 	if (a < sizeof(m3.ram)) {
 		m3.ram[a] = (uint8_t) v;
+		JIT_STORED(a, 1);
 		return;
 	}
 	slowWrite(a, 1, v);
@@ -215,6 +233,7 @@ static ALWAYS_INLINE void wr64(uint32_t a, uint64_t v) {
 	if (a < sizeof(m3.ram)) {
 		putBe32(m3.ram + a, (uint32_t) (v >> 32));
 		putBe32(m3.ram + a + 4, (uint32_t) v);
+		JIT_STORED(a, 8);
 		return;
 	}
 	ioWrite64(a, v, ~0ull);
@@ -232,8 +251,160 @@ static void traceStep(void);
 #define PPC_WRITE16(a, v) wr16(a, v)
 #define PPC_WRITE32(a, v) wr32(a, v)
 #define PPC_WRITE64(a, v) wr64(a, v)
-#define PPC_HOOK() do { if (PPC_UNLIKELY(traceFile != NULL)) traceStep(); } while (0)
+static FILE* stateLog;
+static void stateLogOpen(void);
+static void stateLogLine(uint32_t pc);
+#define PPC_HOOK() do { \
+	if (PPC_UNLIKELY(traceFile != NULL)) traceStep(); \
+	if (PPC_UNLIKELY(stateLog != NULL)) stateLogLine(ppc.pc); \
+} while (0)
 #include "cpu/ppc/ppc.inc"
+
+#ifdef ARQMDL_PPC_JIT
+// The exact CPU for the recompiler: an instruction as ppcRun's loop runs it, and the instructions'
+// loads and stores, an exception taken in either counted as ppcRun counts one.
+static bool jitStep(void) {
+	if (setjmp(ppc_jmp)) {
+		ppc.insn++;
+		ppc.cycles++;
+		ppc.icount--;
+		return true;
+	}
+	ppcStep();
+	return false;
+}
+
+static bool jitAccess(int kind, uint32_t ea, uint32_t* value) {
+	if (setjmp(ppc_jmp)) {
+		ppc.insn++;
+		ppc.cycles++;
+		ppc.icount--;
+		return true;
+	}
+	switch (kind) {
+	case MEM_LOAD32: *value = ppc_read32(ea); break;
+	case MEM_LOAD16: *value = ppc_read16(ea); break;
+	case MEM_LOADS16: *value = (uint32_t) (int32_t) (int16_t) ppc_read16(ea); break;
+	case MEM_LOAD8: *value = ppc_read8(ea); break;
+	case MEM_STORE32: ppc_write32(ea, *value); break;
+	case MEM_STORE16: ppc_write16(ea, *value); break;
+	default: ppc_write8(ea, *value); break;
+	}
+	return false;
+}
+
+// ARQMDL_PPC_JIT in the environment: 0 for no recompiler, 1 for it in every mode (Exact too, where it
+// does just what the exact CPU does), as ARQMDL_JIT for Model 2's i960; otherwise it runs in the
+// Balanced and Fast modes.
+static bool batched;
+static uint64_t jitFrames;
+
+static void jitStop(void) {
+	if (m3Jit) {
+		jitDeinit(m3Jit);
+		m3Jit = NULL;
+		jitPages = NULL;
+	}
+}
+
+static void jitStart(void) {
+	jitStop();
+	const char* env = getenv("ARQMDL_PPC_JIT");
+	int const wanted = !env ? -1 : !strcmp(env, "0") ? 0 : !strcmp(env, "1") ? 1 : -1;
+	if (wanted == 0 || (wanted < 0 && !batched)) {
+		return;
+	}
+	m3Jit = jitInit(&(struct PpcBoard) {
+		.cpu = &ppc,
+		.ram = m3.ram,
+		.ramSize = sizeof(m3.ram),
+		.rom = rom,
+		.romBase = 0xff800000,
+		.step = jitStep,
+		.access = jitAccess,
+		.frame = &jitFrames,
+		.trace = stateLog ? stateLogLine : NULL,
+	});
+	jitPages = m3Jit ? jitCodePages(m3Jit) : NULL;
+}
+#endif
+
+void model3SetBatched(bool on) {
+#ifdef ARQMDL_PPC_JIT
+	if (batched != on) {
+		batched = on;
+		if (model3Active) {
+			jitStart();
+		}
+	}
+#else
+	(void) on;
+#endif
+}
+
+void model3Unload(void) {
+#ifdef ARQMDL_PPC_JIT
+	jitStop();
+#endif
+}
+
+// ARQMDL_PPC_RUNLOG=<file>: the PowerPC's state at the end of every run of it, and the RAM's hash at
+// every frame's end, to compare the recompiler's runs with the exact CPU's.
+static FILE* runLog;
+static bool runLogRead;
+
+static uint32_t fnv(const void* data, size_t size, uint32_t h) {
+	const uint8_t* p = data;
+	for (size_t i = 0; i < size; i++) {
+		h = (h ^ p[i]) * 16777619u;
+	}
+	return h;
+}
+
+static void runLogSlice(void) {
+	if (!runLogRead) {
+		runLogRead = true;
+		const char* path = getenv("ARQMDL_PPC_RUNLOG");
+		runLog = path ? fopen(path, "w") : NULL;
+	}
+	if (runLog) {
+		fprintf(runLog, "%llu %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %d %08X %llu %08X\n",
+			(unsigned long long) ppc.cycles, ppc.pc, ppc.msr, ppc.cr, ppc.xer, ppc.lr, ppc.ctr, ppc.insn, ppc.crInsn,
+			ppc.op, ppc.srr0, ppc.srr1, ppc.fetchPageEa, ppc.fetchValid, ppc.fetchPagePa,
+			(unsigned long long) ppc.decZero, fnv(ppc.gpr, sizeof(ppc.gpr), 2166136261u));
+	}
+}
+
+// ARQMDL_PPC_STATELOG=<file>: the PowerPC's registers before every instruction the exact CPU runs and
+// at every block the recompiler enters, keyed by the instruction count, to find where the two part.
+static uint32_t stateLogStart, stateLogEnd, stateLogLines;
+
+static void stateLogOpen(void) {
+	const char* path = getenv("ARQMDL_PPC_STATELOG");
+	if (path && !stateLog) {
+		stateLog = fopen(path, "w");
+		const char* n = getenv("ARQMDL_PPC_STATELOG_INSNS");
+		stateLogEnd = n ? (uint32_t) strtoul(n, NULL, 0) : 2000000;
+		const char* from = getenv("ARQMDL_PPC_STATELOG_FROM");
+		stateLogStart = from ? (uint32_t) strtoul(from, NULL, 0) : 0;
+	}
+}
+
+static void stateLogLine(uint32_t pc) {
+	if (!stateLog) {
+		return;
+	}
+	if (ppc.insn < stateLogStart) {
+		return;
+	}
+	if (ppc.insn >= stateLogEnd || ++stateLogLines > 4000000) {
+		fclose(stateLog);
+		stateLog = NULL;
+		return;
+	}
+	fprintf(stateLog, "%u %08X %08X %08X %08X %08X %08X %u %08X\n", ppc.insn, pc, ppc.msr, ppc.cr, ppc.xer,
+		ppc.lr, ppc.ctr, ppc.crInsn, fnv(ppc.gpr, sizeof(ppc.gpr), 2166136261u));
+}
 
 static void traceStep(void) {
 	fprintf(traceFile, "P %08X %08X %08X %08X %08X %08X", ppc.pc, ppc.msr, ppc.cr, ppc.lr, ppc.ctr, ppc.xer);
@@ -1155,6 +1326,7 @@ static uint64_t ioRead64(uint32_t a, uint64_t mask) {
 static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
 	if (a < sizeof(m3.ram)) {
 		putMasked(m3.ram + a, data, mask);
+		JIT_STORED(a, 8);
 		return;
 	}
 	if (a >= 0xf8fff000 && a < 0xf8fff100) {
@@ -1309,7 +1481,16 @@ static void runTo(uint64_t target) {
 		}
 		if (ppc.cycles < stop) {
 			ppc.icount = 0;
-			ppcRun((int32_t) (stop - ppc.cycles));
+#ifdef ARQMDL_PPC_JIT
+			if (m3Jit && !traceFile && !ppc.halted) {
+				ppc.icount += (int32_t) (stop - ppc.cycles);
+				jitRunLoop(m3Jit);
+			} else
+#endif
+			{
+				ppcRun((int32_t) (stop - ppc.cycles));
+			}
+			runLogSlice();
 		}
 		if (m3.soundIrqEnable && ppc.cycles >= m3.soundAt) {
 			setIrq(0x40, true);
@@ -1382,6 +1563,23 @@ void model3RunFrame(void) {
 	} while (m3.line != 0);
 	model3Counts.instructions = ppc.insn;
 	model3Counts.pc = ppc.pc;
+	if (runLog) {
+		fprintf(runLog, "frame %08X\n", fnv(m3.ram, sizeof(m3.ram), 2166136261u));
+		// ARQMDL_PPC_RAMDUMP=<file>: the RAM at the first frame's end.
+		static bool dumped;
+		const char* dump = getenv("ARQMDL_PPC_RAMDUMP");
+		if (dump && !dumped) {
+			dumped = true;
+			FILE* f = fopen(dump, "wb");
+			if (f) {
+				fwrite(m3.ram, 1, sizeof(m3.ram), f);
+				fclose(f);
+			}
+		}
+	}
+#ifdef ARQMDL_PPC_JIT
+	jitFrames++;
+#endif
 	model3Counts.scsiUnknown = m3.scsi.unknown;
 	model3Counts.scsiUnknownAt = m3.scsi.unknownAt;
 }
@@ -1491,6 +1689,10 @@ void model3Power(void) {
 	m3.line = 0;
 	m3.lineStart = 0;
 	m3.firstLine = true;
+	stateLogOpen();
+#ifdef ARQMDL_PPC_JIT
+	jitStart();
+#endif
 }
 
 void model3NvramSave(uint8_t* data) {
@@ -1564,5 +1766,10 @@ bool model3StateLoad(const void* data, size_t size) {
 	if (sizes[2]) {
 		dsb2StateLoad(p);
 	}
+#ifdef ARQMDL_PPC_JIT
+	if (m3Jit) {
+		jitStateLoaded(m3Jit);
+	}
+#endif
 	return true;
 }
