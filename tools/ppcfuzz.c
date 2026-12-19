@@ -650,6 +650,20 @@ static bool fuzzAccess(int kind, uint32_t ea, uint64_t* value) {
 	return false;
 }
 
+static void fuzzPhysAccess(int kind, uint32_t pa, uint64_t* value) {
+	switch (kind) {
+	case MEM_LOAD32: *value = PPC_READ32(pa); break;
+	case MEM_LOAD16: *value = PPC_READ16(pa); break;
+	case MEM_LOADS16: *value = (uint32_t) (int32_t) (int16_t) PPC_READ16(pa); break;
+	case MEM_LOAD8: *value = PPC_READ8(pa); break;
+	case MEM_LOAD64: *value = PPC_READ64(pa); break;
+	case MEM_STORE32: PPC_WRITE32(pa, (uint32_t) *value); break;
+	case MEM_STORE16: PPC_WRITE16(pa, (uint16_t) *value); break;
+	case MEM_STORE64: PPC_WRITE64(pa, *value); break;
+	default: PPC_WRITE8(pa, (uint8_t) *value); break;
+	}
+}
+
 struct CaseResult {
 	uint8_t out[OUTSIZE];
 	uint64_t cycles;
@@ -668,7 +682,7 @@ static int runProgram(const uint8_t* elf, long elfSize, bool useJit, struct Case
 		static uint8_t noRam[4];
 		fuzzJit = jitInit(&(struct PpcBoard) {
 			.cpu = &ppc, .ram = noRam, .ramSize = sizeof(noRam), .rom = mem, .romBase = BASE,
-			.step = fuzzStep, .access = fuzzAccess, .frame = &(uint64_t) { 0 },
+			.step = fuzzStep, .access = fuzzAccess, .physAccess = fuzzPhysAccess, .frame = &(uint64_t) { 0 },
 		});
 		if (!fuzzJit) {
 			return -1;

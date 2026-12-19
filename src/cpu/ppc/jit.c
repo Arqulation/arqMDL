@@ -30,7 +30,17 @@ static struct {
 	uint64_t executed[64][1024];
 	// Slow accesses: little-endian, through the TLB, to the RAM or ROM (misaligned, or a store over
 	// code), and the rest (the board's devices).
-	uint64_t slowLe, slowTlb, slowMemory, slowDevice;
+	uint64_t slowLe, slowTlb, slowTlbDevice, slowMemory, slowDevice;
+	struct { uint32_t pa; uint32_t kind; uint64_t count; } devices[1024];
+	uint64_t direct, indirect, misaligned;
+	// Why probes failed: a forbidden instruction, an access idlePeek refused, no return in the steps,
+	// the run ending or an exception, the two times round differing.
+	uint64_t probeFail[5];
+	struct { uint32_t pc; uint32_t reason; uint64_t count; } probeHeads[256];
+	uint32_t refusedPa[4];
+	int refusedSize[4];
+	bool refusedStore[4];
+	unsigned refusedNext;
 } debug;
 
 static void readDebugSettings(void) {
@@ -87,6 +97,30 @@ static bool batTranslate(const uint32_t* bat, uint32_t ea, uint32_t msr, bool st
 	return false;
 }
 
+// ppc.inc's ppc_translate through the BATs alone: 1 with the physical address, 0 where a BAT matches
+// but forbids the access (the exact CPU takes an exception), -1 where none matches.
+static int batLookup(const uint32_t* bat, uint32_t ea, uint32_t msr, bool store, uint32_t* pa) {
+	bool const pr = (msr & PPC_MSR_PR) != 0;
+	for (int i = 0; i < 8; i += 2) {
+		uint32_t const u = bat[i];
+		if (!(u & (pr ? 1 : 2))) {
+			continue;
+		}
+		uint32_t const bl = (u & 0x1ffc) << 15;
+		if ((ea ^ u) & 0xfffe0000 & ~bl) {
+			continue;
+		}
+		uint32_t const l = bat[i + 1];
+		uint32_t const pp = l & 3;
+		if (pp == 0 || (store && (pp & 1))) {
+			return 0;
+		}
+		*pa = (l & 0xfffe0000) | (ea & (bl | 0x1ffff));
+		return 1;
+	}
+	return -1;
+}
+
 enum { XLATE_LOAD, XLATE_STORE, XLATE_FETCH };
 
 // ppc.inc's ppc_translate through the segment registers and the TLB, where it neither raises an
@@ -130,21 +164,32 @@ static bool tlbTranslate(struct PPC* cpu, uint32_t ea, int kind, bool update, ui
 	return true;
 }
 
-// Whether an instruction the exact CPU ran may have changed what tlbTranslate gives.
-static bool changesTlb(uint32_t op) {
-	if (op >> 26 != 31) {
-		return false;
-	}
-	switch (op >> 1 & 0x3ff) {
-	case 210: case 242: case 306: case 978: case 1010:   // mtsr, mtsrin, tlbie, tlbld, tlbli
-		return true;
-	}
-	return false;
-}
-
 static void clearTlbXlate(struct Jit* jit) {
 	memset(jit->loadTlb, 0, sizeof(jit->loadTlb));
 	memset(jit->storeTlb, 0, sizeof(jit->storeTlb));
+}
+
+// After an instruction the exact CPU ran: what it changed of tlbTranslate's answers is dropped from
+// the TLB translations compiled code keeps. tlbld and tlbie change one set of the TLB (the EA's in
+// rB), whose pages are two slots of the tables; mtsr and mtsrin, every page.
+static void tlbChanged(struct Jit* jit) {
+	uint32_t const op = jit->cpu->op;
+	if (op >> 26 != 31) {
+		return;
+	}
+	switch (op >> 1 & 0x3ff) {
+	case 210: case 242:   // mtsr, mtsrin
+		clearTlbXlate(jit);
+		return;
+	case 306: case 978: {   // tlbie, tlbld
+		unsigned const set = jit->cpu->gpr[op >> 11 & 31] >> 12 & 31;
+		for (unsigned slot = set; slot < DATA_XLATE_SIZE; slot += 32) {
+			jit->loadTlb[slot].tag = 0;
+			jit->storeTlb[slot].tag = 0;
+		}
+		return;
+	}
+	}
 }
 
 // Where the instruction at pc is fetched from, when compiled code may run it: untranslated, through
@@ -461,9 +506,7 @@ static bool exactNext(const struct PPC* cpu) {
 static void stepInstruction(struct Jit* jit) {
 	++jit->stepped;
 	jit->board.step();
-	if (changesTlb(jit->cpu->op)) {
-		clearTlbXlate(jit);
-	}
+	tlbChanged(jit);
 }
 
 // ---- Idle loops that span blocks and calls (struct IdleLoop), as arqGBA's: the exact CPU goes round
@@ -483,6 +526,12 @@ void jitIdleAccess(struct Jit* jit, uint32_t pa, int size, uint64_t value, bool 
 	}
 	uint64_t peek;
 	if (store ? (uint64_t) pa + (uint64_t) size > jit->board.ramSize : !jit->board.idlePeek(pa, size, &peek)) {
+		if (debug.stats) {
+			unsigned const r = debug.refusedNext++ & 3;
+			debug.refusedPa[r] = pa;
+			debug.refusedSize[r] = size;
+			debug.refusedStore[r] = store;
+		}
 		jit->idleBad = true;
 		return;
 	}
@@ -523,7 +572,8 @@ static bool idleSummarize(struct Jit* jit, struct IdleLoop* loop) {
 	return true;
 }
 
-static void idleCapture(const struct PPC* cpu, struct IdleState* s) {
+static void idleCapture(const struct Jit* jit, struct IdleState* s) {
+	const struct PPC* cpu = jit->cpu;
 	memset(s, 0, sizeof(*s));
 	s->pc = cpu->pc;
 	s->msr = cpu->msr;
@@ -539,16 +589,31 @@ static void idleCapture(const struct PPC* cpu, struct IdleState* s) {
 	s->crGap = gap < 2 ? gap : 2;
 	s->reserveAddr = cpu->reserved ? cpu->reserveAddr : 0;
 	s->reserved = cpu->reserved;
-	s->fetchValid = cpu->fetchValid;
-	if (cpu->fetchValid) {
-		s->fetchPageEa = cpu->fetchPageEa;
-		s->fetchPagePa = cpu->fetchPagePa;
+	memcpy(s->itlbLru, cpu->itlbLru, sizeof(s->itlbLru));
+	memcpy(s->dtlbLru, cpu->dtlbLru, sizeof(s->dtlbLru));
+	// The fetch's page as the fetch at pc leaves it, with (through the TLB) the TLB's order of use
+	// for its set as that fetch sets it where it translates: the next instruction run, after a skip
+	// too (which leaves at least one to run before the run ends), brings the CPU to that.
+	uint32_t pa;
+	bool tlb;
+	if (fetchable(jit, cpu->pc, cpu->msr, &pa, &tlb)) {
+		s->fetchValid = 1;
+		s->fetchPageEa = cpu->pc & ~0xfffu;
+		s->fetchPagePa = pa & ~0xfffu;
+		unsigned way;
+		if (tlb && tlbTranslate(jit->cpu, cpu->pc, XLATE_FETCH, false, &pa, &way)) {
+			s->itlbLru[cpu->pc >> 12 & 31] = (uint8_t) (way ^ 1);
+		}
+	} else {
+		s->fetchValid = cpu->fetchValid;
+		if (cpu->fetchValid) {
+			s->fetchPageEa = cpu->fetchPageEa;
+			s->fetchPagePa = cpu->fetchPagePa;
+		}
 	}
 	s->lines = cpu->lines;
 	s->edges = cpu->edges;
 	s->decPending = cpu->decPending;
-	memcpy(s->itlbLru, cpu->itlbLru, sizeof(s->itlbLru));
-	memcpy(s->dtlbLru, cpu->dtlbLru, sizeof(s->dtlbLru));
 }
 
 static uint32_t idleHash(const struct IdleState* s) {
@@ -640,27 +705,30 @@ static void idleProbe(struct Jit* jit, const struct IdleState* start) {
 	jit->idleAccesses[1] = 0;
 	jit->idleBad = false;
 	*jit->board.idleProbing = true;
-	bool found = false;
+	bool found = false, forbidden = false, ended = false, returned = false;
 	for (int i = 0; i < IDLE_PROBE_STEPS && !jit->idleBad; ++i) {
 		uint32_t pa;
 		bool tlb;
 		if (cpu->icount <= 0 || exactNext(cpu) || !fetchable(jit, cpu->pc, cpu->msr, &pa, &tlb)) {
+			ended = true;
 			break;
 		}
 		struct Inst in;
 		decodeInst(&in, cpu->pc, codeWord(jit, pa));
 		if (idleForbidden(&in)) {
 			jit->idleBad = true;
+			forbidden = true;
 			break;
 		}
 		stepInstruction(jit);
 		if (cpu->msr != start->msr || cpu->halted) {
+			ended = true;
 			break;
 		}
 		if (cpu->pc != start->pc) {
 			continue;
 		}
-		idleCapture(cpu, &now);
+		idleCapture(jit, &now);
 		if (memcmp(&now, start, sizeof(now))) {
 			continue;
 		}
@@ -674,6 +742,7 @@ static void idleProbe(struct Jit* jit, const struct IdleState* start) {
 		}
 		crWritten = cpu->crInsn - insnFrom < insns;
 		crGap = cpu->insn - cpu->crInsn;
+		returned = true;
 		found = !jit->idleBad && (int64_t) (cpu->cycles - from) == period && cpu->insn - insnFrom == insns &&
 			jit->idleAccesses[0] == jit->idleAccesses[1];
 		for (int a = 0; a < jit->idleAccesses[0] && found; ++a) {
@@ -682,6 +751,19 @@ static void idleProbe(struct Jit* jit, const struct IdleState* start) {
 			found = x->address == y->address && x->value == y->value && x->size == y->size && x->store == y->store;
 		}
 		break;
+	}
+	if (debug.stats && !found) {
+		int const reason = forbidden ? 0 : jit->idleBad ? 1 : ended ? 3 : jit->idleLap == 2 && returned ? 4 : 2;
+		++debug.probeFail[reason];
+		unsigned h = (start->pc * 2654435761u) >> 24;
+		for (int probe = 0; probe < 8; ++probe, h = (h + 1) & 255) {
+			if (!debug.probeHeads[h].count || (debug.probeHeads[h].pc == start->pc && debug.probeHeads[h].reason == (uint32_t) reason)) {
+				debug.probeHeads[h].pc = start->pc;
+				debug.probeHeads[h].reason = (uint32_t) reason;
+				++debug.probeHeads[h].count;
+				break;
+			}
+		}
 	}
 	*jit->board.idleProbing = false;
 	jit->idleLap = 0;
@@ -820,7 +902,7 @@ static bool idleCheck(struct Jit* jit) {
 	}
 	uint32_t const key = blockKey(cpu->pc, cpu->msr);
 	struct IdleState now;
-	idleCapture(cpu, &now);
+	idleCapture(jit, &now);
 	for (int i = 0; i < IDLE_LOOPS; ++i) {
 		const struct IdleLoop* loop = &jit->idleLoops[i];
 		if (!loop->valid || loop->start.pc != cpu->pc || memcmp(&now, &loop->start, sizeof(now))) {
@@ -967,20 +1049,59 @@ uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint64_t val
 		if (cpu->msr & PPC_MSR_LE) {
 			++debug.slowLe;
 		} else if ((cpu->msr & PPC_MSR_DR) && !batTranslate(cpu->dbat, address, cpu->msr, kind >= MEM_STORE32, false, &a)) {
-			++debug.slowTlb;
+			unsigned way;
+			if (tlbTranslate(cpu, address, kind >= MEM_STORE32 ? XLATE_STORE : XLATE_LOAD, false, &a, &way) &&
+				a >= jit->board.ramSize && a < jit->board.romBase) {
+				++debug.slowTlbDevice;
+			} else {
+				++debug.slowTlb;
+			}
 		} else if (a < jit->board.ramSize || a >= jit->board.romBase) {
 			++debug.slowMemory;
 		} else {
 			++debug.slowDevice;
 		}
 	}
-	jit->accessFault = jit->board.access(kind, address, &v);
-	if (jit->accessFault) {
-		return 0;
+	// An aligned access in big-endian mode whose translation takes no exception goes straight to the
+	// bus, translated as the exact CPU translates it (the TLB's order of use set as its hit sets it),
+	// without the exact CPU's exception handling; anything else is the exact CPU's.
+	int const size = accessSize(kind);
+	bool const store = kind >= MEM_STORE32;
+	uint32_t pa = address;
+	bool direct = false;
+	if (!(cpu->msr & PPC_MSR_LE) && !(address & (uint32_t) (size - 1))) {
+		if (!(cpu->msr & PPC_MSR_DR)) {
+			direct = true;
+		} else {
+			int const bat = batLookup(cpu->dbat, address, cpu->msr, store, &pa);
+			direct = bat > 0 || (bat < 0 && tlbTranslate(cpu, address, store ? XLATE_STORE : XLATE_LOAD, true, &pa, NULL));
+		}
+	}
+	if (debug.stats) {
+		++*(direct ? &debug.direct : (address & (uint32_t) (size - 1)) ? &debug.misaligned : &debug.indirect);
+	}
+	if (debug.stats && direct && pa >= jit->board.ramSize && pa < jit->board.romBase) {
+		uint32_t const region = pa & 0xffff0000u;
+		unsigned h = (region * 2654435761u) >> 22;
+		for (int probe = 0; probe < 16; ++probe, h = (h + 1) & 1023) {
+			if (!debug.devices[h].count || (debug.devices[h].pa == region && debug.devices[h].kind == (uint32_t) kind)) {
+				debug.devices[h].pa = region;
+				debug.devices[h].kind = (uint32_t) kind;
+				++debug.devices[h].count;
+				break;
+			}
+		}
+	}
+	if (direct) {
+		jit->board.physAccess(kind, pa, &v);
+		jit->accessFault = 0;
+	} else {
+		jit->accessFault = jit->board.access(kind, address, &v);
+		if (jit->accessFault) {
+			return 0;
+		}
 	}
 	// A data BAT's translation is kept for compiled code to make itself next time.
-	uint32_t pa;
-	bool const store = kind >= MEM_STORE32;
 	if ((cpu->msr & (PPC_MSR_DR | PPC_MSR_LE)) == PPC_MSR_DR && batTranslate(cpu->dbat, address, cpu->msr, store, false, &pa)) {
 		struct DataXlate* x = &(store ? jit->storeXlate : jit->loadXlate)[(address >> 17) & (DATA_XLATE_SIZE - 1)];
 		x->tag = (address & 0xfffe0000) | (cpu->msr >> 13 & 2) | 1;
@@ -1018,15 +1139,49 @@ int jitFetchPage(struct Jit* jit, uint32_t pc) {
 	return 0;
 }
 
-int jitHelperExecute(struct Jit* jit) {
+// A read of the time base or the decrementer (mftb, mfspr of DEC), which waiting loops make over and
+// over: what the exact CPU does for it, without its fetch and decode, where its fetch would find its
+// page translated and nothing would be done before it (and nothing is tracing).
+static bool timeRead(struct Jit* jit, uint32_t op) {
 	struct PPC* cpu = jit->cpu;
+	if (op >> 26 != 31 || jit->board.trace || exactNext(cpu) || !cpu->fetchValid ||
+		cpu->fetchPageEa != (cpu->pc & ~0xfffu)) {
+		return false;
+	}
+	unsigned const xo = op >> 1 & 0x3ff, spr = (op >> 16 & 0x1f) | (op >> 6 & 0x3e0);
+	uint32_t value;
+	if (xo == 339 && spr == 22 && !(cpu->msr & PPC_MSR_PR)) {
+		int64_t const d = (int64_t) (cpu->cycles - cpu->decZero);
+		int64_t const div = cpu->tbDivider;
+		int64_t const ticks = d >= 0 ? d / div : -((-d + div - 1) / div);
+		value = (uint32_t) (-1 - ticks);
+	} else if (xo == 371 && (spr == 268 || spr == 269)) {
+		uint64_t const tb = cpu->tbBase + (cpu->cycles - cpu->tbCycles) / cpu->tbDivider;
+		value = spr == 268 ? (uint32_t) tb : (uint32_t) (tb >> 32);
+	} else {
+		return false;
+	}
+	cpu->op = op;
+	cpu->gpr[op >> 21 & 31] = value;
+	cpu->insn++;
+	cpu->cycles += 100;
+	cpu->icount -= 100;
+	cpu->pc += 4;
+	cpu->npc = cpu->pc;
+	++jit->timeReads;
+	return true;
+}
+
+int jitHelperExecute(struct Jit* jit, uint32_t op) {
+	struct PPC* cpu = jit->cpu;
+	if (timeRead(jit, op)) {
+		return 0;
+	}
 	uint32_t const pc = cpu->pc, msr = cpu->msr;
 	uint64_t const decZero = cpu->decZero, invalidations = jit->invalidations;
 	++jit->executes;
 	bool const exception = jit->board.step();
-	if (changesTlb(cpu->op)) {
-		clearTlbXlate(jit);
-	}
+	tlbChanged(jit);
 	if (debug.stats) {
 		uint32_t const op = cpu->op, primary = op >> 26;
 		++debug.executed[primary][primary == 31 || primary == 19 || primary == 63 ? op >> 1 & 0x3ff :
@@ -1060,12 +1215,51 @@ void jitPrintStats(struct Jit* jit) {
 		(unsigned long long) jit->exits[0], (unsigned long long) jit->exits[1], (unsigned long long) jit->exits[2],
 		(unsigned long long) jit->exits[3], (unsigned long long) jit->exits[4],
 		(size_t) (jit->codeNext - jit->codeStart) / 1024);
+	for (int n = 0; n < 10; ++n) {
+		int best = -1;
+		for (int i = 0; i < 1024; ++i) {
+			if (debug.devices[i].count && (best < 0 || debug.devices[i].count > debug.devices[best].count)) {
+				best = i;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		fprintf(stderr, "  device %08X kind %u: %llu\n", debug.devices[best].pa, debug.devices[best].kind,
+			(unsigned long long) debug.devices[best].count);
+		debug.devices[best].count = 0;
+	}
+	fprintf(stderr, "  probes failed: forbidden %llu, refused access %llu, no return %llu, ended %llu, differed %llu\n",
+		(unsigned long long) debug.probeFail[0], (unsigned long long) debug.probeFail[1],
+		(unsigned long long) debug.probeFail[2], (unsigned long long) debug.probeFail[3],
+		(unsigned long long) debug.probeFail[4]);
+	for (int n = 0; n < 8; ++n) {
+		int best = -1;
+		for (int i = 0; i < 256; ++i) {
+			if (debug.probeHeads[i].count && (best < 0 || debug.probeHeads[i].count > debug.probeHeads[best].count)) {
+				best = i;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		fprintf(stderr, "  probe at %08X failed (%u): %llu\n", debug.probeHeads[best].pc, debug.probeHeads[best].reason,
+			(unsigned long long) debug.probeHeads[best].count);
+		debug.probeHeads[best].count = 0;
+	}
+	for (int r = 0; r < 4; ++r) {
+		fprintf(stderr, "  refused %s %08X size %d\n", debug.refusedStore[r] ? "store" : "load", debug.refusedPa[r],
+			debug.refusedSize[r]);
+	}
+	fprintf(stderr, "  slow accesses direct %llu, misaligned %llu, other %llu\n", (unsigned long long) debug.direct,
+		(unsigned long long) debug.misaligned, (unsigned long long) debug.indirect);
+	fprintf(stderr, "  time reads made directly: %llu\n", (unsigned long long) jit->timeReads);
 	fprintf(stderr, "  idle loops: %llu head exits, %llu probes, %llu found, %llu skips, %llu cycles skipped\n",
 		(unsigned long long) jit->exits[EXIT_IDLE], (unsigned long long) jit->idleProbes,
 		(unsigned long long) jit->idleFound, (unsigned long long) jit->idleSkips,
 		(unsigned long long) jit->idleSkippedCycles);
-	fprintf(stderr, "  slow accesses: little-endian %llu, TLB %llu, RAM or ROM %llu, devices %llu\n",
-		(unsigned long long) debug.slowLe, (unsigned long long) debug.slowTlb,
+	fprintf(stderr, "  slow accesses: little-endian %llu, TLB %llu, TLB to devices %llu, RAM or ROM %llu, devices %llu\n",
+		(unsigned long long) debug.slowLe, (unsigned long long) debug.slowTlb, (unsigned long long) debug.slowTlbDevice,
 		(unsigned long long) debug.slowMemory, (unsigned long long) debug.slowDevice);
 	for (int n = 0; n < 12; ++n) {
 		uint64_t best = 0;

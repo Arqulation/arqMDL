@@ -1106,6 +1106,7 @@ static void emitExecute(struct Ctx* c, int i) {
 	stCpuImm(e, OFF(pc), in->address, 4);
 	aBl(e, syncRoutine);
 	aMovX(e, 0, R_JIT);
+	aMovImm(e, 1, in->opcode);
 	callAbs(e, jitHelperExecute);
 	uint8_t* goOn = aCbz(e, 0, NULL);
 	aB(e, c->jit->exitExactRoutine);

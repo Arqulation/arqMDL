@@ -333,6 +333,20 @@ static bool jitAccess(int kind, uint32_t ea, uint64_t* value) {
 	return false;
 }
 
+static void jitPhysAccess(int kind, uint32_t pa, uint64_t* value) {
+	switch (kind) {
+	case MEM_LOAD32: *value = PPC_READ32(pa); break;
+	case MEM_LOAD16: *value = PPC_READ16(pa); break;
+	case MEM_LOADS16: *value = (uint32_t) (int32_t) (int16_t) PPC_READ16(pa); break;
+	case MEM_LOAD8: *value = PPC_READ8(pa); break;
+	case MEM_LOAD64: *value = PPC_READ64(pa); break;
+	case MEM_STORE32: PPC_WRITE32(pa, (uint32_t) *value); break;
+	case MEM_STORE16: PPC_WRITE16(pa, (uint16_t) *value); break;
+	case MEM_STORE64: PPC_WRITE64(pa, *value); break;
+	default: PPC_WRITE8(pa, (uint8_t) *value); break;
+	}
+}
+
 // The recompiler does just what the exact CPU does (its runs, pictures, sound and end states are the
 // interpreter's on every set), so it runs in every mode; ARQMDL_PPC_JIT=0 in the environment turns it
 // off.
@@ -363,6 +377,7 @@ static void jitStart(void) {
 		.romBase = 0xff800000,
 		.step = jitStep,
 		.access = jitAccess,
+		.physAccess = jitPhysAccess,
 		.frame = &jitFrames,
 		.trace = stateLog ? stateLogLine : NULL,
 		.idleProbing = &idleProbing,
@@ -1430,9 +1445,17 @@ static uint64_t ioRead64(uint32_t a, uint64_t mask) {
 }
 
 #ifdef ARQMDL_PPC_JIT
-// What an idle loop may wait on (cpu/ppc/jit.h's idlePeek): the RAM, the ROM and the comm board,
-// which only the CPU changes while it runs and which a read leaves as they were (but for the count
-// of the comm board's accesses, which idleRepeat keeps).
+// What an idle loop may wait on (cpu/ppc/jit.h's idlePeek): the RAM, the ROM, the comm board, the
+// system registers (the interrupts' state and enables) and the DMA's registers, which only the CPU
+// changes while it runs (the rest between runs) and which a read leaves as they were (but for the
+// count of the comm board's accesses, which idleRepeat keeps).
+static bool idleStable(uint32_t pa) {
+	uint32_t const s = pa & 0xf0ffffff;
+	return pa >= 0xff000000 || (commBoard && pa >= 0xc0000000 && pa < 0xc0040000) ||
+		(pa >= 0xc2000000 && pa < 0xc2000100 && step >= 0x20) ||
+		((pa & 0xf1000000) == 0xf0000000 && s >= 0xf0100000 && s < 0xf0100040);
+}
+
 static bool idlePeek(uint32_t pa, int size, uint64_t* value) {
 	if ((uint64_t) pa + (uint64_t) size <= sizeof(m3.ram)) {
 		uint64_t v = 0;
@@ -1442,7 +1465,7 @@ static bool idlePeek(uint32_t pa, int size, uint64_t* value) {
 		*value = v;
 		return true;
 	}
-	if ((pa & 7) + (unsigned) size > 8 || !(pa >= 0xff000000 || (commBoard && pa >= 0xc0000000 && pa < 0xc0040000))) {
+	if ((pa & 7) + (unsigned) size > 8 || !idleStable(pa)) {
 		return false;
 	}
 	unsigned const shift = (8 - (pa & 7) - (unsigned) size) * 8;

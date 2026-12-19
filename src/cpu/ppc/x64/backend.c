@@ -1021,6 +1021,7 @@ static void emitExecute(struct Ctx* c, int i) {
 	xStoreI(e, 4, M(R15, OFF(pc)), in->address);
 	xCall(e, syncRoutine);
 	xMovRR(e, 8, RDI, RBP);
+	xMovI(e, RSI, in->opcode);
 	callAbs(e, jitHelperExecute);
 	xTest(e, 4, R(RAX), RAX);
 	xJcc(e, CC_NE, c->jit->exitExactRoutine);

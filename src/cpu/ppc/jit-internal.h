@@ -299,6 +299,7 @@ struct Jit {
 	uint64_t invalidations;
 	uint64_t stepped;
 	uint64_t exits[EXIT_REASONS];
+	uint64_t timeReads;
 	uint64_t idleProbes;
 	uint64_t idleFound;
 	uint64_t idleSkips;
@@ -344,8 +345,8 @@ bool backendCompile(struct Jit*, struct Block*, struct Inst* insts, int count);
 void backendPatchJump(uint8_t* site, const void* target);
 void backendReset(struct Jit*);
 
-// Runs the instruction at the CPU's pc on the exact CPU: 0 to go on after it, else nonzero, to leave
-// with the state as it is.
-int jitHelperExecute(struct Jit*);
+// Runs the instruction at the CPU's pc (op, the word compiled there) on the exact CPU: 0 to go on
+// after it, else nonzero, to leave with the state as it is.
+int jitHelperExecute(struct Jit*, uint32_t op);
 
 #endif
