@@ -22,14 +22,30 @@ void rtc72421Power(struct Rtc72421* r, int64_t localTime) {
 	r->reg[2] = 0x4;
 }
 
-// The calendar at a time (MAME counts its registers on from the time it started with: the same).
+// The calendar at a time (MAME counts its registers on from the time it started with: the same), as
+// gmtime has it, worked out here: the C library's takes a lock and looks at the time zone each call,
+// and the games read the clock often. Days to a date as in Howard Hinnant's civil_from_days.
 static void calendar(int64_t t, struct tm* out) {
-	time_t const tt = (time_t) t;
-#if defined(_WIN32)
-	gmtime_s(out, &tt);
-#else
-	gmtime_r(&tt, out);
-#endif
+	int64_t days = t / 86400, secs = t % 86400;
+	if (secs < 0) {
+		secs += 86400;
+		days--;
+	}
+	out->tm_hour = (int) (secs / 3600);
+	out->tm_min = (int) (secs / 60 % 60);
+	out->tm_sec = (int) (secs % 60);
+	out->tm_wday = (int) ((days % 7 + 11) % 7);  // 1970-01-01 was a Thursday
+	int64_t const z = days + 719468;
+	int64_t const era = (z >= 0 ? z : z - 146096) / 146097;
+	int64_t const doe = z - era * 146097;
+	int64_t const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	int64_t const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	int64_t const mp = (5 * doy + 2) / 153;
+	int64_t const month = mp < 10 ? mp + 3 : mp - 9;
+	int64_t const year = yoe + era * 400 + (month <= 2);
+	out->tm_mday = (int) (doy - (153 * mp + 2) / 5 + 1);
+	out->tm_mon = (int) (month - 1);
+	out->tm_year = (int) (year - 1900);
 }
 
 uint8_t rtc72421Read(const struct Rtc72421* r, int offset, uint64_t ticks) {
