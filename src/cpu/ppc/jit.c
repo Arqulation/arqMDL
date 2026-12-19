@@ -28,6 +28,8 @@ static struct {
 	FILE* perfMap;
 	// The instructions the exact CPU ran for compiled code, by primary opcode and extended opcode.
 	uint64_t executed[64][1024];
+	// Of those, mfspr's and mtspr's by SPR.
+	uint64_t sprs[2][1024];
 	// Slow accesses: little-endian, through the TLB, to the RAM or ROM (misaligned, or a store over
 	// code), and the rest (the board's devices).
 	uint64_t slowLe, slowTlb, slowTlbDevice, slowMemory, slowDevice;
@@ -435,7 +437,8 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 			break;
 		}
 		decodeInst(&insts[count], at, codeWord(jit, p));
-		if (insts[count].kind == I_FARITH && !jit->board.fpExecute) {
+		if ((insts[count].kind == I_FARITH && !jit->board.fpExecute) ||
+		    (insts[count].kind == I_TIME && jit->board.trace)) {
 			insts[count].kind = I_EXECUTE;
 			insts[count].cost = 0;
 		}
@@ -670,7 +673,8 @@ static void idleSkip(struct Jit* jit, const struct IdleLoop* loop) {
 // raise or return from exceptions, reserve or talk to other devices, and those that read the time
 // (the time base and the decrementer), which a probe can't see change.
 static bool idleForbidden(const struct Inst* in) {
-	if (in->kind != I_EXECUTE) {
+	if (in->kind != I_EXECUTE && in->kind != I_TRAP && in->kind != I_TIME &&
+	    !(in->kind == I_SPR && in->op == SPR_MTSPR)) {
 		return false;
 	}
 	uint32_t const op = in->opcode >> 26, xo = (in->opcode >> 1) & 0x3ff;
@@ -1128,6 +1132,18 @@ uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint64_t val
 	return v;
 }
 
+uint64_t jitDeviceAccess(struct Jit* jit, int kind, uint32_t pa, uint64_t value) {
+	uint64_t const invalidations = jit->invalidations;
+	uint64_t v = value;
+	++jit->deviceAccesses;
+	jit->board.physAccess(kind, pa, &v);
+	jit->accessFault = 0;
+	if (asyncPending(jit->cpu) || invalidations != jit->invalidations) {
+		yield(jit);
+	}
+	return v;
+}
+
 // A block fetched through the TLB, entered where the exact CPU's fetch has another page (or none):
 // its fetch's translation of pc (ppc_fetch's), nonzero where that would take an exception (the
 // exact CPU then fetches it itself).
@@ -1190,16 +1206,23 @@ int jitHelperExecute(struct Jit* jit, uint32_t op) {
 		uint32_t const op = cpu->op, primary = op >> 26;
 		++debug.executed[primary][primary == 31 || primary == 19 || primary == 63 ? op >> 1 & 0x3ff :
 			primary == 59 ? op >> 1 & 31 : 0];
+		if (primary == 31 && ((op >> 1 & 0x3ff) == 339 || (op >> 1 & 0x3ff) == 467)) {
+			++debug.sprs[(op >> 1 & 0x3ff) == 467][(op >> 16 & 0x1f) | (op >> 6 & 0x3e0)];
+		}
 	}
-	if (memcmp(cpu->dbat, jit->dbat, sizeof(jit->dbat))) {
-		memcpy(jit->dbat, cpu->dbat, sizeof(jit->dbat));
-		clearXlate(jit);
+	// Only mtspr changes the BATs.
+	uint32_t const done = cpu->op;
+	if (done >> 26 == 31 && (done >> 1 & 0x3ff) == 467) {
+		if (memcmp(cpu->dbat, jit->dbat, sizeof(jit->dbat))) {
+			memcpy(jit->dbat, cpu->dbat, sizeof(jit->dbat));
+			clearXlate(jit);
+		}
+		if (memcmp(cpu->ibat, jit->ibat, sizeof(jit->ibat))) {
+			jit->flushRequested = true;
+		}
 	}
 	// icbi drops every block (the plan's question 3).
-	if (!exception && cpu->op >> 26 == 31 && (cpu->op >> 1 & 0x3ff) == 982) {
-		jit->flushRequested = true;
-	}
-	if (memcmp(cpu->ibat, jit->ibat, sizeof(jit->ibat))) {
+	if (!exception && done >> 26 == 31 && (done >> 1 & 0x3ff) == 982) {
 		jit->flushRequested = true;
 	}
 	return exception || cpu->pc != pc + 4 || cpu->msr != msr || cpu->decZero != decZero || cpu->halted ||
@@ -1213,10 +1236,10 @@ void jitPrintStats(struct Jit* jit) {
 		return;
 	}
 	fprintf(stderr, "ppc jit: %llu blocks compiled, %llu flushes, %llu invalidations, %llu stepped, %llu executed, "
-		"%llu slow accesses, exits check %llu lookup %llu link %llu step %llu exact %llu, code %zu KB\n",
+		"%llu slow accesses, %llu device accesses, exits check %llu lookup %llu link %llu step %llu exact %llu, code %zu KB\n",
 		(unsigned long long) jit->compiled, (unsigned long long) jit->flushes, (unsigned long long) jit->invalidations,
 		(unsigned long long) jit->stepped, (unsigned long long) jit->executes, (unsigned long long) jit->slowAccesses,
-		(unsigned long long) jit->exits[0], (unsigned long long) jit->exits[1], (unsigned long long) jit->exits[2],
+		(unsigned long long) jit->deviceAccesses, (unsigned long long) jit->exits[0], (unsigned long long) jit->exits[1], (unsigned long long) jit->exits[2],
 		(unsigned long long) jit->exits[3], (unsigned long long) jit->exits[4],
 		(size_t) (jit->codeNext - jit->codeStart) / 1024);
 	for (int n = 0; n < 10; ++n) {
@@ -1282,6 +1305,24 @@ void jitPrintStats(struct Jit* jit) {
 		}
 		fprintf(stderr, "  executed %d/%d: %llu\n", bp, bx, (unsigned long long) best);
 		debug.executed[bp][bx] = 0;
+	}
+	for (int n = 0; n < 6; ++n) {
+		uint64_t best = 0;
+		int bm = 0, bs = 0;
+		for (int m = 0; m < 2; ++m) {
+			for (int spr = 0; spr < 1024; ++spr) {
+				if (debug.sprs[m][spr] > best) {
+					best = debug.sprs[m][spr];
+					bm = m;
+					bs = spr;
+				}
+			}
+		}
+		if (!best) {
+			break;
+		}
+		fprintf(stderr, "  executed %s %d: %llu\n", bm ? "mtspr" : "mfspr", bs, (unsigned long long) best);
+		debug.sprs[bm][bs] = 0;
 	}
 }
 

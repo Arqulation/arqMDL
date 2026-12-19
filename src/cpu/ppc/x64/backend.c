@@ -157,8 +157,9 @@ static void emitDispatchKey(struct Jit* jit, struct Emitter* e) {
 
 // A load or store of a byte, halfword, word or doubleword at the effective address in ecx (ppc.inc's
 // ppc_read32 and the rest; a doubleword's value in rax or rdx). Untranslated, or through a data BAT translation the slow path kept, an aligned
-// access to the RAM or (a load) the ROM is made here; anything else, and a store to a 64 KB page with
-// compiled code in it, goes through the exact CPU's access (jitSlowAccess).
+// access to the RAM or (a load) the ROM is made here, and one to a device through jitDeviceAccess;
+// anything else, and a store to a word compiled code was made from, goes through the exact CPU's
+// access (jitSlowAccess).
 static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	uint8_t* start = e->p;
 	bool const store = kind >= MEM_STORE32;
@@ -177,9 +178,11 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	uint8_t* notRam = xJcc(e, CC_AE, NULL);
 	uint8_t* codeHere = NULL;
 	if (store) {
-		xMovRR(e, 4, R8, RAX);
-		xShiftI(e, X_SHR, 4, R(R8), CODE_PAGE_SHIFT);
-		xAluI(e, X_CMP, 1, MI(RBP, R8, 1, JOFF(codePages)), 0);
+		// a word compiled code was made from (its code map's; a doubleword's two)
+		xLoad(e, 8, R8, M(RBP, JOFF(codeMap)));
+		xMovRR(e, 4, R9, RAX);
+		xShiftI(e, X_SHR, 4, R(R9), 2);
+		xAluI(e, X_CMP, kind == MEM_STORE64 ? 2 : 1, MI(R8, R9, 1, 0), 0);
 		codeHere = xJcc(e, CC_NE, NULL);
 	}
 	switch (kind) {
@@ -283,16 +286,28 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	xMovRR(e, 4, RAX, RCX);
 	xAluRM(e, X_ADD, 4, RAX, MI(RBP, R10, 1, tlbTable + 4));
 	xJmp(e, havePa);
+	// A device (the physical address in eax, neither RAM nor, for a load, ROM): the counts into the
+	// state, and the board's bus (jitDeviceAccess), the translation already made.
+	patchHere(e, notRom ? notRom : notRam);
+	xPush(e, RCX);
+	xPush(e, RDX);
+	xPush(e, RAX);
+	xCall(e, syncRoutine);
+	xLoad(e, 4, RDX, M(RSP, 0));
+	xLoad(e, 8, RCX, M(RSP, 8));
+	xMovRR(e, 8, RDI, RBP);
+	xMovI(e, RSI, (uint32_t) kind);
+	callAbs(e, jitDeviceAccess);
+	xAluI(e, X_ADD, 8, R(RSP), 8);
+	xPop(e, RDX);
+	xPop(e, RCX);
+	xCall(e, reloadRoutine);
+	xRet(e);
 	// The slow path: the counts into the state, and the exact CPU's access.
 	patchHere(e, le);
 	patchHere(e, noXlate);
 	if (misaligned) {
 		patchHere(e, misaligned);
-	}
-	if (notRom) {
-		patchHere(e, notRom);
-	} else {
-		patchHere(e, notRam);
 	}
 	if (codeHere) {
 		patchHere(e, codeHere);
@@ -783,7 +798,92 @@ static void emitSpr(struct Ctx* c, const struct Inst* in) {
 		xAluRR(e, X_OR, 4, R(RDX), RAX);
 		xStore(e, 4, M(R15, OFF(cr)), RDX);
 		break;
+	default:
+		// The privileged ones: the exact CPU's where MSR[PR] is set (it takes the exception).
+		xLoad(e, 4, RAX, M(R15, OFF(msr)));
+		xTestI(e, 4, R(RAX), PPC_MSR_PR);
+		stepIf(c, CC_NE, in);
+		if (in->op == SPR_MFMSR) {
+			storeGpr(e, in->rd, RAX);
+		} else if (in->op == SPR_MFSPR) {
+			xLoad(e, 4, RAX, M(R15, sprOffset(in->imm)));
+			storeGpr(e, in->rd, RAX);
+		} else {
+			loadGpr(e, RAX, in->rd);
+			xStore(e, 4, M(R15, sprOffset(in->imm)), RAX);
+		}
+		break;
 	}
+}
+
+// mftb and mfspr of DEC (I_TIME): ppc.inc's ppc_tb and ppc_dec at this instruction's cycle, which
+// comes before the decrementer's next underflow (decZero - cycles > 0).
+static void emitTime(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	if (in->op == 2) {
+		xLoad(e, 4, RAX, M(R15, OFF(msr)));
+		xTestI(e, 4, R(RAX), PPC_MSR_PR);
+		stepIf(c, CC_NE, in);
+	}
+	if (c->pendCost) {
+		xLea(e, 4, RAX, M(R14, c->pendCost));
+		xAluRM(e, X_ADD, 4, RAX, M(RBP, JOFF(runEnd)));
+	} else {
+		xMovRR(e, 4, RAX, R14);
+		xAluRM(e, X_ADD, 4, RAX, M(RBP, JOFF(runEnd)));
+	}
+	xAluRM(e, X_ADD, 8, RAX, M(RBP, JOFF(baseCycles)));
+	xLoad(e, 4, RCX, M(R15, OFF(tbDivider)));
+	if (in->op == 2) {
+		// ceil((decZero - cycles) / divider) - 1
+		xLoad(e, 8, RDX, M(R15, OFF(decZero)));
+		xAluRR(e, X_SUB, 8, R(RDX), RAX);
+		xLea(e, 8, RAX, MI(RDX, RCX, 1, -1));
+		xMovI(e, RDX, 0);
+		xDiv(e, 8, R(RCX));
+		xAluI(e, X_SUB, 4, R(RAX), 1);
+	} else {
+		xAluRM(e, X_SUB, 8, RAX, M(R15, OFF(tbCycles)));
+		xMovI(e, RDX, 0);
+		xDiv(e, 8, R(RCX));
+		xAluRM(e, X_ADD, 8, RAX, M(R15, OFF(tbBase)));
+		if (in->op == 1) {
+			xShiftI(e, X_SHR, 8, R(RAX), 32);
+		}
+	}
+	storeGpr(e, in->rd, RAX);
+}
+
+// tw and twi: the exact CPU's where the trap's condition holds (TO's bits: less, greater, equal, less
+// and greater unsigned), else nothing.
+static void emitTrap(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	unsigned const to = in->rd;
+	if (!to) {
+		return;
+	}
+	static const int regs[5] = { RCX, RDX, RSI, RDI, R8 };
+	static const int conds[5] = { CC_L, CC_G, CC_E, CC_B, CC_A };
+	for (int k = 0; k < 5; ++k) {
+		xMovI(e, regs[k], 0);
+	}
+	loadGpr(e, RAX, in->ra);
+	if (in->opcode >> 26 == 3) {
+		xAluI(e, X_CMP, 4, R(RAX), (int32_t) in->imm);
+	} else {
+		loadGpr(e, R9, in->rb);
+		xAluRR(e, X_CMP, 4, R(RAX), R9);
+	}
+	for (int k = 0; k < 5; ++k) {
+		if (to & (16 >> k)) {
+			xSetcc(e, conds[k], R(regs[k]));
+		}
+	}
+	for (int k = 1; k < 5; ++k) {
+		xAluRR(e, X_OR, 4, R(RCX), regs[k]);
+	}
+	xTest(e, 4, R(RCX), RCX);
+	stepIf(c, CC_NE, in);
 }
 
 static int memKind(const struct Inst* in) {
@@ -840,6 +940,35 @@ static void emitMem(struct Ctx* c, const struct Inst* in) {
 	}
 	if (in->update) {
 		storeGpr(e, in->ra, R13);
+	}
+}
+
+// lmw and stmw: the address in r13 across the accesses, each a word's through the memory routines
+// (one that takes an exception leaves for the exact CPU, the registers before it done, as the exact
+// CPU leaves them).
+static void emitMulti(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	syncState(c);
+	xStoreI(e, 4, M(R15, OFF(pc)), in->address);
+	xStoreI(e, 4, M(R15, OFF(op)), in->opcode);
+	emitEa(c, in);
+	xTestI(e, 4, R(RCX), 3);
+	stepIf(c, CC_NE, in);
+	xLoad(e, 4, RAX, M(R15, OFF(msr)));
+	xTestI(e, 4, R(RAX), PPC_MSR_LE);
+	stepIf(c, CC_NE, in);
+	xMovRR(e, 4, R13, RCX);
+	for (int r = in->rd; r < 32; ++r) {
+		if (r > in->rd) {
+			xLea(e, 4, RCX, M(R13, 4 * (r - in->rd)));
+		}
+		if (in->load) {
+			xCall(e, c->jit->memRoutines[MEM_LOAD32]);
+			storeGpr(e, r, RAX);
+		} else {
+			loadGpr(e, RDX, r);
+			xCall(e, c->jit->memRoutines[MEM_STORE32]);
+		}
 	}
 }
 
@@ -1120,10 +1249,19 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 		case I_FARITH:
 			emitFArith(c, in);
 			break;
+		case I_TRAP:
+			emitTrap(c, in);
+			break;
+		case I_TIME:
+			emitTime(c, in);
+			break;
 		case I_FMEM:
 		case I_MEM:
+		case I_MULTI:
 			if (in->kind == I_FMEM) {
 				emitFMem(c, in);
+			} else if (in->kind == I_MULTI) {
+				emitMulti(c, in);
 			} else {
 				emitMem(c, in);
 			}

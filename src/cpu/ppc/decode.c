@@ -157,9 +157,42 @@ static void decode31(struct Inst* in) {
 				: spr == 9 ? (mf ? SPR_MFCTR : SPR_MTCTR) : (mf ? SPR_MFXER : SPR_MTXER));
 			return;
 		}
+		if (mf && spr == 22) {
+			in->kind = I_TIME;
+			in->cost = 100;
+			in->op = 2;
+			return;
+		}
+		if (sprOffset(spr) >= 0 && (mf || (spr != 978 && spr != 979))) {
+			in->kind = I_SPR;
+			in->cost = 1;
+			in->op = mf ? SPR_MFSPR : SPR_MTSPR;
+			in->imm = spr;
+			return;
+		}
 		execute(in);
 		return;
 	}
+	case 371: {                                               // mftb
+		unsigned const tbr = in->ra | in->rb << 5;
+		if (tbr == 268 || tbr == 269) {
+			in->kind = I_TIME;
+			in->cost = 100;
+			in->op = tbr == 269;
+			return;
+		}
+		execute(in);
+		return;
+	}
+	case 83:                                                  // mfmsr
+		in->kind = I_SPR;
+		in->cost = 1;
+		in->op = SPR_MFMSR;
+		return;
+	case 4:                                                   // tw
+		in->kind = I_TRAP;
+		in->cost = 2;
+		return;
 	}
 	execute(in);
 }
@@ -200,6 +233,11 @@ void decodeInst(struct Inst* in, uint32_t address, uint32_t opcode) {
 	uint32_t const simm = (uint32_t) (int32_t) (int16_t) opcode;
 	uint32_t const uimm = opcode & 0xffff;
 	switch (opcode >> 26) {
+	case 3:                                                   // twi
+		in->kind = I_TRAP;
+		in->cost = 2;
+		in->imm = simm;
+		return;
 	case 7: alu(in, ALU_MULLI, 2, false); in->imm = simm; return;
 	case 8: alu(in, ALU_SUBFIC, 1, false); in->imm = simm; return;
 	case 10:
@@ -260,6 +298,13 @@ void decodeInst(struct Inst* in, uint32_t address, uint32_t opcode) {
 	case 43: mem(in, 2, true, true, true, false); break;
 	case 44: mem(in, 2, false, false, false, false); break;
 	case 45: mem(in, 2, false, false, true, false); break;
+	case 46:                                                  // lmw
+	case 47:                                                  // stmw
+		in->kind = I_MULTI;
+		in->load = opcode >> 26 == 46;
+		in->cost = (uint8_t) (32 - in->rd);
+		in->imm = simm;
+		return;
 	case 48: fmem(in, 4, true, true, false, false); break;    // lfs
 	case 49: fmem(in, 4, true, true, true, false); break;     // lfsu
 	case 50: fmem(in, 8, false, true, false, false); break;   // lfd
@@ -288,8 +333,14 @@ void decodeInst(struct Inst* in, uint32_t address, uint32_t opcode) {
 		}
 		switch (opcode & 0x7ff) {
 		case 12 << 1: case 14 << 1: case 15 << 1:
+		case 583 << 1: case 38 << 1: case 70 << 1: case 134 << 1: case 711 << 1:   // the FPSCR's moves
 			in->kind = I_FARITH;
 			in->cost = 1;
+			return;
+		case 0 << 1: case 32 << 1: case 64 << 1:            // fcmpu, fcmpo, mcrfs
+			in->kind = I_FARITH;
+			in->cost = 1;
+			in->crWrite = true;
 			return;
 		}
 		switch (opcode & 0x7ff) {

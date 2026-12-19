@@ -5,7 +5,10 @@
 #define ARQMDL_PPC_DECODE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#include "ppc.h"
 
 // (The i960's decoder, in the same program, has these names too.)
 #define decodeInst ppcDecodeInst
@@ -22,7 +25,9 @@ enum InstKind {
 	I_CMP,
 	// The CR's logical instructions (crand and the rest) and mcrf.
 	I_CR,
-	// mfspr and mtspr of LR, CTR and XER; mfcr; mtcrf.
+	// mfspr and mtspr of LR, CTR and XER; mfcr; mtcrf; and, where MSR[PR] is clear (else the exact
+	// CPU runs them, and takes the privilege exception), mfmsr and mfspr and mtspr of DSISR, DAR,
+	// SRR0, SRR1, SPRG0 to 3 and the TLB-miss registers (DMISS to RPA; imm: the SPR).
 	I_SPR,
 	// Integer loads and stores of a byte, halfword or word.
 	I_MEM,
@@ -40,19 +45,31 @@ enum InstKind {
 	// fmr, fneg, fabs and fnabs without Rc.
 	I_FMOVE,
 	// Floating-point arithmetic without Rc (the add, subtract, multiply, divide and multiply-add
-	// forms, fres, frsqrte, fsel, frsp, fctiw and fctiwz): the exact CPU's own operation, called
-	// through the board's fpExecute where MSR[FP] is set and FE0 and FE1 clear, so that it raises
-	// nothing; else the exact CPU runs it.
+	// forms, fres, frsqrte, fsel, frsp, fctiw and fctiwz), the compares (fcmpu, fcmpo), mcrfs, and
+	// the FPSCR's moves without Rc (mffs, mtfsb0, mtfsb1, mtfsfi, mtfsf): the exact CPU's own
+	// operation, called through the board's fpExecute where MSR[FP] is set and FE0 and FE1 clear, so
+	// that it raises nothing; else the exact CPU runs it.
 	I_FARITH,
+	// mftb (TBL, TBU) and mfspr of DEC (op: 0 TBL, 1 TBU, 2 DEC), worked out from the cycles where
+	// they run: an instruction compiled code starts comes before the decrementer's next underflow
+	// (the run's end) and with no interrupt waiting, which is when the exact CPU's run loop does no
+	// more than this for them. DEC's is the exact CPU's where MSR[PR] is set (it's privileged).
+	I_TIME,
+	// lmw and stmw (load: lmw; imm: the displacement): word loads or stores of rD to r31 from rA (or 0)
+	// plus imm, through compiled code's accesses; the exact CPU's where the address is misaligned or
+	// MSR[LE] is set (the alignment exception).
+	I_MULTI,
+	// tw and twi: where the trap's condition doesn't hold, nothing but its cycles; else the exact CPU
+	// runs it (and takes the trap). imm: twi's immediate.
+	I_TRAP,
 	// Instructions that do nothing here but take a cycle: sync, eieio and the cache hints.
 	I_NOP,
 	// isync: the fetch is translated afresh.
 	I_ISYNC,
 	// Everything else, run by the exact CPU as an instruction of its own within compiled code: the
-	// MSR, segment, BAT and TLB instructions, the SPRs other than LR, CTR and XER, mftb, sc, rfi,
-	// traps, divides, the overflow-setting (OE) forms, loads and stores of several registers,
-	// lwarx and stwcx., dcbz, icbi, floating-point arithmetic with Rc, compares and FPSCR
-	// instructions, and illegal instructions.
+	// MSR's changes, segment, BAT and TLB instructions, the SPRs not above, mftb, sc, rfi,
+	// divides, the overflow-setting (OE) forms, string loads and stores, lwarx and stwcx., dcbz,
+	// icbi, floating-point instructions with Rc, and illegal instructions.
 	I_EXECUTE,
 };
 
@@ -67,7 +84,10 @@ enum AluOp {
 };
 
 enum FmoveOp { FMOVE_FMR, FMOVE_FNEG, FMOVE_FABS, FMOVE_FNABS };
-enum SprOp { SPR_MFLR, SPR_MFCTR, SPR_MFXER, SPR_MTLR, SPR_MTCTR, SPR_MTXER, SPR_MFCR, SPR_MTCRF };
+enum SprOp {
+	SPR_MFLR, SPR_MFCTR, SPR_MFXER, SPR_MTLR, SPR_MTCTR, SPR_MTXER, SPR_MFCR, SPR_MTCRF,
+	SPR_MFMSR, SPR_MFSPR, SPR_MTSPR,
+};
 
 // One decoded instruction. Each kind uses the fields in its group and leaves the rest alone.
 struct Inst {
@@ -115,6 +135,26 @@ struct Inst {
 	// mtcrf: the fields' mask.
 	uint32_t crm;
 };
+
+// Where in struct PPC the SPRs compiled code moves itself (SPR_MFSPR, SPR_MTSPR) are, or -1. (mtspr of
+// HASH1 and HASH2, which are read-only, isn't one of them: decodeInst leaves it to the exact CPU.)
+static inline int sprOffset(unsigned spr) {
+	switch (spr) {
+	case 976: return (int) offsetof(struct PPC, dmiss);
+	case 977: return (int) offsetof(struct PPC, dcmp);
+	case 978: return (int) offsetof(struct PPC, hash1);
+	case 979: return (int) offsetof(struct PPC, hash2);
+	case 980: return (int) offsetof(struct PPC, imiss);
+	case 981: return (int) offsetof(struct PPC, icmp);
+	case 982: return (int) offsetof(struct PPC, rpa);
+	case 18: return (int) offsetof(struct PPC, dsisr);
+	case 19: return (int) offsetof(struct PPC, dar);
+	case 26: return (int) offsetof(struct PPC, srr0);
+	case 27: return (int) offsetof(struct PPC, srr1);
+	case 272: case 273: case 274: case 275: return (int) offsetof(struct PPC, sprg) + 4 * (int) (spr - 272);
+	}
+	return -1;
+}
 
 void decodeInst(struct Inst*, uint32_t address, uint32_t opcode);
 bool instEndsBlock(const struct Inst*);

@@ -18,6 +18,7 @@
 #define backendPatchJump ppcBackendPatchJump
 #define backendReset ppcBackendReset
 #define jitSlowAccess ppcJitSlowAccess
+#define jitDeviceAccess ppcJitDeviceAccess
 #define jitFetchPage ppcJitFetchPage
 #define jitHelperExecute ppcJitHelperExecute
 #define jitNameCode ppcJitNameCode
@@ -306,6 +307,7 @@ struct Jit {
 	uint64_t idleSkippedCycles;
 	uint64_t executes;
 	uint64_t slowAccesses;
+	uint64_t deviceAccesses;
 };
 
 // Returned by a helper for compiled code to leave with the state as the exact CPU left it.
@@ -333,6 +335,10 @@ void jitNameBlock(const struct Block*, const void* end);
 // A load or store compiled code couldn't make inline, at an effective address, the instruction's state
 // already in the CPU's: the value loaded, or JIT_EXACT when it took an exception.
 uint64_t jitSlowAccess(struct Jit*, int kind, uint32_t address, uint64_t value);
+// An aligned access in big-endian mode that compiled code translated itself (untranslated, or through
+// a translation jitSlowAccess kept) to a physical address outside the RAM and ROM: the board's bus
+// there, as jitSlowAccess makes it, without translating again.
+uint64_t jitDeviceAccess(struct Jit*, int kind, uint32_t pa, uint64_t value);
 int jitFetchPage(struct Jit*, uint32_t pc);
 
 // Whether compiled code for the block with this key starts by leaving for the run loop once a run

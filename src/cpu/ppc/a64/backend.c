@@ -289,9 +289,10 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	uint8_t* notRam = aBcond(e, C_HS, NULL);
 	uint8_t* codeHere = NULL;
 	if (store) {
-		aLsrImm(e, 3, 0, CODE_PAGE_SHIFT);
-		aAddImmX(e, 4, R_JIT, JOFF(codePages));
-		aLdst(e, L_LDRB, 3, 4, 3, L_UXTW);
+		// a word compiled code was made from (its code map's; a doubleword's two)
+		ldJit(e, 4, JOFF(codeMap), 8);
+		aLsrImm(e, 3, 0, 2);
+		aLdst(e, kind == MEM_STORE64 ? L_LDRH : L_LDRB, 3, 4, 3, L_UXTW);
 		codeHere = aCbnz(e, 3, NULL);
 	}
 	switch (kind) {
@@ -354,16 +355,28 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	accessField(e, true, 7, 6, tlbTable + 4, 4);
 	aDp(e, A_ADD, 0, 1, 7, S_LSL, 0);
 	aB(e, havePa);
+	// A device (the physical address in w0, neither RAM nor, for a load, ROM): the counts into the
+	// state, and the board's bus (jitDeviceAccess), the translation already made.
+	patchHere(e, notRom ? notRom : notRam);
+	aPush(e, LR, 1, 32);
+	aStp(e, 2, ZR, 16);
+	aBl(e, syncRoutine);
+	aMovX(e, 3, 2);
+	aMovX(e, 2, 0);
+	aMovImm(e, 1, (uint32_t) kind);
+	aMovX(e, 0, R_JIT);
+	callAbs(e, jitDeviceAccess);
+	aBl(e, reloadRoutine);
+	aLdrX(e, 1, SP, 8);
+	aLdrX(e, 2, SP, 16);
+	aLdrX(e, LR, SP, 0);
+	aAddImmX(e, SP, SP, 32);
+	aRet(e);
 	// The slow path: the counts into the state, and the exact CPU's access.
 	patchHere(e, le);
 	patchHere(e, noXlate);
 	if (misaligned) {
 		patchHere(e, misaligned);
-	}
-	if (notRom) {
-		patchHere(e, notRom);
-	} else {
-		patchHere(e, notRam);
 	}
 	if (codeHere) {
 		patchHere(e, codeHere);
@@ -866,7 +879,88 @@ static void emitSpr(struct Ctx* c, const struct Inst* in) {
 		aDp(e, A_ORR, 1, 1, 0, S_LSL, 0);
 		stCpu(e, 1, OFF(cr), 4);
 		break;
+	default:
+		// The privileged ones: the exact CPU's where MSR[PR] is set (it takes the exception).
+		ldCpu(e, 0, OFF(msr), 4);
+		tstImm(e, 0, PPC_MSR_PR, 16);
+		stepIf(c, C_NE, in);
+		if (in->op == SPR_MFMSR) {
+			storeGpr(e, in->rd, 0);
+		} else if (in->op == SPR_MFSPR) {
+			ldCpu(e, 0, (uint32_t) sprOffset(in->imm), 4);
+			storeGpr(e, in->rd, 0);
+		} else {
+			loadGpr(e, 0, in->rd);
+			stCpu(e, 0, (uint32_t) sprOffset(in->imm), 4);
+		}
+		break;
 	}
+}
+
+// mftb and mfspr of DEC (I_TIME): ppc.inc's ppc_tb and ppc_dec at this instruction's cycle, which
+// comes before the decrementer's next underflow (decZero - cycles > 0).
+static void emitTime(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	if (in->op == 2) {
+		ldCpu(e, 0, OFF(msr), 4);
+		tstImm(e, 0, PPC_MSR_PR, 16);
+		stepIf(c, C_NE, in);
+	}
+	ldJit(e, 0, JOFF(runEnd), 4);
+	aDp(e, A_ADD, 0, R_CYC, 0, S_LSL, 0);
+	if (c->pendCost) {
+		aMovImm(e, 1, (uint32_t) c->pendCost);
+		aDp(e, A_ADD, 0, 0, 1, S_LSL, 0);
+	}
+	ldJit(e, 1, JOFF(baseCycles), 8);
+	aDp(e, A_ADD | W64, 0, 1, 0, S_LSL, 0);
+	ldCpu(e, 2, OFF(tbDivider), 4);
+	if (in->op == 2) {
+		// ceil((decZero - cycles) / divider) - 1
+		ldCpu(e, 1, OFF(decZero), 8);
+		aDp(e, A_SUB | W64, 0, 1, 0, S_LSL, 0);
+		aDp(e, A_ADD | W64, 0, 0, 2, S_LSL, 0);
+		aDpImm(e, A_SUB_IMM | W64, 0, 0, 1);
+		emit32(e, 0x9AC00800 | (2u << 16) | (0u << 5) | 0u);   // udiv x0, x0, x2
+		aDpImm(e, A_SUB_IMM, 0, 0, 1);
+	} else {
+		ldCpu(e, 1, OFF(tbCycles), 8);
+		aDp(e, A_SUB | W64, 0, 0, 1, S_LSL, 0);
+		emit32(e, 0x9AC00800 | (2u << 16) | (0u << 5) | 0u);   // udiv x0, x0, x2
+		ldCpu(e, 1, OFF(tbBase), 8);
+		aDp(e, A_ADD | W64, 0, 0, 1, S_LSL, 0);
+		if (in->op == 1) {
+			aLsrImmX(e, 0, 0, 32);
+		}
+	}
+	storeGpr(e, in->rd, 0);
+}
+
+// tw and twi: the exact CPU's where the trap's condition holds (TO's bits: less, greater, equal, less
+// and greater unsigned), else nothing.
+static void emitTrap(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	unsigned const to = in->rd;
+	if (!to) {
+		return;
+	}
+	static const int conds[5] = { C_LT, C_GT, C_EQ, C_LO, C_HI };
+	loadGpr(e, 0, in->ra);
+	if (in->opcode >> 26 == 3) {
+		aMovImm(e, 1, in->imm);
+	} else {
+		loadGpr(e, 1, in->rb);
+	}
+	aMovImm(e, 2, 1);
+	aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+	aMovImm(e, 3, 0);
+	for (int k = 0; k < 5; ++k) {
+		if (to & (16 >> k)) {
+			aCsel(e, 3, 2, 3, conds[k]);
+		}
+	}
+	cmpImm(e, 3, 0, 16);
+	stepIf(c, C_NE, in);
 }
 
 static int memKind(const struct Inst* in) {
@@ -898,6 +992,34 @@ static void storeAccessState(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	stCpuImm(e, OFF(pc), in->address, 4);
 	stCpuImm(e, OFF(op), in->opcode, 4);
+}
+
+// lmw and stmw: the address in w24 across the accesses, each a word's through the memory routines
+// (one that takes an exception leaves for the exact CPU, the registers before it done, as the exact
+// CPU leaves them).
+static void emitMulti(struct Ctx* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	syncState(c);
+	storeAccessState(c, in);
+	emitEa(c, in);
+	tstImm(e, 1, 3, 16);
+	stepIf(c, C_NE, in);
+	ldCpu(e, 0, OFF(msr), 4);
+	tstImm(e, 0, PPC_MSR_LE, 16);
+	stepIf(c, C_NE, in);
+	aMov(e, R_UPD, 1);
+	for (int r = in->rd; r < 32; ++r) {
+		if (r > in->rd) {
+			aDpImm(e, A_ADD_IMM, 1, R_UPD, (unsigned) (4 * (r - in->rd)));
+		}
+		if (in->load) {
+			aBl(e, c->jit->memRoutines[MEM_LOAD32]);
+			storeGpr(e, r, 0);
+		} else {
+			loadGpr(e, 2, r);
+			aBl(e, c->jit->memRoutines[MEM_STORE32]);
+		}
+	}
 }
 
 static void emitMem(struct Ctx* c, const struct Inst* in) {
@@ -1208,10 +1330,19 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 		case I_FARITH:
 			emitFArith(c, in);
 			break;
+		case I_TRAP:
+			emitTrap(c, in);
+			break;
+		case I_TIME:
+			emitTime(c, in);
+			break;
 		case I_FMEM:
 		case I_MEM:
+		case I_MULTI:
 			if (in->kind == I_FMEM) {
 				emitFMem(c, in);
+			} else if (in->kind == I_MULTI) {
+				emitMulti(c, in);
 			} else {
 				emitMem(c, in);
 			}
