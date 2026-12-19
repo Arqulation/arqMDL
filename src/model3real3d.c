@@ -771,6 +771,128 @@ static inline float lightDot(float nx, float ny, float nz, Matrix transform) {
 // 1, over 255): worked out once, at power-on, for every byte.
 static float normal[256], shade[256];
 
+// ---- Video ROM models that surely clip whole
+//
+// A video ROM model's box: the least and most of its vertices' fixed-point x, y and z, found once by
+// walking it as drawModel does (the video ROMs don't change). Where all eight corners of the box, through
+// the model's transform, are behind the eye, or all outside one plane of the view with room to spare for
+// the rounding of a vertex's own transform, every vertex is, so surelyClipped holds for every polygon and
+// the model draws nothing: then it isn't walked.
+enum { BOUNDS_SLOTS = 1 << 14, BOUNDS_PROBES = 16, BOUNDS_POLYGONS = 65536 };
+static struct ModelBounds {
+	uint32_t addr;
+	uint8_t state;  // 0 an empty slot, 1 the box found, 2 none (no vertices, or too long a model)
+	int32_t lo[3], hi[3];
+} bounds[BOUNDS_SLOTS];
+
+static void boundsWalk(uint32_t addr, struct ModelBounds* b) {
+	uint32_t index = addr;
+	bool first = true, last = false, any = false;
+	unsigned written = 0;  // the vertex slots a polygon has filled (one sharing any other is no)
+	for (int i = 0; i < 3; i++) {
+		b->lo[i] = INT32_MAX;
+		b->hi[i] = INT32_MIN;
+	}
+	b->state = 2;
+	for (int count = 0; !last; count++) {
+		if (count == BOUNDS_POLYGONS) {
+			return;
+		}
+		uint32_t header[7];
+		for (int i = 0; i < 7; i++) {
+			header[i] = vromWord(index++);
+		}
+		if ((first && (header[0] & 0x0f) != 0) || header[6] == 0 || (header[0] & 0x300) == 0x300) {
+			break;
+		}
+		first = false;
+		last = (header[1] & 0x4) != 0;
+		int const n = (header[0] & 0x40) ? 4 : 3;
+		if (header[0] & 0xf & ~written) {
+			return;
+		}
+		int vi = 0;
+		for (int v = 0; v < 4; v++) {
+			vi += (header[0] >> v) & 1;
+		}
+		written |= (1u << (vi > n ? vi : n)) - 1;
+		for (; vi < n; vi++) {
+			for (int i = 0; i < 3; i++) {
+				int32_t const c = (int32_t) vromWord(index++) >> 8;
+				b->lo[i] = c < b->lo[i] ? c : b->lo[i];
+				b->hi[i] = c > b->hi[i] ? c : b->hi[i];
+			}
+			index++;  // (its texture's u and v)
+			any = true;
+		}
+		if ((header[6] & 0x400) && (((header[3] >> 3) & 7) >= 6 || (header[3] & 7) >= 6)) {
+			break;
+		}
+	}
+	b->state = any ? 1 : 2;
+}
+
+static const struct ModelBounds* boundsOf(uint32_t addr) {
+	uint32_t h = (addr * 0x9e3779b1u) >> 18;
+	for (int i = 0; i < BOUNDS_PROBES; i++, h = (h + 1) & (BOUNDS_SLOTS - 1)) {
+		struct ModelBounds* const b = &bounds[h];
+		if (b->state && b->addr == addr) {
+			return b->state == 1 ? b : NULL;
+		}
+		if (!b->state) {
+			b->addr = addr;
+			boundsWalk(addr, b);
+			return b->state == 1 ? b : NULL;
+		}
+	}
+	return NULL;
+}
+
+// Whether every vertex in the box, through vp as multiplyVector has it, is sure to pass surelyClipped:
+// each corner's terms worked out in double, with each of its clip coordinates given room for a float
+// transform's rounding (1/100000 of the sum of its terms' sizes, many times the most a vertex's can be off),
+// and surelyClipped's margin taken a little wider. (A corner far enough out for a float to overflow is no.)
+static bool modelSurelyClipped(const struct ModelBounds* b, const Matrix vp, float fraction) {
+	double val[8][4], size[8][4];
+	for (int c = 0; c < 8; c++) {
+		double const pos[3] = {(double) ((c & 1) ? b->hi[0] : b->lo[0]) * fraction,
+			(double) ((c & 2) ? b->hi[1] : b->lo[1]) * fraction, (double) ((c & 4) ? b->hi[2] : b->lo[2]) * fraction};
+		for (int j = 0; j < 4; j++) {
+			double v = vp[3][j], z = fabs((double) vp[3][j]);
+			for (int k = 0; k < 3; k++) {
+				v += pos[k] * vp[k][j];
+				z += fabs(pos[k] * vp[k][j]);
+			}
+			if (!(z < 1e30)) {
+				return false;
+			}
+			val[c][j] = v;
+			size[c][j] = z;
+		}
+	}
+	bool behind = true;
+	for (int c = 0; c < 8 && behind; c++) {
+		behind = val[c][3] + 1e-5 * size[c][3] < 0.999 * (double) 0.000001f;
+	}
+	if (behind) {
+		return true;
+	}
+	for (int axis = 0; axis < 3; axis++) {
+		for (int sign = 0; sign < 2; sign++) {
+			bool out = true;
+			for (int c = 0; c < 8 && out; c++) {
+				double const a = sign ? val[c][axis] : -val[c][axis], w = val[c][3];
+				double const room = 1e-5 * (size[c][axis] + size[c][3]);
+				out = a - w > 1.001e-4 * (fabs(a) + fabs(w) + room) + room;
+			}
+			if (out) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void drawModel(uint32_t addr) {
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
@@ -788,6 +910,12 @@ static void drawModel(uint32_t addr) {
 	memcpy(transform, w.stack[w.stackPtr], sizeof(transform));
 	multiply(transform, coord, transform);
 	multiply(transform, w.projection, vp);
+	if (vrom) {
+		const struct ModelBounds* const b = boundsOf(addr);
+		if (b && modelSurelyClipped(b, vp, fraction)) {
+			return;
+		}
+	}
 	memset(prev, 0, sizeof(prev));
 
 	while (!last) {
@@ -1660,4 +1788,5 @@ void model3Real3dPower(int boardStep) {
 	vrom2 = r4->data;
 	vrom2Size = r4->data ? r4->size : 0;
 	vromStart = vrom1Size <= 0x1000000 ? 0x1000000 : 0;
+	memset(bounds, 0, sizeof(bounds));
 }
