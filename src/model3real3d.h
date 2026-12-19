@@ -14,12 +14,22 @@
 
 #include "model3video.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // At power-on: the set's video ROMs (MAME's interleave_vroms) and the board's Step (0x10 to 0x21).
 void model3Real3dPower(int step);
-// The display list's end: the textures in the FIFO uploaded, then the scene drawn into r->fb.
+// The display list's end: the textures in the FIFO uploaded, then the scene drawn into r->fb (on the
+// drawing thread, with model3Real3dThread: done once model3Real3dWait returns).
 void model3Real3dRender(struct M3Real3D* r);
+// The scene drawn on a thread of its own, where the machine has a second core, while the board runs
+// on: with the same pictures. Off until asked for.
+bool model3Real3dThread(bool on);
+// Returns once the scene handed to the thread is drawn (at once if none is): before r->fb, the texture
+// sheets or the triangle count are read or written.
+void model3Real3dWait(void);
+// A word of the display list's (ram 0), culling (1) or polygon RAM (2) written, at word (its index).
+void model3Real3dWritten(int ram, uint32_t word);
 // A texture from the video ROMs: its header, and the address of its data there (in 32-bit words).
 void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t header);
 // After a state is loaded: the textures decoded from texture RAM are dropped.

@@ -13,6 +13,7 @@
 
 #include "model3real3d.h"
 #include "mdl.h"
+#include "mdlthread.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -371,6 +372,7 @@ static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* 
 }
 
 void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t header) {
+	model3Real3dWait();
 	struct TexSource const s = {NULL, 0, address};
 	upload(r, header, &s);
 }
@@ -415,6 +417,7 @@ static void invalidate(int page, int x, int y, int w, int h) {
 }
 
 void model3Real3dLoaded(void) {
+	model3Real3dWait();
 	texDirty = ~0ull;  // (a GPU renderer takes the whole texture RAM again)
 	for (int p = 0; p < 2; p++) {
 		for (int ty = 0; ty < 32; ty++) {
@@ -520,6 +523,8 @@ struct Tri {
 
 static struct {
 	const struct M3Real3D* r;
+	// the memory the walk reads: the Real3D's own, or the drawing thread's copy of it (model3Real3dThread)
+	const uint32_t *displayList, *culling, *polygon;
 	Matrix stack[MATRIX_STACK];
 	int stackPtr;
 	Matrix projection, coordinateSystem;
@@ -547,9 +552,9 @@ static float zb[FB_W * FB_H];
 static inline uint32_t mem(uint32_t address) {
 	if (address & 0x800000) {
 		uint32_t const i = address & 0x7fffff;
-		return i < 0x100000 / 4 ? w.r->displayList[i] : 0;
+		return i < 0x100000 / 4 ? w.displayList[i] : 0;
 	}
-	return address < 0x400000 / 4 ? w.r->culling[address] : 0;
+	return address < 0x400000 / 4 ? w.culling[address] : 0;
 }
 
 static inline float memf(uint32_t address) {
@@ -674,7 +679,7 @@ static int clipAll(struct ClipVertex* v, int n) {
 // A model's words: from the video ROMs, or (below their first 4 MB, which it overlays) the polygon RAM,
 // by where the model starts. (A model running on past the polygon RAM's end reads 0 there.)
 static inline uint32_t modelWord(bool vrom, uint32_t a) {
-	return vrom ? vromWord(a) : a < 0x100000 ? w.r->polygon[a] : 0;
+	return vrom ? vromWord(a) : a < 0x100000 ? w.polygon[a] : 0;
 }
 
 struct Vertex {
@@ -769,7 +774,7 @@ static void drawModel(uint32_t addr) {
 		memcpy(prev, vertex, sizeof(prev));
 
 		uint32_t color = (header[1] & 0x2) ? (header[4] >> 8) & 0xffffff
-			: w.r->polygon[0x400 + ((header[4] >> 8) & 0x7ff)];
+			: w.polygon[0x400 + ((header[4] >> 8) & 0x7ff)];
 		if (header[4] & 0x80) {
 			// The translator map (Supermodel's reading; MAME has none): the colour times 16, so a
 			// textured polygon colored 101010 is drawn at the texture's own colors, not near black.
@@ -1339,6 +1344,7 @@ static void toScene(const struct M3Real3D* r) {
 }
 
 void model3Real3dScene(struct Model3Scene* s) {
+	model3Real3dWait();
 	scene = s;
 	texDirty = ~0ull;
 	listNew = anyList = false;
@@ -1359,7 +1365,61 @@ void model3Real3dField(struct Model3Scene* s) {
 
 static void traverse(struct M3Real3D* r);
 
+// ---- The drawing on a thread of its own (model3Real3dThread)
+
+// With the thread, the walk reads a copy of the display list's, culling and polygon RAM, made at the
+// list's end from the 64 KB pages written since the last copy (model3Real3dWritten), while the board
+// runs on and writes the RAM again. Everything else the drawing touches (the texture sheets and the
+// textures decoded from them, the frame buffer, the triangle count) the board leaves alone until it has
+// waited for it (model3Real3dWait). Not state: the copy is whole again after a load.
+static bool threaded;
+static struct M3Real3D* drawing;   // the Real3D being drawn on the thread, or NULL
+static struct {
+	uint32_t displayList[0x100000 / 4];
+	uint32_t culling[0x400000 / 4];
+	uint32_t polygon[0x400000 / 4];
+} copy;
+static uint64_t dirty[3] = {~0ull, ~0ull, ~0ull};   // displayList (16 pages), culling, polygon (64 each)
+
+void model3Real3dWritten(int ram, uint32_t word) {
+	dirty[ram] |= 1ull << (word >> 14 & 63);
+}
+
+void model3Real3dWait(void) {
+	if (drawing) {
+		mdlThreadWait(MDL_THREAD_DRAW);
+		drawing = NULL;
+	}
+}
+
+static void drawJob(void) {
+	traverse(drawing);
+}
+
+bool model3Real3dThread(bool on) {
+	model3Real3dWait();
+	if (on) {
+		threaded = mdlThreadStart(MDL_THREAD_DRAW);
+	} else {
+		mdlThreadStop(MDL_THREAD_DRAW);
+		threaded = false;
+	}
+	dirty[0] = dirty[1] = dirty[2] = ~0ull;
+	return threaded;
+}
+
+static void copyDirty(uint32_t* to, const uint32_t* from, uint64_t* bits, size_t words) {
+	size_t const pages = words >> 14;
+	uint64_t d = *bits & (pages >= 64 ? ~0ull : (1ull << pages) - 1);
+	*bits = 0;
+	for (; d; d &= d - 1) {
+		size_t const at = (size_t) __builtin_ctzll(d) << 14;
+		memcpy(to + at, from + at, (size_t) 4 << 14);
+	}
+}
+
 void model3Real3dRender(struct M3Real3D* r) {
+	model3Real3dWait();
 	uint32_t i = 0;
 	while (i < r->textureFifoPos) {
 		uint32_t const length = r->textureFifo[i] / 2 + 2;
@@ -1371,6 +1431,20 @@ void model3Real3dRender(struct M3Real3D* r) {
 		i += length;
 	}
 	r->textureFifoPos = 0;
+	if (threaded && !scene) {
+		copyDirty(copy.displayList, r->displayList, &dirty[0], sizeof(copy.displayList) / 4);
+		copyDirty(copy.culling, r->culling, &dirty[1], sizeof(copy.culling) / 4);
+		copyDirty(copy.polygon, r->polygon, &dirty[2], sizeof(copy.polygon) / 4);
+		w.displayList = copy.displayList;
+		w.culling = copy.culling;
+		w.polygon = copy.polygon;
+		drawing = r;
+		mdlThreadRun(MDL_THREAD_DRAW, drawJob);
+		return;
+	}
+	w.displayList = r->displayList;
+	w.culling = r->culling;
+	w.polygon = r->polygon;
 	traverse(r);
 }
 
@@ -1416,7 +1490,12 @@ static void traverse(struct M3Real3D* r) {
 }
 
 void model3Real3dRedraw(struct M3Real3D* r) {
+	model3Real3dWait();
+	dirty[0] = dirty[1] = dirty[2] = ~0ull;
 	if (scene) {
+		w.displayList = r->displayList;
+		w.culling = r->culling;
+		w.polygon = r->polygon;
 		uint64_t const triangles = model3Real3dTriangles;
 		traverse(r);
 		model3Real3dTriangles = triangles;
@@ -1426,9 +1505,11 @@ void model3Real3dRedraw(struct M3Real3D* r) {
 // ---- Power
 
 void model3Real3dPower(int boardStep) {
+	model3Real3dWait();
 	step = boardStep;
 	model3Real3dTriangles = 0;
 	listNew = anyList = false;
+	dirty[0] = dirty[1] = dirty[2] = ~0ull;
 	model3Real3dLoaded();
 	const struct MdlRegionData* const r3 = &mdlGame.region[MDL_REGION_USER3];
 	const struct MdlRegionData* const r4 = &mdlGame.region[MDL_REGION_USER4];

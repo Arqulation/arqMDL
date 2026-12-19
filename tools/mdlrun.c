@@ -5,7 +5,7 @@
 // mdlrun runs a set without a frontend:
 //
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
-//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-state file]
+//          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-picturelog file] [-state file]
 //          [-from file]
 //          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip
 //
@@ -26,6 +26,7 @@
 // again from it: the state saved again straight after the load, the picture and the sound from that
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't); with
 // -gpu, so must the GPU's first picture from the state and its last.
+// -picturelog writes each frame's picture's CRC to a file, a line a frame.
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
@@ -204,7 +205,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-from file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip\n";
+		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -212,6 +213,7 @@ int main(int argc, char** argv) {
 	const char* tgpTracePath = NULL;
 	const char* sndTracePath = NULL;
 	const char* wavPath = NULL;
+	FILE* pictureLog = NULL;
 	const char* shotPath = NULL;
 	const char* gpuName = NULL;
 	int scaleAsked = 1;
@@ -263,6 +265,11 @@ int main(int argc, char** argv) {
 			scaleAsked = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "-pictures")) {
 			pictures = true;
+		} else if (!strcmp(argv[i], "-picturelog") && i + 1 < argc) {
+			if (!(pictureLog = fopen(argv[++i], "w"))) {
+				fprintf(stderr, "mdlrun: %s couldn't be written\n", argv[i]);
+				return 1;
+			}
 		} else if (!strcmp(argv[i], "-mode") && i + 1 < argc && (!strcmp(argv[i + 1], "exact") || !strcmp(argv[i + 1], "balanced") ||
 			!strcmp(argv[i + 1], "fast"))) {
 			i++;
@@ -417,6 +424,8 @@ int main(int argc, char** argv) {
 	}
 	if ((drawThread || frameLines >= 0) && model2Active) {
 		model2SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M2_DRAW_LINES : 0, drawThread);
+	} else if (model3Active) {
+		model3SetDrawing(drawThread);
 	} else if (drawThread || frameLines >= 0) {
 		model1SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M1_DRAW_LINES : 0, drawThread);
 	}
@@ -465,6 +474,9 @@ int main(int argc, char** argv) {
 		if (pictures) {
 			everyPicture = crc32(everyPicture, mdlVideo, sizeof(mdlVideo));
 		}
+		if (pictureLog) {
+			fprintf(pictureLog, "%08x\n", crc32(0, mdlVideo, sizeof(mdlVideo)));
+		}
 		if (state) {
 			soundFromState = crc32(soundFromState, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		}
@@ -495,6 +507,7 @@ int main(int argc, char** argv) {
 			}
 		}
 		if (model3Active) {
+			model3Real3dWait();
 			const struct Model3Counts* m = &model3Counts;
 			printf("PowerPC: %llu instructions, at %08x%s; %llu unmapped accesses (last %08x)\n",
 				(unsigned long long) m->instructions, m->pc, model3Stopped() ? " (checkstopped)" : "",

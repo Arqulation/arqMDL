@@ -401,6 +401,7 @@ static void jitStart(void) {
 static void pcProfileWrite(void);
 
 void model3Unload(void) {
+	model3Real3dWait();
 	pcProfileWrite();
 #ifdef ARQMDL_PPC_JIT
 	jitStop();
@@ -775,7 +776,10 @@ static void bridgeDataWrite(uint64_t data, uint64_t mask) {
 
 // ---- The Real3D: its memory, its DMA, and the display list's end (which will draw)
 
+static void composeNow(void);
+
 static void displayListEnd(void) {
+	composeNow();   // (the last field's 3D, before this list draws over it)
 	// the textures in the FIFO are uploaded, then the display list drawn
 	uint32_t i = 0;
 	while (i < m3.real3d.textureFifoPos) {
@@ -835,10 +839,12 @@ static void real3dDma(uint32_t src, uint32_t dst, int length, int byteswap) {
 		return;
 	}
 	uint32_t d = (dst & 0xffffff) / 4;
+	int const ram = to == m3.real3d.displayList ? 0 : to == m3.real3d.culling ? 1 : 2;
 	for (int i = 0; i < length; i += 4, src += 4, d++) {
 		uint32_t const w = rd32(src);
 		if (d < size) {
 			to[d] = byteswap ? __builtin_bswap32(w) : w;
+			model3Real3dWritten(ram, d);
 		}
 	}
 	model3Counts.dmaWords += (uint64_t) length / 4;
@@ -1619,6 +1625,7 @@ static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
 	if ((a >= 0x8e000000 && a < 0x8e100000) || (a >= 0x98000000 && a < 0x98100000)) {
 		uint32_t* to = a < 0x98000000 ? m3.real3d.displayList : m3.real3d.polygon;
 		uint32_t const o = (a & 0xfffff) / 8 * 2;
+		model3Real3dWritten(a < 0x98000000 ? 0 : 2, o);
 		if (lanes(mask, 63, 32)) {
 			to[o] = __builtin_bswap32((uint32_t) (data >> 32));
 		}
@@ -1723,13 +1730,47 @@ void model3SetFastFp(bool on) {
 	ppc_fpFast = on;
 }
 
+// With the drawing thread (model3SetDrawing): frames end at frameEnd, M3_DRAW_LINES after the vertical
+// blank, where the field's tile layers were drawn into back and front (composePending) to have the 3D
+// laid between them once it is drawn: at the frame's end, or before the next display list draws. Not
+// state: frames end with it done.
+static bool drawThreaded;
+static uint32_t frameEnd;
+static bool composePending;
+static uint32_t composeBack[MDL_VIDEO_WIDTH * MDL_VIDEO_HEIGHT], composeFront[MDL_VIDEO_WIDTH * MDL_VIDEO_HEIGHT];
+
+static void composeNow(void) {
+	if (!composePending) {
+		return;
+	}
+	composePending = false;
+	model3Real3dWait();
+	const uint32_t* const fb = m3.real3d.fb;
+	for (int i = 0; i < 496 * 384; i++) {
+		uint32_t const f = composeFront[i];
+		mdlVideo[i] = f != 0xff000000 ? f : fb[i] & 0xff000000 ? fb[i] & 0xffffff : composeBack[i];
+	}
+}
+
+void model3SetDrawing(bool thread) {
+	composeNow();
+	drawThreaded = model3Real3dThread(thread);
+	frameEnd = drawThreaded ? (M3_VBLANK_LINE + M3_DRAW_LINES) % M3_LINES : 0;
+}
+
 void model3RunFrame(void) {
 	do {
 		if (m3.line == M3_VBLANK_LINE) {
 			if (scene) {
+				model3Real3dWait();
 				model3VideoLayers(&m3.tilegen, scene->back, scene->front);
 				model3Real3dField(scene);
+			} else if (drawThreaded) {
+				composeNow();
+				model3VideoLayers(&m3.tilegen, composeBack, composeFront);
+				composePending = true;
 			} else {
+				model3Real3dWait();
 				model3VideoDraw(&m3.tilegen, m3.real3d.fb, mdlVideo);
 			}
 		}
@@ -1742,7 +1783,8 @@ void model3RunFrame(void) {
 		runEdges();
 		m3.lineStart = end;
 		m3.line = (m3.line + 1) % M3_LINES;
-	} while (m3.line != 0);
+	} while (m3.line != frameEnd);
+	composeNow();
 	model3Counts.instructions = ppc.insn;
 	model3Counts.pc = ppc.pc;
 	if (runLog) {
@@ -1801,6 +1843,8 @@ static const struct {
 static const uint32_t mechSets[] = {0x20dedfd9, 0xcf3bdc5e, 0x9232e1df};
 
 void model3Power(void) {
+	model3Real3dWait();
+	composePending = false;
 	const struct MdlSet* set = mdlGame.set;
 	memset(&m3, 0, sizeof(m3));
 	memset(&model3Counts, 0, sizeof(model3Counts));
@@ -1903,6 +1947,8 @@ size_t model3StateSize(void) {
 }
 
 void model3StateSave(void* data) {
+	composeNow();
+	model3Real3dWait();
 	uint8_t* p = data;
 	uint32_t sizes[3];
 	soundSizes(sizes);
@@ -1934,6 +1980,8 @@ bool model3StateLoad(const void* data, size_t size) {
 	if (memcmp(sizes, want, sizeof(sizes)) != 0) {
 		return false;
 	}
+	model3Real3dWait();
+	composePending = false;
 	memcpy(&m3, p, sizeof(m3));
 	model3Real3dLoaded();
 	model3Real3dRedraw(&m3.real3d);

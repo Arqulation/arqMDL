@@ -368,6 +368,8 @@ void mdlThreads(bool on) {
 		model1SetDrawing(on ? M1_DRAW_LINES : 0, on);
 	} else if (model2()) {
 		model2SetDrawing(on ? M2_DRAW_LINES : 0, on);
+	} else if (model3()) {
+		model3SetDrawing(on);
 	}
 	model1sndThread(on);
 }

@@ -22,6 +22,7 @@ enum {
 	M3_LINE_PIXELS = 656,   // 16 MHz pixels a line
 	M3_LINES = 424,
 	M3_VBLANK_LINE = 384,
+	M3_DRAW_LINES = 212,    // with the drawing thread, a frame ends this many lines after its field
 	M3_NVRAM_BYTES = 0x20000 + 128,  // the backup RAM, then the EEPROM
 };
 
@@ -37,6 +38,11 @@ void model3SetScene(struct Model3Scene* scene);
 // identical, with single precision's multiply-adds at times a unit off in their last place and the
 // FPSCR's inexact and exception bits not kept. Off until asked for; kept over loads.
 void model3SetFastFp(bool on);
+// The 3D drawn on a thread of its own, where the machine has a second core, while the board runs on: a
+// frame then ends M3_DRAW_LINES after its field (the tile layers drawn at the vertical blank, the 3D
+// laid between them there), not just after it, with the same pictures and sound. Off until asked for;
+// kept over loads.
+void model3SetDrawing(bool thread);
 bool model3Stopped(void);
 void model3NvramSave(uint8_t* data);
 void model3NvramLoad(const uint8_t* data);
