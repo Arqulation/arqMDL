@@ -4683,6 +4683,17 @@ static void sharc_check_interrupts(void) {
 	}
 }
 
+// The wait-loop watch's place (sharc_execute_run): the instruction watched next, the one that last
+// failed four passes, and its misses so far. Only which passes are watched depends on them, never what
+// runs: forgotten at a reset or a state load.
+static uint32_t spinAt = ~0u, spinDropped = ~0u;
+static int spinMisses;
+
+static void sharc_spinForget(void) {
+	spinAt = spinDropped = ~0u;
+	spinMisses = 0;
+}
+
 // MAME's execute_run, its interpreter's branch: one timeslice, of sharc.icount cycles.
 static void sharc_execute_run(void) {
 	if (sharc.write_stalled) {
@@ -4713,9 +4724,9 @@ static void sharc_execute_run(void) {
 	// it has no timer): the slice's remaining cycles are then those passes, and are skipped. (A loop
 	// of one that does work, such as a counted vector operation, changes something each pass: after
 	// four passes that do, it isn't watched again until it ends.)
+	// (spinAt, spinDropped and spinMisses, above, are kept from slice to slice: the board's slices are
+	// a few dozen cycles, shorter than many a counted loop of one. Only a watched pass itself proves.)
 	static struct SHARC spinBefore;
-	uint32_t spinAt = ~0u, spinDropped = ~0u;
-	int spinMisses = 0;
 	while (sharc.icount > 0 && !sharc.idle && !sharc.write_stalled && !sharc.slice_abort) {
 		int const watch = sharc.daddr == spinAt;
 		uint32_t const touched = sharc_touched;
@@ -4736,7 +4747,14 @@ static void sharc_execute_run(void) {
 		SHARC_HOOK();
 #endif
 
-		sharc.opcode = sharc_pm_read48(sharc.pc);
+		{
+			// (sharc_pm_read48, its internal memory inline: where nearly every instruction is)
+			uint32_t const fetch = sharc.pc & 0xffffff;
+			unsigned n;
+			uint32_t offset;
+			sharc.opcode = sharc_pm_internal(fetch, &n, &offset) ? sharc_pm_r(n, offset)
+				: sharc_pm_read48(fetch);
+		}
 
 		// handle looping
 		if (!(sharc.stky & SHARC_LSEM) && (sharc.pc == sharc.laddr.addr)) {
@@ -4784,7 +4802,7 @@ static void sharc_execute_run(void) {
 			}
 		}
 
-		if (!sharc.write_stalled) {
+		if (!sharc.write_stalled && (sharc.dma_status & ((1u << 6) | (1u << 7)))) {
 			sharc_dma_run_cycle(6);
 			sharc_dma_run_cycle(7);
 		}
@@ -4859,17 +4877,20 @@ static void sharcAdvanceHalted(int cycles) {
 // A state loaded into sharc: whatever wait loop was proved is forgotten.
 static void sharcStateLoaded(void) {
 	sharc_spinning = 0;
+	sharc_spinForget();
 }
 
 // MAME's device_start: everything zero.
 static void sharcPower(void) {
 	sharc_spinning = 0;
+	sharc_spinForget();
 	memset(&sharc, 0, sizeof(sharc));
 	sharc_build_opcode_table();
 }
 
 static void sharcReset(int bootMode) {
 	sharc_spinning = 0;
+	sharc_spinForget();
 	sharc_build_opcode_table();
 	memset(sharc.blocks, 0, sizeof(sharc.blocks));
 
