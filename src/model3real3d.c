@@ -390,7 +390,23 @@ static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* 
 	invalidate(page, (int) (header & 0x3f), (int) ((header >> 7) & 0x1f), width, height);
 }
 
+// While the thread draws, textures from the video ROMs wait here, in order, to be uploaded once it has
+// drawn (model3Real3dWait): at the latest before the next display list's own uploads, as they would be
+// without the thread, since only the drawing reads the sheets.
+static struct {
+	struct M3Real3D* r;
+	uint32_t address, header;
+} vromQueue[4096];
+static int vromQueued;
+static bool drawingNow(void);
+
 void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t header) {
+	if (drawingNow() && vromQueued < (int) (sizeof(vromQueue) / sizeof(vromQueue[0]))) {
+		vromQueue[vromQueued].r = r;
+		vromQueue[vromQueued].address = address;
+		vromQueue[vromQueued++].header = header;
+		return;
+	}
 	model3Real3dWait();
 	struct TexSource const s = {NULL, 0, address};
 	upload(r, header, &s);
@@ -1408,11 +1424,20 @@ void model3Real3dWritten(int ram, uint32_t word) {
 	dirty[ram] |= 1ull << (word >> 14 & 63);
 }
 
+static bool drawingNow(void) {
+	return drawing != NULL;
+}
+
 void model3Real3dWait(void) {
 	if (drawing) {
 		mdlThreadWait(MDL_THREAD_DRAW);
 		drawing = NULL;
 	}
+	for (int i = 0; i < vromQueued; i++) {
+		struct TexSource const s = {NULL, 0, vromQueue[i].address};
+		upload(vromQueue[i].r, vromQueue[i].header, &s);
+	}
+	vromQueued = 0;
 }
 
 static void drawJob(void) {

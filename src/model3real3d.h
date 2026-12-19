@@ -25,8 +25,9 @@ void model3Real3dRender(struct M3Real3D* r);
 // The scene drawn on a thread of its own, where the machine has a second core, while the board runs
 // on: with the same pictures. Off until asked for.
 bool model3Real3dThread(bool on);
-// Returns once the scene handed to the thread is drawn (at once if none is): before r->fb, the texture
-// sheets or the triangle count are read or written.
+// Returns once the scene handed to the thread is drawn (at once if none is), with the textures from the
+// video ROMs that waited for it uploaded: before r->fb, the texture sheets or the triangle count are
+// read or written.
 void model3Real3dWait(void);
 // A word of the display list's (ram 0), culling (1) or polygon RAM (2) written, at word (its index).
 void model3Real3dWritten(int ram, uint32_t word);
