@@ -8,6 +8,10 @@ layout(location = 1) in float vIn;
 layout(location = 2) flat in uvec4 vA;
 layout(location = 3) flat in vec3 vFog;
 layout(location = 4) flat in uint vFogColor;
+layout(location = 5) in vec2 vAt;  // the pixel's place in the field
+layout(location = 6) flat in vec4 vSpot;
+layout(location = 7) flat in vec2 vSpotRange;
+layout(location = 8) flat in uvec3 vSpotBits;  // (z: a w to its distance, a float's bits)
 layout(location = 0) out vec4 o;
 
 // The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
@@ -104,12 +108,13 @@ uvec4 scaleBy(uvec4 c, uvec4 by) {
 }
 
 // The triangle's fog at the pixel's w, as model3real3d.c's fogged: the start plus density times
-// w, held to 0 to 1, times the polygon's fog intensity, of the fog color in 256ths.
+// w (the pixel's own, 1 over its 1/w), held to 0 to 1, times the polygon's fog intensity, of the fog
+// color in 256ths.
 uvec4 fogged(uvec4 c) {
 	if (!(vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0))) {
 		return c;
 	}
-	float f = clamp(vFog.x + (vP.x * vFog.y), 0.0, 1.0);
+	float f = clamp(vFog.x + ((1.0 / vP.y) * vFog.y), 0.0, 1.0);
 	uint k = min(uint((f * vFog.z * 256.0) + 0.5), 256u), j = 256u - k;
 	uvec4 fc = uvec4(0u, (vFogColor >> 16) & 255u, (vFogColor >> 8) & 255u, vFogColor & 255u);
 	return (c * j + fc * k) >> 8;
@@ -120,6 +125,47 @@ vec4 out8(uvec4 argb, float alpha) {
 	return vec4(vec3(argb.yzw) / 255.0, alpha);
 }
 
+// The pixel lit by in8 and fogged, with its viewport's spotlight as model3real3d.c's spotShaded
+vec4 shade(uvec4 c, int in8, float alpha) {
+	if (vSpotBits.x == 0u) {
+		return out8(scaleImm(c, in8), alpha);
+	}
+	float z = 1.0 / vP.y, d0 = z * uintBitsToFloat(vSpotBits.z);
+	vec2 e2 = (vAt - vSpot.xy) / vSpot.zw;
+	float e = max(1.0 - dot(e2, e2), 0.0);
+	bool on = d0 >= vSpotRange.x;
+	float lobe = 0.0;
+	if (on && vSpotRange.y > 0.0 && e > 0.0) {
+		float d = min(vSpotRange.x + vSpotRange.y - d0, 0.0);
+		float q = (d / (1.0 + vSpotRange.y)) - 1.0;
+		lobe = e / (q * q);
+	}
+	uvec4 o;
+	uint bits = vSpotBits.x;
+	if ((bits & 8u) != 0u && lobe > 0.0) {
+		float fin = float(in8);
+		// (as a, r, g, b: red is bit 2, green 1, blue 0)
+		vec3 light = vec3(fin) + vec3((bits & 4u) != 0u ? lobe * 255.0 : 0.0, (bits & 2u) != 0u ? lobe * 255.0 : 0.0,
+			(bits & 1u) != 0u ? lobe * 255.0 : 0.0);
+		uvec3 l = uvec3(clamp(light, 0.0, 65535.0));
+		o = uvec4(c.x, min((c.yzw * l) >> 8, uvec3(255u)));
+	} else {
+		o = scaleImm(c, in8);
+	}
+	if (!(vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0))) {
+		return vec4(vec3(o.yzw) / 255.0, alpha);
+	}
+	float f = clamp(vFog.x + (z * vFog.y), 0.0, 1.0);
+	uint k = min(uint((f * vFog.z * 256.0) + 0.5), 256u), j = 256u - k;
+	vec3 sf = vec3(uvec3((vSpotBits.y >> 16) & 255u, (vSpotBits.y >> 8) & 255u, vSpotBits.y & 255u));
+	vec3 fc = vec3(uvec3((vFogColor >> 16) & 255u, (vFogColor >> 8) & 255u, vFogColor & 255u));
+	if ((bits & 16u) != 0u && on) {
+		fc += e * sf;
+	}
+	uvec3 fch = uvec3(min(fc + 0.5, vec3(255.0)));
+	return vec4(vec3((o.yzw * j + fch * k) >> 8) / 255.0, alpha);
+}
+
 void main() {
 	// w times 2^-34: exact, so every w keeps its order, and below the cleared 1.0 as MAME's are below its
 	// cleared 1e10
@@ -128,31 +174,31 @@ void main() {
 	int in8 = toInt(vIn);
 	uvec4 color = uvec4(0u, (vA.z >> 16) & 255u, (vA.z >> 8) & 255u, vA.z & 255u);
 	if (kind == SOLID) {
-		o = out8(scaleImm(color, in8), 1.0);
+		o = shade(color, in8, 1.0);
 		return;
 	}
 	if (kind == SOLID_TRANS) {
 		uint t = vA.w;
 		uint trans = ((t << 3) | (t >> 2)) & 255u;
-		o = out8(scaleImm(color, in8), trans == 255u ? 1.0 : float(trans) / 256.0);
+		o = shade(color, in8, trans == 255u ? 1.0 : float(trans) / 256.0);
 		return;
 	}
 	uvec4 tx = texFetch();
 	if (kind == TEX) {
-		o = out8(scaleImm(tx, in8), 1.0);
+		o = shade(tx, in8, 1.0);
 	} else if (kind == COLORMOD) {
-		o = out8(scaleImm(scaleBy(tx, color), in8), 1.0);
+		o = shade(scaleBy(tx, color), in8, 1.0);
 	} else if (kind == CONTOUR) {
 		if (tx.x < 248u) {
 			discard;
 		}
-		o = out8(scaleImm(scaleBy(tx, color), in8), float(tx.x) / 256.0);
+		o = shade(scaleBy(tx, color), in8, float(tx.x) / 256.0);
 	} else {
 		// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
 		uint fa = (tx.x * vA.w) >> 5;
 		if (fa == 0u) {
 			discard;
 		}
-		o = out8(scaleImm(tx, in8), float(fa) / 256.0);
+		o = shade(tx, in8, float(fa) / 256.0);
 	}
 }

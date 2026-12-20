@@ -477,6 +477,20 @@ int main(int argc, char** argv) {
 		if (pictureLog) {
 			fprintf(pictureLog, "%08x\n", crc32(0, mdlVideo, sizeof(mdlVideo)));
 		}
+		// ARQMDL_SHOTS=<every>[,<first>]: a picture every so many frames, shot-<frame>.png
+		{
+			static long every = -1, first;
+			if (every < 0) {
+				const char* e = getenv("ARQMDL_SHOTS");
+				every = e ? strtol(e, NULL, 10) : 0;
+				first = e && strchr(e, ',') ? strtol(strchr(e, ',') + 1, NULL, 10) : 0;
+			}
+			if (every > 0 && f + 1 >= first && (f + 1 - first) % every == 0) {
+				char name[32];
+				snprintf(name, sizeof(name), "shot-%05ld.png", (long) f + 1);
+				writeShot(name);
+			}
+		}
 		if (state) {
 			soundFromState = crc32(soundFromState, mdlAudio, mdlAudioCount * 2 * sizeof(int16_t));
 		}

@@ -27,9 +27,9 @@ struct M3Gpu {
 	GfxTexture* sheets;  // the texture RAM, 16-bit texels, sheet 1 below sheet 0
 	GfxTexture* back;
 	GfxTexture* front;
-	// The 3D's picture (kept for a field that shows the last display list's again) and its depth. Its alpha
-	// is 0 where the 3D drew, 1 elsewhere: a pixel drawn is opaque, whatever it was blended by, as MAME
-	// blends with its cleared, black frame buffer and then marks the pixel drawn.
+	// The 3D's picture (kept for a field that shows the last display list's again) and its depth:
+	// premultiplied, its alpha what it leaves of the layers behind (1 where nothing is drawn), as
+	// model3real3d.c keeps its frame buffer's cover.
 	GfxTexture* polys;
 	GfxTexture* depth;
 };
@@ -112,6 +112,18 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 		.depth = { G->depth, GFX_CLEAR, true, { 1, 0, 0, 0 } },
 		.area = { 0, 0, w, h },
 	});
+	if (S->fill) {
+		// the fog layer under the triangles (model3real3d.c's fillFor), the rectangle held to the picture
+		int const s = G->scale;
+		int const x0 = S->fillX > 0 ? S->fillX : 0, y0 = S->fillY > 0 ? S->fillY : 0;
+		int const x1 = S->fillX + S->fillW < WIDTH ? S->fillX + S->fillW : WIDTH;
+		int const y1 = S->fillY + S->fillH < HEIGHT ? S->fillY + S->fillH : HEIGHT;
+		if (x1 > x0 && y1 > y0) {
+			uint32_t const c = S->fill;
+			gfxClearRect(D, 0, x0 * s, y0 * s, (x1 - x0) * s, (y1 - y0) * s, (float[4]) { (float) ((c >> 16) & 255) / 255.0f,
+				(float) ((c >> 8) & 255) / 255.0f, (float) (c & 255) / 255.0f, (float) (255 - (c >> 24)) / 255.0f });
+		}
+	}
 	if (S->cornerCount) {
 		gfxViewport(D, 0, 0, (float) w, (float) h);
 		struct GfxState state = {
@@ -119,10 +131,10 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 			.depthTest = true,
 			.depthWrite = true,
 			.depthCompare = GFX_LESS_EQUAL,
-			// the color blended by the pixel's own factor; alpha 0, saying the 3D drew there
+			// the color blended by the pixel's own factor, and what it leaves of the layers behind by 1 less it
 			.blend = true,
 			.colorSrc = GFX_SRC_ALPHA, .colorDst = GFX_ONE_MINUS_SRC_ALPHA, .colorOp = GFX_ADD,
-			.alphaSrc = GFX_ZERO, .alphaDst = GFX_ZERO, .alphaOp = GFX_ADD,
+			.alphaSrc = GFX_ZERO, .alphaDst = GFX_ONE_MINUS_SRC_ALPHA, .alphaOp = GFX_ADD,
 			.stride = sizeof(struct Model3Corner),
 			.attributes = {
 				{ GFX_FLOAT2, 0, offsetof(struct Model3Corner, x) },
@@ -130,7 +142,9 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 				{ GFX_FLOAT, 2, offsetof(struct Model3Corner, in) },
 				{ GFX_UINT4, 3, offsetof(struct Model3Corner, a) },
 				{ GFX_FLOAT3, 4, offsetof(struct Model3Corner, fogStart) },
-				{ GFX_UINT, 5, offsetof(struct Model3Corner, fogColor) },
+				{ GFX_UINT4, 5, offsetof(struct Model3Corner, fogColor) },  // (and the spotlight's bits and fog color)
+				{ GFX_FLOAT4, 6, offsetof(struct Model3Corner, spotX) },
+				{ GFX_FLOAT2, 7, offsetof(struct Model3Corner, spotStart) },
 			},
 		};
 		struct GfxState translucent = state;
@@ -160,7 +174,10 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 }
 
 static void drawLayer(struct M3Gpu* G, GfxTexture* picture, uint32_t mode) {
-	gfxUse(G->device, G->layer, &(struct GfxState) { .topology = GFX_TRIANGLES });
+	// (3: premultiplied, over what is there by its alpha)
+	gfxUse(G->device, G->layer, mode == 3 ? &(struct GfxState) { .topology = GFX_TRIANGLES, .blend = true,
+		.colorSrc = GFX_ONE, .colorDst = GFX_SRC_ALPHA, .colorOp = GFX_ADD,
+		.alphaSrc = GFX_ZERO, .alphaDst = GFX_ONE, .alphaOp = GFX_ADD } : &(struct GfxState) { .topology = GFX_TRIANGLES });
 	gfxConstants(G->device, &mode, sizeof(mode));
 	gfxBindTexture(G->device, 0, picture, (struct GfxSampler) { 0 });
 	gfxDraw(G->device, 3, 0);
@@ -182,7 +199,7 @@ bool m3gpuDraw(struct M3Gpu* G, struct Model3Scene* S, GfxTexture* target) {
 	gfxViewport(D, 0, 0, (float) w, (float) h);
 	drawLayer(G, G->back, 0);
 	if (S->polys != M3_POLYS_NONE) {
-		drawLayer(G, G->polys, 2);  // (where its alpha is 0)
+		drawLayer(G, G->polys, 3);
 	}
 	drawLayer(G, G->front, 2);
 	gfxEndPass(D);

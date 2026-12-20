@@ -163,11 +163,9 @@ void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* 
 			drawLayer(t, out, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
 		}
 	}
-	// the 3D's pixels, where it drew (MAME's model3_renderer::draw)
+	// the 3D's pixels over them by their cover (model3video.h's model3Over)
 	for (int i = 0; i < W * H; i++) {
-		if (fb3d[i] & 0xff000000) {
-			out[i] = fb3d[i] & 0xffffff;
-		}
+		out[i] = model3Over(fb3d[i], out[i]);
 	}
 	for (int i = 0; i < 4; i++) {
 		int const l = over[i];

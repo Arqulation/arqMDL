@@ -38,6 +38,26 @@ struct M3Real3D {
 	uint32_t fb[496 * 384];            // the 3D as last drawn: ARGB, alpha 0 where nothing was
 };
 
+// A 3D pixel over what is under it: the frame buffer keeps each pixel's color with its cover in the top
+// byte (255 where an opaque polygon drew it, 0 where none did; a translucent polygon over a pixel no
+// opaque one covered leaves its share of its color and of the cover), so what is under shows through by
+// what is left, as Supermodel mixes its 3D over the tile layers.
+static inline uint32_t model3Over(uint32_t fb, uint32_t under) {
+	uint32_t const a = fb >> 24;
+	if (a == 0xff) {
+		return fb & 0xffffff;
+	}
+	if (a == 0) {
+		return under & 0xffffff;
+	}
+	uint32_t o = 0;
+	for (int s = 0; s < 24; s += 8) {
+		uint32_t const v = ((fb >> s) & 0xff) + ((((under >> s) & 0xff) * (255 - a)) + 127) / 255;
+		o |= (v > 255 ? 255 : v) << s;
+	}
+	return o;
+}
+
 // Draws the field into out (496x384, XRGB8888): the layers under the 3D, the Real3D's frame buffer
 // (model3real3d.c), then the layers over it.
 void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* out);

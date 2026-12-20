@@ -1967,7 +1967,7 @@ static void composeNow(void) {
 	const uint32_t* const fb = m3.real3d.fb;
 	for (int i = 0; i < 496 * 384; i++) {
 		uint32_t const f = composeFront[i];
-		mdlVideo[i] = f != 0xff000000 ? f : fb[i] & 0xff000000 ? fb[i] & 0xffffff : composeBack[i];
+		mdlVideo[i] = f != 0xff000000 ? f : model3Over(fb[i], composeBack[i]);
 	}
 }
 

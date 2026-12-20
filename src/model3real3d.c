@@ -44,6 +44,7 @@ enum {
 	TP_TEXTURE = 0x8,
 	TP_ALPHA_TEST = 0x10,
 	TP_COLOR_MOD = 0x20,
+	TP_LIT = 0x40,  // lit (not luminous): the viewport's spotlight adds to its light
 };
 
 uint64_t model3Real3dTriangles;
@@ -555,6 +556,7 @@ struct Tri {
 	// pixel's w, held to 0 to 1, of fogColor in place of the pixel's own
 	float fogStart, fogDensity, fogI;
 	uint32_t fogColor;
+	int port;  // its viewport in w.ports (-1: past them)
 	const struct Tex* tex;  // its texture decoded, before the drawing (texturesFor)
 };
 
@@ -577,8 +579,31 @@ static struct {
 	// The viewport's fog: its color times its fog ambient, start and density.
 	uint32_t fogColor;
 	float fogStart, fogDensity;
+	// The level-of-detail table (the viewport's word 23) and what a Step 1.5+ culling node passes to its
+	// children: its model scale (sizing the radii), culling turned off, and the alpha its level of detail
+	// fades it to (Supermodel's reading; MAME draws every node whole, at its first level).
+	uint32_t lodTable;
+	float modelScale, modelAlpha;
+	bool noCulling;
+	int port;  // the viewport's, in ports
 	int triCount, alphaCount;
 	int triIndex[4], alphaIndex[4];
+	// Every viewport drawn this frame, for the fog layer (fillFor)
+	struct Port {
+		int pri, x, y, width, height;
+		uint32_t fogColor;  // (its own, before its fog ambient)
+		uint8_t scrollFog, scrollAtt, fogAtt, fogAmbient;
+		float fogStart, fogDensity;
+		// Its spotlight (Supermodel's reading; MAME has none): an ellipse on the screen, its centre and
+		// the pixels to its edge; from a w, start, full to start plus extent and fading past it; its color
+		// (red, green and blue bits, 4 2 1) added to a lit polygon's light; and its color on the fog, times
+		// the fog color and its attenuation
+		float spotX, spotY, spotW, spotH, spotStart, spotExtent;
+		float zPerW;  // (a pixel's w to its distance)
+		uint32_t spotColor, spotFog;
+		bool spot;  // any of it
+	} ports[64];
+	int portCount;
 } w;
 
 static struct Tri tris[TRI_BUFFER], alphaTris[TRI_ALPHA_BUFFER];
@@ -758,11 +783,12 @@ static struct Tri* pushTri(bool alpha) {
 	return w.alphaCount < TRI_ALPHA_BUFFER ? &alphaTris[w.alphaCount++] : NULL;
 }
 
-// The light's term for a normal: the normal through the model's transform, dotted with the sun.
+// The light's term for a normal: the normal through the model's transform (a row times it, as the
+// vertices go; MAME takes the transform turned over), dotted with the sun.
 static inline float lightDot(float nx, float ny, float nz, Matrix transform) {
 	float nv[3];
 	for (int j = 0; j < 3; j++) {
-		nv[j] = (nx * transform[j][0]) + (ny * transform[j][1]) + (nz * transform[j][2]);
+		nv[j] = (nx * transform[0][j]) + (ny * transform[1][j]) + (nz * transform[2][j]);
 	}
 	return (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
 }
@@ -981,7 +1007,15 @@ static void drawModel(uint32_t addr) {
 			}
 			color = c;
 		}
-		int const transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
+		int transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
+		if (w.modelAlpha < 1.0f) {
+			// faded by its node's level of detail: under a 32nd, not drawn
+			float const a = (float) transparency * w.modelAlpha;
+			if (!(a >= 1.0f)) {
+				continue;
+			}
+			transparency = (int) (a + 0.5f);
+		}
 
 		for (int i = 0; i < n; i++) {
 			float const vect[4] = {vertex[i].x, vertex[i].y, vertex[i].z, 1.0f};
@@ -1072,7 +1106,8 @@ static void drawModel(uint32_t addr) {
 			t->fogDensity = w.fogDensity;
 			t->fogI = (float) ((header[6] >> 11) & 0x1f) / 16.0f;
 			t->fogColor = w.fogColor;
-			t->param = ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
+			t->port = w.port;
+			t->param = ((header[6] & 0x10000) ? 0 : TP_LIT) | ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
 				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
 				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0);
 		}
@@ -1082,6 +1117,15 @@ static void drawModel(uint32_t addr) {
 // ---- The display list (MAME's traverse_list4, traverse_list, process_link, draw_block, draw_viewport)
 
 static void drawBlock(uint32_t address);
+
+// The Real3D's 16-bit float (a culling node's radii): sign, a 6-bit exponent biased by 32 and 9 bits
+// of fraction, as the top of its 32-bit one.
+static float proFloat16(uint32_t f) {
+	uint32_t const a = f << 15;
+	uint32_t e = (a & 0x7e000000) >> 25;
+	e = e <= 31 ? e + 127 : e + 127 - 64;
+	return u2f((a & 0x80000000) | (e << 23) | ((a & 0x1ffffff) >> 2));
+}
 
 static void traverseList(uint32_t address) {
 	if (w.listDepth > 2) {
@@ -1137,6 +1181,10 @@ static void drawBlock(uint32_t address) {
 	}
 	int const offset = step < 0x15 ? 2 : 0;
 	uint32_t const n0 = mem(address);
+	// Both discard bits: the node, its children and its siblings not drawn (as Supermodel has it)
+	if ((n0 & 0x300) == 0x300) {
+		return;
+	}
 	uint32_t const link = mem(address + 7 - (uint32_t) offset);
 	int const nodeMatrix = (int) (mem(address + 3 - (uint32_t) offset) & 0xfff);
 	Matrix matrix;
@@ -1154,7 +1202,16 @@ static void drawBlock(uint32_t address) {
 		multiply(matrix, w.stack[w.stackPtr], w.stack[w.stackPtr]);
 	}
 	int const offX = w.texOffX, offY = w.texOffY, page = w.texPage;
+	float const scale = w.modelScale, alpha = w.modelAlpha;
+	bool const noCulling = w.noCulling;
 	if (offset == 0) {
+		uint32_t const n1 = mem(address + 1);
+		if (n1 & 1) {
+			w.modelScale = u2f(n1 & ~3u);
+		}
+		if (n1 & 2) {
+			w.noCulling = true;
+		}
 		uint32_t const n2 = mem(address + 2);
 		if (n2 & 0x8000) {
 			w.texOffX = (int) ((n2 >> 7) & 0x3f);
@@ -1162,11 +1219,54 @@ static void drawBlock(uint32_t address) {
 			w.texPage = (int) ((n2 >> 14) & 1);
 		}
 	}
-	if (n0 & 0x08) {
-		drawModel(mem(link & 0xffffff) & 0xffffff);  // (traverse_list4: its LOD not looked at)
-	} else {
-		processLink(link);
+	// The level of detail, as Supermodel has it: the node's blend radius over its distance, against the
+	// four levels' delete sizes in the viewport's table (7f: none). Past the last level's the node is
+	// gone; a level fades out, by its blend factor, into the next one drawn under it.
+	uint32_t const lodPtr = (mem(address + 3 - (uint32_t) offset) >> 12) & 0x7f;
+	bool const noLod = w.noCulling || lodPtr == 0x7f;
+	float lodScale = 0.0f;
+	uint32_t const table = w.lodTable + lodPtr * 8;
+	if (!noLod) {
+		float const* const t = w.stack[w.stackPtr][3];
+		float const radius = proFloat16(mem(address + 9 - (uint32_t) offset) >> 16) * w.modelScale;
+		lodScale = radius / sqrtf((t[0] * t[0]) + (t[1] * t[1]) + (t[2] * t[2]));
+		lodScale = lodScale > 0.0f ? lodScale : 0.0f;  // (and a NaN 0)
 	}
+	if (noLod || lodScale >= memf(table + 6)) {
+		if (n0 & 0x08) {
+			// (MAME: the first level always, as a model)
+			uint32_t const list = link & 0xffffff;
+			// (the first level marked valid, bit 24, its delete size passed; or the last)
+			int level = 0;
+			while (level < 3 && !((noLod || lodScale >= memf(table + (uint32_t) level * 2)) && (mem(list + (uint32_t) level) & 0x1000000))) {
+				level++;
+			}
+			float fade = noLod ? 1.0f : memf(table + (uint32_t) level * 2 + 1) * (lodScale - memf(table + (uint32_t) level * 2));
+			fade = fade > (31.0f / 32.0f) ? 1.0f : fade >= (1.0f / 32.0f) ? fade : 0.0f;  // (a NaN 0)
+			float const parent = w.modelAlpha;
+			for (int k = 0; k < 2; k++) {
+				w.modelAlpha = k == 0 ? parent * fade : parent * (1.0f - fade);
+				uint32_t const target = mem(list + (uint32_t) level + (uint32_t) k) & 0xffffff;
+				if (link & 0x01000000) {
+					drawModel(target);
+				} else {
+					drawBlock(target);
+				}
+				if (fade >= 1.0f || level == 3) {
+					break;
+				}
+			}
+		} else {
+			if (!noLod) {
+				float fade = memf(table + 7) * (lodScale - memf(table + 6));
+				w.modelAlpha *= fade < 1.0f ? (fade > 0.0f ? fade : 0.0f) : 1.0f;
+			}
+			processLink(link);
+		}
+	}
+	w.modelScale = scale;
+	w.modelAlpha = alpha;
+	w.noCulling = noCulling;
 	w.texOffX = offX;
 	w.texOffY = offY;
 	w.texPage = page;
@@ -1174,6 +1274,12 @@ static void drawBlock(uint32_t address) {
 	if ((n0 & 0x7) != 0x6) {
 		processLink(mem(address + 8 - (uint32_t) offset));
 	}
+}
+
+// MAME's projection, its matrix taken row by row, gives a w of 2fn/(f-n) times the distance in view
+// (about 2): what the fog and the spotlight, Supermodel's readings, are measured in.
+static inline float wPerZ(void) {
+	return (2.0f * w.viewportFar * w.viewportNear) / (w.viewportFar - w.viewportNear);
 }
 
 static void drawViewport(int pri, uint32_t address, int depth) {
@@ -1188,21 +1294,42 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	if (pri != (int) ((node[0] >> 3) & 3)) {
 		return;
 	}
+
 	w.viewportX = (float) (node[26] & 0xffff) / 16.0f;       // 12.4
 	w.viewportY = (float) ((node[26] >> 16) & 0xffff) / 16.0f;
 	w.viewportWidth = (float) (node[20] & 0xffff) / 4.0f;    // 14.2
 	w.viewportHeight = (float) ((node[20] >> 16) & 0xffff) / 4.0f;
 	w.viewportNear = 1.0f;
 	w.viewportFar = 100000.0f;
-	float const left = (float) atan2(u2f(node[12]), u2f(node[13]));
-	float const right = -(float) atan2(u2f(node[16]), -u2f(node[17]));
-	float const top = (float) atan2(u2f(node[14]), u2f(node[15]));
-	float const bottom = -(float) atan2(u2f(node[18]), -u2f(node[19]));
+	// The frustum's angles from its clipping planes' normals (MAME's reading), unless a plane disagrees
+	// with the projection itself, words 8 to 11 (1 over the width and height at a distance of 1, and the
+	// centre's place across them), which the Real3D draws by (as Supermodel has it): one game's top
+	// viewport gives its bottom plane the left one's number, and its letterbox bars, drawn there, would
+	// cross the picture.
+	float const cv = u2f(node[8]), cw = u2f(node[9]), io = u2f(node[10]), jo = u2f(node[11]);
+	float left = (float) atan2(u2f(node[12]), u2f(node[13]));
+	float right = -(float) atan2(u2f(node[16]), -u2f(node[17]));
+	float top = (float) atan2(u2f(node[14]), u2f(node[15]));
+	float bottom = -(float) atan2(u2f(node[18]), -u2f(node[19]));
+	if (cv > 0.0f && cw > 0.0f) {
+		float const l = atanf(jo / cv), r = -atanf((1.0f - jo) / cv);
+		float const t = atanf(io / cw), b = -atanf((1.0f - io) / cw);
+		left = fabsf(left - l) < 0.01f ? left : l;
+		right = fabsf(right - r) < 0.01f ? right : r;
+		top = fabsf(top - t) < 0.01f ? top : t;
+		bottom = fabsf(bottom - b) < 0.01f ? bottom : b;
+	}
 	setProjection(left, right, top, bottom, w.viewportNear, w.viewportFar);
 	w.matrixBase = node[22];
+	w.lodTable = node[23] & 0xffffff;
+	w.modelScale = 1.0f;
+	w.modelAlpha = 1.0f;
+	w.noCulling = false;
+	// The sun's direction, toward it, in this renderer's view space (y down: Supermodel's x, -y and -z
+	// read into it, where MAME takes word 4 unturned)
 	w.light[0] = u2f(node[5]);
 	w.light[1] = u2f(node[6]);
-	w.light[2] = u2f(node[4]);
+	w.light[2] = -u2f(node[4]);
 	w.lightIntensity = u2f(node[7]);
 	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
 	// Fog, as Supermodel reads it: the color (node 34), the density (35, its size), the start
@@ -1220,7 +1347,35 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 		w.fogColor |= (((((node[34] >> k) & 0xff) * amb) + 127) / 255) << k;
 	}
 	w.fogStart = (float) (int16_t) (node[37] & 0xffff) / 255.0f;
-	w.fogDensity = density;
+	// (the density over a view distance, and the triangles' w is MAME's projection's, 2fn/(f-n) times it)
+	w.fogDensity = density / wPerZ();
+	w.port = -1;
+	if (w.portCount < (int) (sizeof(w.ports) / sizeof(w.ports[0]))) {
+		struct Port* const p = &w.ports[w.port = w.portCount++];
+		*p = (struct Port) {pri, (int) w.viewportX, (int) w.viewportY, (int) w.viewportWidth, (int) w.viewportHeight,
+			node[34] & 0xffffff, (uint8_t) node[32], (uint8_t) node[36], (uint8_t) (node[36] >> 16), (uint8_t) amb,
+			w.fogStart, w.fogDensity, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / wPerZ(), 0, 0, false};
+		uint32_t const sizeX = node[30] >> 16, sizeY = node[29] >> 16;
+		p->spotX = (float) (int16_t) node[30] / 8.0f;  // (13.3)
+		p->spotY = (float) (int16_t) node[29] / 8.0f;
+		p->spotW = roundf(2047.0f / (float) (sizeX > 1 ? sizeX : 1));
+		p->spotH = roundf(2047.0f / (float) (sizeY > 1 ? sizeY : 1));
+		p->spotStart = 1.0f / u2f(node[33]);
+		p->spotExtent = fabsf(u2f(node[31]));
+		p->spotColor = (node[32] >> 11) & 7;
+		uint32_t const fogBits = (node[32] >> 8) & 7, att = p->fogAtt;
+		p->spotFog = 0;
+		for (int k = 0; k < 3; k++) {
+			if (fogBits & (1u << k)) {
+				p->spotFog |= (((((node[34] >> (k * 8)) & 0xff) * att) + 127) / 255) << (k * 8);
+			}
+		}
+		// (a NaN or past-infinite start lights nothing)
+		p->spot = ((p->spotColor && p->spotExtent > 0.0f) || p->spotFog) && p->spotStart < INFINITY;
+		if (!(p->spotExtent < INFINITY)) {
+			p->spot = false;
+		}
+	}
 	loadMatrix(0, w.coordinateSystem);
 	w.texOffX = w.texOffY = w.texPage = 0;
 	processLink(node[2]);
@@ -1240,14 +1395,16 @@ struct TriData {
 	bool fog;  // any fog at all
 	float fogStart, fogDensity, fogScale;  // fogScale: the polygon's fog intensity times 256
 	uint32_t fogRB, fogG;  // the fog color's red and blue, and its green
+	const struct Port* spot;  // its viewport's spotlight (NULL: none)
 };
 
 // The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
 // fog's times k) over 256, two channels at a time (neither sum reaches 2^16, so none carries over).
-static inline uint32_t fogged(uint32_t c, const struct TriData* td, float z) {
+static inline uint32_t fogged(uint32_t c, const struct TriData* td, float ooz) {
 	if (!td->fog) {
 		return c;
 	}
+	float const z = 1.0f / ooz;  // (the pixel's own w, as Supermodel's; MAME's z buffer has it in straight lines)
 	float f = td->fogStart + (z * td->fogDensity);
 	f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
 	uint32_t k = (uint32_t) ((f * td->fogScale) + 0.5f);
@@ -1256,6 +1413,63 @@ static inline uint32_t fogged(uint32_t c, const struct TriData* td, float z) {
 	uint32_t const rb = ((((c & 0xff00ff) * j) + td->fogRB * k) >> 8) & 0xff00ff;
 	uint32_t const g = ((((c & 0xff00) * j) + td->fogG * k) >> 8) & 0xff00;
 	return rb | g;
+}
+
+// A pixel lit with its viewport's spotlight, as Supermodel has it: the ellipse's strength at the pixel
+// (1 less the square of its distance over the size, at least 0), times the light's at its w (full from
+// the start to the start plus extent, then 1 over the square of 1 plus how far past over 1 plus the
+// extent); its color adds to the polygon's light (in, 0 to 255), and on the fog, by the ellipse's alone
+// past the start, to the fog's color.
+static uint32_t spotShaded(uint32_t c, const struct TriData* td, float in, int x, int y, float ooz) {
+	const struct Port* const p = td->spot;
+	float const z = 1.0f / ooz, d0 = z * p->zPerW;  // (w, for the fog, and the distance, for the light)
+	float const ex = ((float) x + 0.5f - p->spotX) / p->spotW, ey = ((float) y + 0.5f - p->spotY) / p->spotH;
+	float e = 1.0f - ((ex * ex) + (ey * ey));
+	e = e > 0.0f ? e : 0.0f;
+	bool const on = d0 >= p->spotStart;
+	float lobe = 0.0f;
+	if (on && p->spotExtent > 0.0f && e > 0.0f) {
+		float d = p->spotStart + p->spotExtent - d0;
+		d = d < 0.0f ? d : 0.0f;
+		float const q = (d / (1.0f + p->spotExtent)) - 1.0f;
+		lobe = e / (q * q);
+	}
+	uint32_t o;
+	if ((td->param & TP_LIT) && p->spotColor && lobe > 0.0f) {
+		o = 0;
+		float const base = (float) toInt(in);
+		for (int k = 0; k < 3; k++) {
+			float const light = base + ((p->spotColor & (1u << k)) ? lobe * 255.0f : 0.0f);
+			uint32_t const l = light < 0.0f ? 0 : light > 65535.0f ? 65535 : (uint32_t) (int32_t) light;
+			uint32_t const ch = (((c >> (k * 8)) & 0xff) * l) >> 8;
+			o |= (ch > 255 ? 255 : ch) << (k * 8);
+		}
+	} else {
+		o = scaleImm(c, toInt(in));
+	}
+	if (!td->fog) {
+		return o;
+	}
+	float f = td->fogStart + (z * td->fogDensity);
+	f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
+	uint32_t k = (uint32_t) ((f * td->fogScale) + 0.5f);
+	k = k < 256 ? k : 256;
+	float const fe = on ? e : 0.0f;
+	uint32_t r = 0;
+	for (int s = 0; s < 24; s += 8) {
+		float const fc = (float) (((td->fogRB | td->fogG) >> s) & 0xff) + (fe * (float) ((p->spotFog >> s) & 0xff));
+		uint32_t const fch = fc > 255.0f ? 255 : (uint32_t) (fc + 0.5f);
+		r |= (((((o >> s) & 0xff) * (256 - k)) + (fch * k)) >> 8) << s;
+	}
+	return r;
+}
+
+// The pixel's color c, lit by in and fogged at 1/w ooz (spotShaded for a spotlight's viewport)
+static inline uint32_t shaded(uint32_t c, const struct TriData* td, float in, int x, int y, float ooz) {
+	if (__builtin_expect(td->spot != NULL, 0)) {
+		return spotShaded(c, td, in, x, y, ooz);
+	}
+	return fogged(scaleImm(c, toInt(in)), td, ooz);
 }
 
 // Whether any of the triangle's pixels takes some fog. Fog grows with w (the density is its
@@ -1370,13 +1584,14 @@ static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float
 static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	uint32_t* const row = fb + y * FB_W;
 	float* const zrow = zb + y * FB_W;
-	float z = s[0], in = s[1];
+	float z = s[0], in = s[1], ooz = s[2];
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			row[x] = 0xff000000 | (fogged(scaleImm(td->color, toInt(in)), td, z) & 0xffffff);
+			row[x] = 0xff000000 | (shaded(td->color, td, in, x, y, ooz) & 0xffffff);
 			zrow[x] = z;
 		}
 		in += d[1];
+		ooz += d[2];
 		z += d[0];
 	}
 }
@@ -1384,17 +1599,18 @@ static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const
 static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	uint32_t* const row = fb + y * FB_W;
 	float* const zrow = zb + y * FB_W;
-	float z = s[0], in = s[1];
+	float z = s[0], in = s[1], ooz = s[2];
 	int const trans = (td->transparency << 3) | (td->transparency >> 2);
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			uint32_t c = fogged(scaleImm(td->color, toInt(in)), td, z);
+			uint32_t c = shaded(td->color, td, in, x, y, ooz) | 0xff000000;
 			if (trans != 0xff) {
-				c = blend(c, row[x], (uint8_t) trans);
+				c = blend(c, row[x], (uint8_t) trans);  // (and the pixel's cover, in the top byte)
 			}
-			row[x] = 0xff000000 | (c & 0xffffff);
+			row[x] = c;
 		}
 		in += d[1];
+		ooz += d[2];
 		z += d[0];
 	}
 }
@@ -1415,18 +1631,18 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask);
 			switch (kind) {
 			case TEX_PLAIN:
-				row[x] = 0xff000000 | (fogged(scaleImm(tx, toInt(in)), td, z) & 0xffffff);
+				row[x] = 0xff000000 | (shaded(tx, td, in, x, y, ooz) & 0xffffff);
 				zrow[x] = z;
 				break;
 			case TEX_COLORMOD:
-				row[x] = 0xff000000 | (fogged(scaleImm(scaleBy(tx, td->color), toInt(in)), td, z) & 0xffffff);
+				row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
 				zrow[x] = z;
 				break;
 			case TEX_CONTOUR: {
 				uint32_t const fa = tx >> 24;
 				if (fa >= 0xf8) {
-					uint32_t const c = fogged(scaleImm(scaleBy(tx, td->color), toInt(in)), td, z);
-					row[x] = 0xff000000 | (blend(c, row[x], (uint8_t) fa) & 0xffffff);
+					uint32_t const c = shaded(scaleBy(tx, td->color), td, in, x, y, ooz);
+					row[x] = blend(c | 0xff000000, row[x], (uint8_t) fa);
 					zrow[x] = z;
 				}
 				break;
@@ -1436,8 +1652,8 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				// out the polygon's, which drew a tinted glass layer solid)
 				uint32_t const fa = ((tx >> 24) * (uint32_t) td->transparency) >> 5;
 				if (fa != 0) {
-					uint32_t const c = fogged(scaleImm(tx, toInt(in)), td, z);
-					row[x] = 0xff000000 | (blend(c, row[x], (uint8_t) fa) & 0xffffff);
+					uint32_t const c = shaded(tx, td, in, x, y, ooz);
+					row[x] = blend(c | 0xff000000, row[x], (uint8_t) fa);
 				}
 				break;
 			}
@@ -1490,9 +1706,13 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 	if ((tri->param & TP_TEXTURE) && !texture) {
 		return;
 	}
-	struct TriData const d = {texture, tri->color, tri->param, tri->transparency, anyFog(tri),
+	const struct Port* const port = tri->port >= 0 && w.ports[tri->port].spot ? &w.ports[tri->port] : NULL;
+	bool const fog = anyFog(tri);
+	struct TriData const d = {texture, tri->color, tri->param, tri->transparency, fog,
 		tri->fogStart, tri->fogDensity, tri->fogI * 256.0f, tri->fogColor & 0xff00ff,
-		tri->fogColor & 0xff00};
+		tri->fogColor & 0xff00,
+		// (the spotlight's light only on a lit polygon, its fog only with fog)
+		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL};
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
@@ -1512,8 +1732,10 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 			v[i].y = tri->v[i].y;
 			v[i].p[0] = tri->v[i].w;
 			v[i].p[1] = tri->v[i].p[2];
+			v[i].p[2] = 1.0f / tri->v[i].w;
 		}
-		renderTriangle(fb, 2, &v[0], &v[1], &v[2], alpha ? spanSolidTrans : spanSolid, &d, rows);
+		// (1/w carried only for fog)
+		renderTriangle(fb, d.fog || d.spot ? 3 : 2, &v[0], &v[1], &v[2], alpha ? spanSolidTrans : spanSolid, &d, rows);
 	}
 }
 
@@ -1541,11 +1763,28 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 	}
 	uint32_t const tex = tri->texture | ((tri->param & TP_MIRROR_U) ? 1u << M3_TEX_MIRROR_U : 0) |
 		((tri->param & TP_MIRROR_V) ? 1u << M3_TEX_MIRROR_V : 0);
+	// (the spotlight as drawTri takes it)
+	const struct Port* const p = tri->port >= 0 && w.ports[tri->port].spot ? &w.ports[tri->port] : NULL;
+	uint32_t spot = 0;
+	if (p) {
+		if (p->spotColor && p->spotExtent > 0.0f && (tri->param & TP_LIT)) {
+			spot |= 8u | p->spotColor;
+		}
+		if (p->spotFog && anyFog(tri)) {
+			spot |= 16u;
+		}
+	}
 	for (int i = 0; i < 3; i++) {
 		const struct ClipVertex* const v = &tri->v[i];
-		scene->corners[scene->cornerCount++] = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2],
+		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
+		*c = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2],
 			{tex, kind, tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
-			tri->fogDensity, tri->fogI, tri->fogColor};
+			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+		if (spot) {
+			c->spotX = p->spotX, c->spotY = p->spotY, c->spotW = p->spotW, c->spotH = p->spotH;
+			c->spotStart = p->spotStart, c->spotExtent = p->spotExtent, c->spotFog = p->spotFog;
+			memcpy(&c->zPerW, &p->zPerW, sizeof(float));
+		}
 	}
 	model3Real3dTriangles++;
 }
@@ -1699,6 +1938,75 @@ void model3Real3dRender(struct M3Real3D* r) {
 	traverse(r);
 }
 
+// The fog layer the Real3D puts under its triangles, at its mixer (as Supermodel reads it): a
+// viewport's scroll fog, its fog color (times its fog ambient) over the layers behind by its scroll fog
+// value, word 32's low byte. The highest value of the first priority with any is taken, if some viewport
+// of that fog color has fog (a density, a start or a scroll attenuation). Without it, the lowest fog
+// ambient of the first priority's fogged viewports darkens the layers behind (black, by 1 less it).
+// The rectangle and premultiplied color, its cover in the top byte (0: no layer).
+static uint32_t fillFor(int* rect) {
+	const struct Port* pick = NULL;
+	for (int pri = 0; pri < 4 && !pick; pri++) {
+		for (int i = 0; i < w.portCount; i++) {
+			const struct Port* const p = &w.ports[i];
+			if (p->pri == pri && p->scrollFog > 0 && (!pick || p->scrollFog > pick->scrollFog)) {
+				pick = p;
+			}
+		}
+	}
+	if (pick) {
+		for (int i = 0; i < w.portCount; i++) {
+			const struct Port* const p = &w.ports[i];
+			if (p->fogColor == pick->fogColor && (p->fogDensity > 0.0f || p->fogStart > 0.0f || p->scrollAtt > 0)) {
+				uint32_t const a = pick->scrollFog, amb = p->fogAmbient;
+				uint32_t c = a << 24;
+				for (int k = 0; k < 24; k += 8) {
+					uint32_t const ch = (((pick->fogColor >> k) & 0xff) * amb + 127) / 255;
+					c |= ((ch * a + 127) / 255) << k;
+				}
+				rect[0] = pick->x, rect[1] = pick->y, rect[2] = pick->width, rect[3] = pick->height;
+				return c;
+			}
+		}
+	}
+	// (no scroll fog: the ambient's darkening)
+	const struct Port* dark = NULL;
+	for (int pri = 0; pri < 4; pri++) {
+		bool any = false;
+		for (int i = 0; i < w.portCount; i++) {
+			const struct Port* const p = &w.ports[i];
+			if (p->pri != pri) {
+				continue;
+			}
+			any = true;
+			if (p->scrollFog == 0 && (p->fogDensity > 0.0f || p->fogStart > 0.0f) && p->fogAmbient < 255 &&
+					(!dark || p->fogAmbient < dark->fogAmbient)) {
+				dark = p;
+			}
+		}
+		if (any || dark) {
+			break;
+		}
+	}
+	if (dark) {
+		rect[0] = dark->x, rect[1] = dark->y, rect[2] = dark->width, rect[3] = dark->height;
+		return (uint32_t) (255 - dark->fogAmbient) << 24;
+	}
+	return 0;
+}
+
+// The fog layer into the frame buffer, the rectangle held to it
+static void fill(uint32_t* fb, const int* rect, uint32_t c) {
+	int const x0 = rect[0] > 0 ? rect[0] : 0, y0 = rect[1] > 0 ? rect[1] : 0;
+	int const x1 = rect[0] + rect[2] < FB_W ? rect[0] + rect[2] : FB_W;
+	int const y1 = rect[1] + rect[3] < FB_H ? rect[1] + rect[3] : FB_H;
+	for (int y = y0; y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			fb[y * FB_W + x] = c;
+		}
+	}
+}
+
 // The display list walked and drawn: into the frame buffer, or into the scene for the GPU
 static void traverse(struct M3Real3D* r) {
 	if (!scene) {
@@ -1713,14 +2021,22 @@ static void traverse(struct M3Real3D* r) {
 	w.stackPtr = 0;
 	w.listDepth = 0;
 	w.nodes = 0;
+	w.portCount = 0;
 	for (int pri = 0; pri < 4; pri++) {
 		w.triIndex[pri] = w.triCount;
 		w.alphaIndex[pri] = w.alphaCount;
 		drawViewport(pri, 0x800000, 0);
 	}
+	int rect[4] = {0, 0, 0, 0};
+	uint32_t const layer = fillFor(rect);
 	if (scene) {
+		scene->fill = layer;
+		scene->fillX = rect[0], scene->fillY = rect[1], scene->fillW = rect[2], scene->fillH = rect[3];
 		toScene(r);
 		return;
+	}
+	if (layer) {
+		fill(r->fb, rect, layer);
 	}
 	texturesFor(tris, w.triCount);
 	texturesFor(alphaTris, w.alphaCount);

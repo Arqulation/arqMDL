@@ -54,6 +54,11 @@ struct Model3Corner {
 	uint32_t a[4];
 	float fogStart, fogDensity, fogI;  // the triangle's fog, as model3real3d.c's spans take it
 	uint32_t fogColor;
+	// its viewport's spotlight, as the spans take it: spot's bits 0-2 its color on the light (bit 3 set
+	// when it lights the triangle, bit 4 when its fog color, spotFog, adds to the fog's); the ellipse's
+	// centre and size, the start and extent
+	uint32_t spot, spotFog, zPerW;  // (zPerW: a w to its distance, a float's bits)
+	float spotX, spotY, spotW, spotH, spotStart, spotExtent;
 };
 enum {
 	M3_TEX_X = 0,        // 6 bits: the texture's x in the sheet, in 32 texels
@@ -79,6 +84,10 @@ struct Model3Scene {
 	struct Model3Corner* corners;
 	uint32_t cornerCount, cornerSpace;
 	uint32_t start[5], alpha[4];
+	// The fog layer under the triangles (model3Real3dFill): its rectangle and premultiplied color, with
+	// its cover in the top byte (0: none)
+	int fillX, fillY, fillW, fillH;
+	uint32_t fill;
 	uint16_t texture[2][2048 * 1024];
 	uint64_t textureDirty;
 };

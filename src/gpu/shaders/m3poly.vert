@@ -8,12 +8,18 @@ layout(location = 1) in vec4 aP;
 layout(location = 2) in float aIn;
 layout(location = 3) in uvec4 aA;
 layout(location = 4) in vec3 aFog;
-layout(location = 5) in uint aFogColor;
+layout(location = 5) in uvec4 aFogColor;  // (and the spotlight's bits and fog color)
+layout(location = 6) in vec4 aSpot;
+layout(location = 7) in vec2 aSpotRange;
 layout(location = 0) out vec4 vP;
 layout(location = 1) out float vIn;
 layout(location = 2) flat out uvec4 vA;
 layout(location = 3) flat out vec3 vFog;
 layout(location = 4) flat out uint vFogColor;
+layout(location = 5) out vec2 vAt;
+layout(location = 6) flat out vec4 vSpot;
+layout(location = 7) flat out vec2 vSpotRange;
+layout(location = 8) flat out uvec3 vSpotBits;
 
 layout(push_constant) uniform Constants {
 	vec4 screen;
@@ -25,5 +31,9 @@ void main() {
 	vIn = aIn;
 	vA = aA;
 	vFog = aFog;
-	vFogColor = aFogColor;
+	vFogColor = aFogColor.x;
+	vAt = aPos;
+	vSpot = aSpot;
+	vSpotRange = aSpotRange;
+	vSpotBits = aFogColor.yzw;
 }
