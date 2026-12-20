@@ -16,6 +16,8 @@
 #include "mdlthread.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -692,6 +694,7 @@ struct Tri {
 	int port;  // its viewport in w.ports (-1: past them)
 	const struct Tex* tex;  // its texture decoded, before the drawing (texturesFor)
 	float lodK;  // its texture's level at a pixel: lodK less the bits of the pixel's 1/w over 2^22 (lodFor)
+	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
 static struct {
@@ -1674,16 +1677,11 @@ static int32_t roundCoordinate(float value) {
 	return toInt(ipart) + (value - ipart > 0.5f ? 1 : 0);
 }
 
-// The rows a band draws: from its first, every step-th (all of them: 0 and 1). Each row of a triangle
-// is worked out from its y alone, so the bands draw what one would.
+// The rows a band draws: top to bottom, not including bottom (all of them: 0 and FB_H). Each row of a
+// triangle is worked out from its y alone, so the bands draw what one would.
 struct Rows {
-	int32_t first, step;
+	int32_t top, bottom;
 };
-
-static inline int32_t bandStart(int32_t y, const struct Rows* rows) {
-	int32_t const k = (y - rows->first) % rows->step;
-	return k == 0 ? y : y + rows->step - (k < 0 ? k + rows->step : k);
-}
 
 static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const struct RVtx* b, const struct RVtx* c,
 		SpanFn span, const struct TriData* d, const struct Rows* rows) {
@@ -1698,8 +1696,8 @@ static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const str
 		}
 	}
 	int32_t const v1y = roundCoordinate(v1->y), v3y = roundCoordinate(v3->y);
-	int32_t const v1yclip = v1y > 0 ? v1y : 0;
-	int32_t const v3yclip = v3y < FB_H ? v3y : FB_H;
+	int32_t const v1yclip = v1y > rows->top ? v1y : rows->top;
+	int32_t const v3yclip = v3y < rows->bottom ? v3y : rows->bottom;
 	if (v3yclip - v1yclip <= 0) {
 		return;
 	}
@@ -1724,7 +1722,7 @@ static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const str
 			pstart[i] = idet * (v1->p[i] * a02 + v2->p[i] * a12 + v3->p[i] * a22);
 		}
 	}
-	for (int32_t y = bandStart(v1yclip, rows); y < v3yclip; y += rows->step) {
+	for (int32_t y = v1yclip; y < v3yclip; y++) {
 		float const fully = (float) y + 0.5f;
 		float const startx = v1->x + (fully - v1->y) * dxdy13;
 		float const stopx = fully < v2->y ? v1->x + (fully - v1->y) * dxdy12 : v2->x + (fully - v2->y) * dxdy23;
@@ -1911,6 +1909,19 @@ static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, co
 // two threads only read them.
 static void texturesFor(struct Tri* t, int count) {
 	for (int i = 0; i < count; i++, t++) {
+		// (the rows as renderTriangle finds them, so a band can pass over the triangles that miss it)
+		const struct ClipVertex *v1 = &t->v[0], *v2 = &t->v[1], *v3 = &t->v[2], *s;
+		if (v2->y < v1->y) {
+			s = v1, v1 = v2, v2 = s;
+		}
+		if (v3->y < v2->y) {
+			s = v2, v2 = v3, v3 = s;
+			if (v2->y < v1->y) {
+				v1 = v2;
+			}
+		}
+		t->top = roundCoordinate(v1->y);
+		t->bottom = roundCoordinate(v3->y);
 		t->tex = NULL;
 		if (t->param & TP_TEXTURE) {
 			uint32_t const x = t->texture;
@@ -2074,9 +2085,17 @@ void model3Real3dField(struct Model3Scene* s) {
 
 static void traverse(struct M3Real3D* r);
 static void drawRows(struct M3Real3D* r, const struct Rows* rows);
-static void evenRows(void);
-// With the drawing thread and four cores or more, the even rows are drawn on one more (MDL_THREAD_DRAW2).
+static void drawBands(void);
+// With the drawing thread and four cores or more, the rows are drawn in bands on it, on one more
+// (MDL_THREAD_DRAW2) and by the board when it waits for the drawing. rowsOpen: the bands can be taken;
+// drawEnded: the drawing thread's job is over (both under bandLock, with bandCond).
 static bool twoBands;
+enum { BANDS = 12 };   // (FB_H / BANDS rows each: small enough to share out evenly)
+static atomic_int bandNext;
+static pthread_mutex_t bandLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bandCond = PTHREAD_COND_INITIALIZER;
+static int bandsDone;
+static bool rowsOpen, drawEnded;
 static struct M3Real3D* drawn;   // the Real3D the bands draw
 
 // ---- The drawing on a thread of its own (model3Real3dThread)
@@ -2105,6 +2124,18 @@ static bool drawingNow(void) {
 
 void model3Real3dWait(void) {
 	if (drawing) {
+		if (twoBands) {
+			// (the board, idle until the drawing is done, draws bands too once they can be taken)
+			pthread_mutex_lock(&bandLock);
+			while (!rowsOpen && !drawEnded) {
+				pthread_cond_wait(&bandCond, &bandLock);
+			}
+			bool const open = rowsOpen;
+			pthread_mutex_unlock(&bandLock);
+			if (open) {
+				drawBands();
+			}
+		}
 		mdlThreadWait(MDL_THREAD_DRAW);
 		drawing = NULL;
 	}
@@ -2117,6 +2148,10 @@ void model3Real3dWait(void) {
 
 static void drawJob(void) {
 	traverse(drawing);
+	pthread_mutex_lock(&bandLock);
+	drawEnded = true;
+	pthread_cond_broadcast(&bandCond);
+	pthread_mutex_unlock(&bandLock);
 }
 
 bool model3Real3dThread(bool on) {
@@ -2166,6 +2201,9 @@ void model3Real3dRender(struct M3Real3D* r) {
 		w.culling = copy.culling;
 		w.polygon = copy.polygon;
 		drawing = r;
+		pthread_mutex_lock(&bandLock);
+		drawEnded = false;
+		pthread_mutex_unlock(&bandLock);
 		mdlThreadRun(MDL_THREAD_DRAW, drawJob);
 		return;
 	}
@@ -2279,11 +2317,23 @@ static void traverse(struct M3Real3D* r) {
 	texturesFor(alphaTris, w.alphaCount);
 	drawn = r;
 	if (twoBands) {
-		mdlThreadRun(MDL_THREAD_DRAW2, evenRows);
-		drawRows(r, &(struct Rows) {1, 2});
+		atomic_store(&bandNext, 0);
+		pthread_mutex_lock(&bandLock);
+		bandsDone = 0;
+		rowsOpen = true;
+		pthread_cond_broadcast(&bandCond);
+		pthread_mutex_unlock(&bandLock);
+		mdlThreadRun(MDL_THREAD_DRAW2, drawBands);
+		drawBands();
 		mdlThreadWait(MDL_THREAD_DRAW2);
+		pthread_mutex_lock(&bandLock);
+		while (bandsDone < BANDS) {
+			pthread_cond_wait(&bandCond, &bandLock);
+		}
+		rowsOpen = false;
+		pthread_mutex_unlock(&bandLock);
 	} else {
-		drawRows(r, &(struct Rows) {0, 1});
+		drawRows(r, &(struct Rows) {0, FB_H});
 	}
 }
 
@@ -2294,23 +2344,43 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 		int const count = (pri < 3 ? w.triIndex[pri + 1] : w.triCount) - ti;
 		int const alphaCount = (pri < 3 ? w.alphaIndex[pri + 1] : w.alphaCount) - tia;
 		if (count > 0 || alphaCount > 0) {
-			for (int32_t y = rows->first; y < FB_H; y += rows->step) {
+			for (int32_t y = rows->top; y < rows->bottom; y++) {
 				for (int k = 0; k < FB_W; k++) {
 					zb[y * FB_W + k] = 10000000000.0f;
 				}
 			}
+			// (a triangle wholly above or below the band draws nothing in it)
 			for (int t = 0; t < count; t++) {
-				drawTri(r->fb, &tris[ti + t], false, rows);
+				const struct Tri* const tri = &tris[ti + t];
+				if (tri->top < rows->bottom && tri->bottom > rows->top) {
+					drawTri(r->fb, tri, false, rows);
+				}
 			}
 			for (int t = alphaCount - 1; t >= 0; t--) {
-				drawTri(r->fb, &alphaTris[tia + t], true, rows);
+				const struct Tri* const tri = &alphaTris[tia + t];
+				if (tri->top < rows->bottom && tri->bottom > rows->top) {
+					drawTri(r->fb, tri, true, rows);
+				}
 			}
 		}
 	}
 }
 
-static void evenRows(void) {
-	drawRows(drawn, &(struct Rows) {0, 2});
+// The bands: FB_H / BANDS rows each, top to bottom, taken in turn by whichever of the drawing thread,
+// the second one and a board waiting for the drawing (model3Real3dWait) comes for the next. Each row is
+// drawn alone (its own z buffer row), so the frame buffer is the same whoever draws which.
+static void drawBands(void) {
+	for (;;) {
+		int const band = atomic_fetch_add(&bandNext, 1);
+		if (band >= BANDS) {
+			return;
+		}
+		drawRows(drawn, &(struct Rows) {band * (FB_H / BANDS), (band + 1) * (FB_H / BANDS)});
+		pthread_mutex_lock(&bandLock);
+		++bandsDone;
+		pthread_cond_broadcast(&bandCond);
+		pthread_mutex_unlock(&bandLock);
+	}
 }
 
 void model3Real3dRedraw(struct M3Real3D* r) {
