@@ -112,15 +112,17 @@ static struct M3 {
 	uint64_t soundAt;
 
 	// Step 2's Real3D DMA (MAME's real3d_dma_r and _w).
-	uint32_t dmaSource, dmaDest, dmaData, dmaStatus, dmaBusy;
+	uint32_t dmaSource, dmaDest, dmaData, dmaBusy;
 	uint8_t dmaIrq, dmaEndian;
 	uint64_t dmaBusyUntil;
 
 	struct Lsi53c810 scsi;
 	struct Crypt5881 crypt;
 
-	// The comm board as the PowerPC sees it with nothing linked (its 68000 isn't run): its RAM, its
-	// 68000's RAM and two status registers.
+	// The Real3D's ping_pong bit (its status register's 0x02000000), which flips once a frame at the
+	// line the tile generator's register 0x08 gives (Supermodel's behaviour).
+	uint32_t flipLine;
+	bool pingPong;
 } m3;
 
 // What doesn't change while a set runs: from the set, at power-on.
@@ -1020,8 +1022,14 @@ static void dmaWrite(unsigned offset, uint64_t data, uint64_t mask) {
 			if (cmd & 0x20000000) {
 				m3.dmaData = __builtin_bswap32(real3dId);  // the PCI IDs
 			} else if (cmd & 0x80000000) {
-				m3.dmaStatus ^= 0xffffffff;
-				m3.dmaData = m3.dmaStatus;
+				// A Real3D register: the status (its ping_pong bit), the rest all ones, as Supermodel
+				// has them. (MAME's value, all its bits flipped at each read, flips the ping_pong bit
+				// at every read too. A set that times its frames by that bit then measures a frame's
+				// flip right after the vertical blank and leaves too little time for its own vertical
+				// blank's handler: the decrementer runs out in it, and the game, which waits for the
+				// handler to reload the decrementer, stops.)
+				uint32_t const r = (cmd & 0x3f) == 0 ? 0xfdffffff | (m3.pingPong ? 0x02000000u : 0) : 0xffffffff;
+				m3.dmaData = __builtin_bswap32(r);
 			}
 			m3.dmaBusy = 0x80000000;
 			m3.dmaBusyUntil = now() + cpuHz / 20000;  // 50 us
@@ -1690,6 +1698,11 @@ static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
 			case 0x00 / 8:
 				t->reg0 = data;
 				break;
+			case 0x08 / 8:
+				if (lanes(mask, 63, 32)) {
+					m3.flipLine = __builtin_bswap32((uint32_t) (data >> 32));  // the ping_pong bit's line
+				}
+				break;
 			case 0x10 / 8:
 				setIrq((uint8_t) (data >> 56), false);  // the vertical blank's interrupt acknowledged
 				break;
@@ -1981,6 +1994,9 @@ void model3RunFrame(void) {
 				model3Real3dWait();
 				model3VideoDraw(&m3.tilegen, m3.real3d.fb, mdlVideo);
 			}
+		}
+		if (m3.line == m3.flipLine) {
+			m3.pingPong = !m3.pingPong;
 		}
 		if (!m3.firstLine) {
 			scanTick(m3.line);

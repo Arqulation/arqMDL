@@ -791,9 +791,16 @@ ported from its devices. Where it differs, or stops short:
   lines it reports CF, CE, CD and CC, a second each, then its status (0xff, nothing at fault) or what
   a D0-D7 command picks (D1 its DIP switches, D4 the foot sensors). The games wait for CE, send their
   settings, and wait for 0xff; any other status is a trouble code (an incrementing status, as
-  Supermodel answers, shows code 11). Both now pass their check. The 2C-CRX set plays its attract; the
-  Step 2.0 set plays its demos, then at frame 1846 holds a course title for good: a scene's hold flag
-  (0x1fa77c in RAM) stays set, and nothing on the board's port changes there. Why isn't found.
+  Supermodel answers, shows code 11). Both now pass their check and play their attract.
+- **The Real3D's ping_pong bit through Step 2's DMA:** a register read through the DMA's command
+  register gives the status with its ping_pong bit (0x02000000), which flips once a frame at the line
+  the tile generator's register 0x08 gives, and all ones for the rest, as Supermodel has it. MAME
+  flips every bit at each read. The ski set (Step 2.0) times its frames by that bit: at boot it sets
+  the decrementer to run out at the flip, and its vertical blank's handler reloads it. With MAME's
+  value it measured the flip right after the vertical blank, the decrementer ran out inside a longer
+  handler (from frame 1846, on a course title), and the game, waiting for the reload, stopped. Not
+  changed: the direct read of the status at 0x84000000 keeps MAME's value (all bits flipping at each
+  read, the vertical blank's in the first word). The DMA's busy time is still MAME's 50 us.
 - **One Step 2.0 set's comm board:** it tests the comm board's RAM, finds it, uploads a program for
   the board's 68000 and waits for the board to answer (status bit 15), which with the 68000 held in
   reset never comes; it stays black. MAME lets the 68000 run when the set writes that register (a
