@@ -1432,7 +1432,9 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				break;
 			}
 			default: {
-				uint32_t const fa = tx >> 24;
+				// the texel's alpha times the polygon's transparency in 32nds (Supermodel's; MAME leaves
+				// out the polygon's, which drew a tinted glass layer solid)
+				uint32_t const fa = ((tx >> 24) * (uint32_t) td->transparency) >> 5;
 				if (fa != 0) {
 					uint32_t const c = fogged(scaleImm(tx, toInt(in)), td, z);
 					row[x] = 0xff000000 | (blend(c, row[x], (uint8_t) fa) & 0xffffff);

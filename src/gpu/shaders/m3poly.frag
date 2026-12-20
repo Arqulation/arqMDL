@@ -148,9 +148,11 @@ void main() {
 		}
 		o = out8(scaleImm(scaleBy(tx, color), in8), float(tx.x) / 256.0);
 	} else {
-		if (tx.x == 0u) {
+		// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
+		uint fa = (tx.x * vA.w) >> 5;
+		if (fa == 0u) {
 			discard;
 		}
-		o = out8(scaleImm(tx, in8), float(tx.x) / 256.0);
+		o = out8(scaleImm(tx, in8), float(fa) / 256.0);
 	}
 }
