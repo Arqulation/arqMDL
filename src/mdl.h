@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ARQ_MDL_VERSION "0.1"
+#define ARQ_MDL_VERSION "1.0"
 
 // Model 1 and 2's picture: 496x384 of a 656x424 field at a 16 MHz pixel clock (MAME's figures).
 enum {
