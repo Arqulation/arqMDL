@@ -1053,8 +1053,11 @@ static void drawModel(uint32_t addr) {
 				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | (texPage ? 1u << M3_TEX_PAGE : 0);
 		}
 		for (int i = 2; i < n; i++) {
-			// translucent, or any transparency: drawn after, back to front
-			bool const alpha = (header[6] & 0x1) || ((header[6] & 0x800000) == 0);
+			// translucent, or any transparency: drawn after, back to front. A texture's own alpha is used
+			// when any of the three translucency mode bits is set (Supermodel's reading; MAME takes bit 0
+			// only, which drew a mode 2 or 4 texture's clear texels as solid squares).
+			bool const alpha = (header[6] & 0x1) || ((header[6] & 0x800000) == 0) ||
+				((header[6] & 0x6) && (header[6] & 0x400));
 			struct Tri* const t = pushTri(alpha);
 			if (!t) {
 				return;
