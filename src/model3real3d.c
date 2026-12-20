@@ -341,27 +341,82 @@ static const int mipCoords[9][2] = {
 };
 static const int mipDivider[9] = {2, 4, 8, 16, 32, 64, 128, 256, 512};
 
-static void invalidate(int page, int x, int y, int w, int h);
+// The sheet's rectangles an upload writes, for the decoded textures it drops (invalidate)
+static struct {
+	int x, y, w, h;
+} written[12];
+static int writtenCount;
 
-static void writeLevels(uint16_t* sheet, int x, int y, int w, int h, int xpos, int ypos, int mipmap, bool bitdepth,
-		bool upper, bool lower, const struct TexSource* s) {
-	uint32_t at = 0;
-	while (w >= 8 && h >= 8) {
-		if (bitdepth) {
-			write16(sheet, x, y, w, h, s, &at);
-		} else {
-			write8(sheet, x, y, w, h, upper, lower, s, &at);
-		}
-		w /= 2;
-		h /= 2;
-		if (mipmap >= 9) {
-			break;  // (MAME would read past its table: a texture this large isn't one a set sends)
-		}
-		x = mipCoords[mipmap][0] + xpos / mipDivider[mipmap];
-		y = mipCoords[mipmap][1] + ypos / mipDivider[mipmap];
-		mipmap++;
+static void wrote(int x, int y, int w, int h) {
+	if (writtenCount < (int) (sizeof(written) / sizeof(written[0]))) {
+		written[writtenCount].x = x, written[writtenCount].y = y;
+		written[writtenCount].w = w, written[writtenCount++].h = h;
 	}
 }
+
+// A tile's texel order where a level is under 8 texels across or down (Supermodel's reading; MAME writes
+// no level that small): the 8 by 8 tile's order, in tiles of tw by th, the texels in 2 by 2 squares, the
+// squares along the row, two rows at a time (each square's top right first).
+static inline uint32_t smallOrder(int tw, int row, int col) {
+	return (uint32_t) ((row / 2) * (2 * tw) + (col / 2) * 4 + (row % 2) * 2 + (1 - col % 2));
+}
+
+static void writeSmall(uint16_t* sheet, int xpos, int ypos, int width, int height, bool bitdepth, bool upper,
+		bool lower, const struct TexSource* s, uint32_t* at) {
+	markRows(ypos, height);
+	int const tw = width < 8 ? width : 8, th = height < 8 ? height : 8;
+	for (int y = ypos; y < ypos + height; y += th) {
+		for (int x = xpos; x < xpos + width; x += tw) {
+			for (int j = 0; j < th; j++) {
+				uint32_t t = (uint32_t) ((y + j) * 2048 + x);
+				for (int i = 0; i < tw; i++, t++) {
+					uint16_t* const p = &sheet[t & (SHEET - 1)];
+					if (bitdepth) {
+						*p = (uint16_t) src16(s, *at + smallOrder(tw, j, i));
+						continue;
+					}
+					// (as write8: a row pair's rows swapped, and the pairs' texels, from a 16-bit word's halves)
+					uint32_t const d = src16(s, *at + smallOrder(tw, j ^ 1, i ^ 1) / 2);
+					uint32_t const b = (i & 1) ? d & 0xff : d >> 8;
+					if (upper) {
+						*p = (uint16_t) ((*p & 0xff) | (b << 8));
+					}
+					if (lower) {
+						*p = (uint16_t) ((*p & 0xff00) | b);
+					}
+				}
+			}
+			*at += bitdepth ? (uint32_t) (tw * th) : (uint32_t) (tw * th / 2 > 1 ? tw * th / 2 : 1);
+		}
+	}
+}
+
+static void writeLevel(uint16_t* sheet, int x, int y, int w, int h, bool bitdepth, bool upper, bool lower,
+		const struct TexSource* s, uint32_t* at) {
+	wrote(x, y, w, h);
+	if (w < 8 || h < 8) {
+		writeSmall(sheet, x, y, w, h, bitdepth, upper, lower, s, at);
+	} else if (bitdepth) {
+		write16(sheet, x, y, w, h, s, at);
+	} else {
+		write8(sheet, x, y, w, h, upper, lower, s, at);
+	}
+}
+
+// A texture's smaller levels, after it in the data, each half the last across and down, down to 2 texels
+// in the smaller (Supermodel's reading; MAME stops at 8), at the mipmap areas' places (level k at
+// mipCoords[k - 1] plus its place over mipDivider[k - 1]).
+static void writeLevels(uint16_t* sheet, int w, int h, int xpos, int ypos, bool bitdepth, bool upper, bool lower,
+		const struct TexSource* s, uint32_t* at) {
+	for (int k = 1; w >= 4 && h >= 4 && k <= 9; k++) {
+		w /= 2;
+		h /= 2;
+		writeLevel(sheet, mipCoords[k - 1][0] + xpos / mipDivider[k - 1], mipCoords[k - 1][1] + ypos / mipDivider[k - 1],
+			w, h, bitdepth, upper, lower, s, at);
+	}
+}
+
+static void invalidate(int page);
 
 static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* s) {
 	int const width = 32 << ((header >> 14) & 7), height = 32 << ((header >> 17) & 7);
@@ -369,28 +424,45 @@ static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* 
 	int const page = (header >> 20) & 1;
 	bool const bitdepth = (header >> 23) & 1, upper = (header >> 22) & 1, lower = (header >> 21) & 1;
 	uint16_t* const sheet = r->texture[page];
+	uint32_t at = 0;
 	dirtyPage = page;
+	writtenCount = 0;
 	switch (header >> 24) {
 	case 0x00:  // with its mipmaps
-		writeLevels(sheet, xpos, ypos, width, height, xpos, ypos, 0, bitdepth, upper, lower, s);
+		writeLevel(sheet, xpos, ypos, width, height, bitdepth, upper, lower, s, &at);
+		writeLevels(sheet, width, height, xpos, ypos, bitdepth, upper, lower, s, &at);
 		break;
-	case 0x01: {  // without
-		uint32_t at = 0;
-		if (bitdepth) {
-			write16(sheet, xpos, ypos, width, height, s, &at);
-		} else {
-			write8(sheet, xpos, ypos, width, height, upper, lower, s, &at);
-		}
+	case 0x01:  // without
+		writeLevel(sheet, xpos, ypos, width, height, bitdepth, upper, lower, s, &at);
 		break;
-	}
 	case 0x02:  // only its mipmaps
-		writeLevels(sheet, mipCoords[0][0] + xpos / mipDivider[0], mipCoords[0][1] + ypos / mipDivider[0], width / 2,
-			height / 2, xpos, ypos, 1, bitdepth, upper, lower, s);
+		writeLevels(sheet, width, height, xpos, ypos, bitdepth, upper, lower, s, &at);
 		break;
 	default:  // 0x80 (a gamma table?) and anything else: nothing
 		return;
 	}
-	invalidate(page, (int) (header & 0x3f), (int) ((header >> 7) & 0x1f), width, height);
+	// its tiles marked with their smaller levels or without
+	int const tx = xpos / 32, tw = width / 32;
+	uint64_t const bits = tx + tw >= 64 ? ~0ull << tx : ((1ull << tw) - 1) << tx;
+	for (int ty = ypos / 32; ty < ypos / 32 + height / 32 && ty < 32; ty++) {
+		r->levels[page][ty] = (header >> 24) == 0x01 ? r->levels[page][ty] & ~bits : r->levels[page][ty] | bits;
+	}
+	invalidate(page);
+}
+
+// Whether a texture's smaller levels were written: by an upload with them or of them alone over every one
+// of its tiles, and none since without them. A texture uploaded without its levels and never given them
+// is drawn from itself alone, at every distance: a game's road, its levels' areas never written, otherwise
+// read nothing there and went black in the distance.
+static bool hasLevels(const struct M3Real3D* r, int page, int x, int y, int w, int h) {
+	int const tw = 1 << w;
+	uint64_t const bits = x + tw >= 64 ? ~0ull << x : ((1ull << tw) - 1) << x;
+	for (int ty = y; ty < y + (1 << h) && ty < 32; ty++) {
+		if ((r->levels[page][ty] & bits) != bits) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // While the thread draws, textures from the video ROMs wait here, in order, to be uploaded once it has
@@ -418,12 +490,17 @@ void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t head
 // ---- Textures decoded (MAME's get_texture and its cache)
 //
 // A texture as MAME's cache has it, decoded to ARGB, by its sheet, place (in 32-texel units), size (as
-// 32 << width) and format; its mirrored halves are worked out as it is read rather than stored. An upload
-// drops every decoded texture it overlaps: MAME drops only those that start in the tiles it covers.
+// 32 << width) and format; its mirrored halves are worked out as it is read rather than stored. Its
+// smaller levels come from the mipmap areas, down to 2 texels in the smaller of its sides (Supermodel's
+// reading; MAME has no levels), each decoded once a triangle reaches it. An upload drops every decoded
+// texture any decoded level of it overlaps: MAME drops only those that start in the tiles it covers.
+
+enum { MAX_LEVEL = 9 };
 
 struct Tex {
-	uint32_t* data;
-	uint8_t page, x, y, width, height, format;
+	uint32_t* level[MAX_LEVEL + 1];  // level 0 is the texture itself
+	uint8_t page, x, y, width, height, format, levels;  // levels: the last level's number
+	uint8_t decoded;  // the last level decoded (the rest only once a triangle reaches them: texturesFor)
 	struct Tex* next;
 };
 
@@ -432,19 +509,43 @@ static struct Tex* cache[2][32][64];
 static void dropTex(struct Tex** link) {
 	struct Tex* const t = *link;
 	*link = t->next;
-	free(t->data);
+	free(t->level[0]);
 	free(t);
 }
 
-static void invalidate(int page, int x, int y, int w, int h) {
-	int const x1 = x * 32 + w, y1 = y * 32 + h;
+// Level k of a texture at x, y (texels), size w by h: its rectangle in the sheet
+static inline void levelRect(int k, int x, int y, int w, int h, int* rx, int* ry, int* rw, int* rh) {
+	*rx = k ? mipCoords[k - 1][0] + x / mipDivider[k - 1] : x;
+	*ry = k ? mipCoords[k - 1][1] + y / mipDivider[k - 1] : y;
+	*rw = w >> k;
+	*rh = h >> k;
+}
+
+static bool overlapsWritten(int x, int y, int w, int h) {
+	for (int i = 0; i < writtenCount; i++) {
+		if (x < written[i].x + written[i].w && x + w > written[i].x && y < written[i].y + written[i].h &&
+				y + h > written[i].y) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void invalidate(int page) {
+	// (every level past the first is in the sheet's mipmap areas, its bottom right quarter)
+	bool const mips = overlapsWritten(1024, 512, 1024, 512);
 	for (int ty = 0; ty < 32; ty++) {
 		for (int tx = 0; tx < 64; tx++) {
 			struct Tex** link = &cache[page][ty][tx];
 			while (*link) {
 				struct Tex const* t = *link;
-				int const tx0 = t->x * 32, ty0 = t->y * 32;
-				if (tx0 < x1 && tx0 + (32 << t->width) > x * 32 && ty0 < y1 && ty0 + (32 << t->height) > y * 32) {
+				bool hit = false;
+				for (int k = 0; k <= (mips ? t->decoded : 0) && !hit; k++) {
+					int x, y, w, h;
+					levelRect(k, t->x * 32, t->y * 32, 32 << t->width, 32 << t->height, &x, &y, &w, &h);
+					hit = overlapsWritten(x, y, w, h);
+				}
+				if (hit) {
 					dropTex(link);
 				} else {
 					link = &(*link)->next;
@@ -480,22 +581,52 @@ static uint32_t texel(uint32_t t, int format) {
 	}
 }
 
-static const struct Tex* getTexture(const struct M3Real3D* r, int page, int x, int y, int width, int height, int format) {
+// Its levels decoded up to level k (wrapping in each level's area, as Supermodel's)
+static void decodeLevels(const struct M3Real3D* r, struct Tex* t, int k) {
+	k = k < t->levels ? k : t->levels;
+	int const pw = 32 << t->width, ph = 32 << t->height;
+	const uint16_t* const sheet = r->texture[t->page];
+	for (int l = t->decoded + 1; l <= k; l++) {
+		int const lw = pw >> l, lh = ph >> l, ax = mipCoords[l - 1][0], ay = mipCoords[l - 1][1];
+		int const mx = 2047 >> l, my = 1023 >> l, bx = (t->x * 32) >> l, by = (t->y * 32) >> l;
+		uint32_t* at = t->level[l] = t->level[l - 1] + (pw >> (l - 1)) * (ph >> (l - 1));
+		for (int ty = 0; ty < lh; ty++) {
+			const uint16_t* const row = sheet + (ay + ((by + ty) & my)) * 2048;
+			for (int tx = 0; tx < lw; tx++) {
+				*at++ = texel(row[ax + ((bx + tx) & mx)], t->format);
+			}
+		}
+		t->decoded = (uint8_t) l;
+	}
+}
+
+// The texture decoded, with its levels to level k at least
+static const struct Tex* getTexture(const struct M3Real3D* r, int page, int x, int y, int width, int height, int format,
+		int k) {
 	for (struct Tex* t = cache[page][y][x]; t; t = t->next) {
 		if (t->width == width && t->height == height && t->format == format) {
+			if (k > t->decoded) {
+				decodeLevels(r, t, k);
+			}
 			return t;
 		}
 	}
 	int const pw = 32 << width, ph = 32 << height;
+	// its levels: down to 2 texels in the smaller side (log2 of it, less 1)
+	int const levels = (width < height ? width : height) + 4;
+	size_t total = 0;
+	for (int l = 0; l <= levels; l++) {
+		total += (size_t) (pw >> l) * (size_t) (ph >> l);
+	}
 	struct Tex* const t = malloc(sizeof(*t));
-	uint32_t* const data = malloc(sizeof(uint32_t) * (size_t) pw * (size_t) ph);
+	uint32_t* const data = malloc(sizeof(uint32_t) * total);
 	if (!t || !data) {
 		free(t);
 		free(data);
 		return NULL;
 	}
-	*t = (struct Tex) {data, (uint8_t) page, (uint8_t) x, (uint8_t) y, (uint8_t) width, (uint8_t) height,
-		(uint8_t) format, cache[page][y][x]};
+	*t = (struct Tex) {{data}, (uint8_t) page, (uint8_t) x, (uint8_t) y, (uint8_t) width, (uint8_t) height,
+		(uint8_t) format, (uint8_t) levels, 0, cache[page][y][x]};
 	cache[page][y][x] = t;
 	const uint16_t* const sheet = r->texture[page];
 	for (int ty = 0; ty < ph; ty++) {
@@ -504,19 +635,20 @@ static const struct Tex* getTexture(const struct M3Real3D* r, int page, int x, i
 			data[ty * pw + tx] = texel(sheet[(row + (uint32_t) tx) & (SHEET - 1)], format);  // (wrapping as written)
 		}
 	}
+	decodeLevels(r, t, k);
 	return t;
 }
 
-// A texel of the texture with its mirrored halves (2 * pw by 2 * ph), as MAME stores it.
-static inline uint32_t fetch(const struct Tex* t, uint32_t u, uint32_t v) {
-	uint32_t const pw = 32u << t->width, ph = 32u << t->height;
+// A texel of level k of the texture with its mirrored halves (2 * pw by 2 * ph), as MAME stores it.
+static inline uint32_t fetchLevel(const struct Tex* t, int k, uint32_t u, uint32_t v) {
+	uint32_t const pw = (32u << t->width) >> k, ph = (32u << t->height) >> k;
 	if (u >= pw) {
 		u = 2 * pw - 1 - u;
 	}
 	if (v >= ph) {
 		v = 2 * ph - 1 - v;
 	}
-	return t->data[v * pw + u];
+	return t->level[k][v * pw + u];
 }
 
 // ---- Matrices (MAME's, row vectors on the left)
@@ -559,6 +691,7 @@ struct Tri {
 	uint32_t fogColor;
 	int port;  // its viewport in w.ports (-1: past them)
 	const struct Tex* tex;  // its texture decoded, before the drawing (texturesFor)
+	float lodK;  // its texture's level at a pixel: lodK less the bits of the pixel's 1/w over 2^22 (lodFor)
 };
 
 static struct {
@@ -569,6 +702,7 @@ static struct {
 	int stackPtr;
 	Matrix projection, coordinateSystem;
 	float viewportX, viewportY, viewportWidth, viewportHeight, viewportNear, viewportFar;
+	float cota;  // the viewport's word 3, which a texture's level of detail is taken by
 	uint32_t matrixBase;
 	float light[3], lightIntensity, ambient;
 	int listDepth;
@@ -920,6 +1054,35 @@ static bool modelSurelyClipped(const struct ModelBounds* b, const Matrix vp, flo
 	return false;
 }
 
+static inline float wPerZ(void);
+
+// A textured polygon's level of detail, as Supermodel has the Real3D take it: at a pixel, log2 of the
+// square of its distance over the base, the polygon's distance from the eye along its normal (its face
+// normal turned into view space, by any vertex's place, the same at every one of a flat polygon's) times
+// the viewport's word 3 times the texture's density, header word 5's top 24 bits (12.12 fixed point on
+// Step 1.0, 10.14 on the others). As lodK, for a pixel's level from the bits of its 1/w (as a float,
+// over 2^23 less 127, near enough its log2): 254 less log2 of the base, times the square of this
+// renderer's w over the distance. A base of 0 is the smallest level; a back face's, as its front's.
+static float lodFor(uint32_t header5, const float* face, const struct Vertex* vertex, int n, const Matrix m) {
+	float const np = (float) (header5 >> 8) * (step < 0x15 ? 1.0f / 4096.0f : 1.0f / 16384.0f);
+	float nv[3];
+	for (int j = 0; j < 3; j++) {
+		nv[j] = (face[0] * m[0][j]) + (face[1] * m[1][j]) + (face[2] * m[2][j]);
+	}
+	float d = 0.0f;
+	for (int i = 0; i < n; i++) {
+		for (int j = 0; j < 3; j++) {
+			d += ((vertex[i].x * m[0][j]) + (vertex[i].y * m[1][j]) + (vertex[i].z * m[2][j]) + m[3][j]) * nv[j];
+		}
+	}
+	float const k = wPerZ();
+	float const base = fabsf((d / (float) n) * w.cota * np) * k * k;
+	if (base == 0.0f) {
+		return 1e30f;
+	}
+	return base < INFINITY ? 254.0f - log2f(base) : -1e30f;  // (a NaN or infinite base: the texture itself)
+}
+
 static void drawModel(uint32_t addr) {
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
@@ -1038,6 +1201,14 @@ static void drawModel(uint32_t addr) {
 		// a polygon lit by its own normal: the same at every vertex
 		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
 			lightDot(face[0], face[1], face[2], transform);
+		float lodK = 0.0f;
+		if (header[6] & 0x400) {
+			int const tx = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
+			int const ty = (int) ((header[5] & 0x1f) + w.texOffY) & 31;
+			bool const page = ((header[4] & 0x40) != 0) != (w.texPage != 0);
+			lodK = hasLevels(w.r, page, tx, ty, (int) ((header[3] >> 3) & 7), (int) (header[3] & 7)) ?
+				lodFor(header[5], face, vertex, n, transform) : -1e30f;
+		}
 		for (int i = 0; i < n; i++) {
 			clip[i].p[0] = vertex[i].u * uvScale * 256.0f;  // (8 bits below the texel for the filter)
 			clip[i].p[1] = vertex[i].v * uvScale * 256.0f;
@@ -1101,6 +1272,7 @@ static void drawModel(uint32_t addr) {
 			t->v[1] = clip[i - 1];
 			t->v[2] = clip[i];
 			t->texture = texture;
+			t->lodK = lodK;
 			t->transparency = transparency;
 			t->color = color;
 			t->fogStart = w.fogStart;
@@ -1323,6 +1495,7 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	}
 	setProjection(left, right, top, bottom, w.viewportNear, w.viewportFar);
 	w.matrixBase = node[22];
+	w.cota = u2f(node[3]);
 	w.lodTable = node[23] & 0xffffff;
 	w.modelScale = 1.0f;
 	w.modelAlpha = 1.0f;
@@ -1398,6 +1571,7 @@ struct TriData {
 	float fogStart, fogDensity, fogScale;  // fogScale: the polygon's fog intensity times 256
 	uint32_t fogRB, fogG;  // the fog color's red and blue, and its green
 	const struct Port* spot;  // its viewport's spotlight (NULL: none)
+	float lodK;  // its texture's level of detail (struct Tri's)
 };
 
 // The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
@@ -1575,12 +1749,56 @@ static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const str
 }
 
 // TEX_FETCH_BILINEAR: the texel at (u, v) in 256ths, perspective-corrected.
-static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float voz, uint32_t umask, uint32_t vmask) {
-	float const intz = 1.0f / ooz;
-	uint32_t const u = toU32(uoz * intz), v = toU32(voz * intz);
+// Level k's texel at u, v (8 bits below level 0's texel), bilinear from its four
+static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t v, uint32_t umask, uint32_t vmask) {
+	u >>= k;
+	v >>= k;
+	umask >>= k;
+	vmask >>= k;
 	uint32_t const u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
 	uint32_t const u2 = (u1 + 1) & umask, v2 = (v1 + 1) & vmask;
-	return bilinear(fetch(t, u1, v1), fetch(t, u2, v1), fetch(t, u1, v2), fetch(t, u2, v2), (uint8_t) u, (uint8_t) v);
+	return bilinear(fetchLevel(t, k, u1, v1), fetchLevel(t, k, u2, v1), fetchLevel(t, k, u1, v2),
+		fetchLevel(t, k, u2, v2), (uint8_t) u, (uint8_t) v);
+}
+
+// The texel at a pixel past level 0 (texFetch): from the two levels either side of its level of detail
+// (lodFor), up to the last decoded. Supermodel blends the two by the level's fraction; here only the
+// middle half of it blends (twice as steeply), the quarters either side taking the nearer level alone,
+// which saves the second level's texels at half the pixels and looks the same. (Kept out of the spans,
+// which stay as small as they were for the texels up close.)
+static __attribute__((noinline)) uint32_t texMip(const struct Tex* t, uint32_t u, uint32_t v, uint32_t umask,
+		uint32_t vmask, float lod) {
+	int k = t->decoded;
+	int g = 0;
+	if (lod < (float) k) {
+		k = (int) lod;
+		g = (int) ((lod - (float) k) * 512.0f) - 128;  // (the fraction, 0 to 512, less a quarter)
+		if (g >= 256) {
+			k++;
+			g = 0;
+		}
+	}
+	uint32_t const a = texLevel(t, k, u, v, umask, vmask);
+	if (g <= 0) {
+		return a;
+	}
+	uint32_t const f = (uint32_t) g, b = texLevel(t, k + 1, u, v, umask, vmask);
+	return (((((a & 0xff00ff) * (256 - f)) + ((b & 0xff00ff) * f)) >> 8) & 0xff00ff) |
+		(((((a >> 8) & 0xff00ff) * (256 - f)) + (((b >> 8) & 0xff00ff) * f)) & 0xff00ff00);
+}
+
+// The texel at the pixel: from the texture itself up close (a level of detail of 0 or less), else texMip
+static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float voz, uint32_t umask, uint32_t vmask,
+		float lodK) {
+	float const intz = 1.0f / ooz;
+	uint32_t const u = toU32(uoz * intz), v = toU32(voz * intz);
+	uint32_t bits;
+	memcpy(&bits, &ooz, sizeof(bits));
+	float const lod = lodK - ((float) bits * (1.0f / 4194304.0f));
+	if (!(lod > 0.0f)) {
+		return texLevel(t, 0, u, v, umask, vmask);
+	}
+	return texMip(t, u, v, umask, vmask, lod);
 }
 
 static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
@@ -1630,7 +1848,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	uint32_t const vmask = (((td->param & TP_MIRROR_V) ? 64u : 32u) << t->height) - 1;
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask);
+			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask, td->lodK);
 			switch (kind) {
 			case TEX_PLAIN:
 				row[x] = 0xff000000 | (shaded(tx, td, in, x, y, ooz) & 0xffffff);
@@ -1696,8 +1914,19 @@ static void texturesFor(struct Tri* t, int count) {
 		t->tex = NULL;
 		if (t->param & TP_TEXTURE) {
 			uint32_t const x = t->texture;
+			// the levels its pixels reach (one past the deepest, at its corners' smallest 1/w: a pixel's
+			// is between its corners'), and one more for any rounding
+			float ooz = INFINITY;
+			for (int c = 0; c < 3; c++) {
+				float const o = 1.0f / t->v[c].w;
+				ooz = o < ooz ? o : ooz;
+			}
+			uint32_t bits;
+			memcpy(&bits, &ooz, sizeof(bits));
+			float const lod = t->lodK - ((float) bits * (1.0f / 4194304.0f));
+			int const k = lod > 0.0f ? (lod < 16.0f ? (int) lod + 2 : 16) : 0;
 			t->tex = getTexture(w.r, (x >> M3_TEX_PAGE) & 1, (x >> M3_TEX_X) & 63, (x >> M3_TEX_Y) & 31,
-				(x >> M3_TEX_WIDTH) & 7, (x >> M3_TEX_HEIGHT) & 7, (x >> M3_TEX_FORMAT) & 7);
+				(x >> M3_TEX_WIDTH) & 7, (x >> M3_TEX_HEIGHT) & 7, (x >> M3_TEX_FORMAT) & 7, k);
 			if (!t->tex) {
 				continue;
 			}
@@ -1718,7 +1947,8 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 		tri->fogStart, tri->fogDensity, tri->fogI * 256.0f, tri->fogColor & 0xff00ff,
 		tri->fogColor & 0xff00,
 		// (the spotlight's light only on a lit polygon, its fog only with fog)
-		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL};
+		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL,
+		tri->lodK};
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
@@ -1786,7 +2016,7 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
 		*c = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2],
 			{tex, kind, tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
-			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK};
 		if (spot) {
 			c->spotX = p->spotX, c->spotY = p->spotY, c->spotW = p->spotW, c->spotH = p->spotH;
 			c->spotStart = p->spotStart, c->spotExtent = p->spotExtent, c->spotFog = p->spotFog;

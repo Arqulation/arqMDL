@@ -12,6 +12,7 @@ layout(location = 5) in vec2 vAt;  // the pixel's place in the field
 layout(location = 6) flat in vec4 vSpot;
 layout(location = 7) flat in vec2 vSpotRange;
 layout(location = 8) flat in uvec3 vSpotBits;  // (z: a w to its distance, a float's bits)
+layout(location = 9) flat in float vLodK;  // the texture's level of detail, as model3real3d.c's lodFor
 layout(location = 0) out vec4 o;
 
 // The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
@@ -87,14 +88,60 @@ uvec4 bilinear(uvec4 c00, uvec4 c01, uvec4 c10, uvec4 c11, uint u, uint v) {
 	return min((top * (256u - v) + bot * v) >> 15, uvec4(255u));
 }
 
+// A texel of level k (1 and past) of the texture, as model3real3d.c's fetchLevel: from its mipmap area,
+// wrapping in it.
+const uint MIP_X[9] = uint[](1024u, 1536u, 1792u, 1920u, 1984u, 2016u, 2032u, 2040u, 2044u);
+const uint MIP_Y[9] = uint[](512u, 768u, 896u, 960u, 992u, 1008u, 1016u, 1020u, 1022u);
+uvec4 fetchLevel(uint k, uint u, uint v) {
+	uint pw = (32u << field(vA.x, TEX_WIDTH, 3u)) >> k, ph = (32u << field(vA.x, TEX_HEIGHT, 3u)) >> k;
+	if (u >= pw) {
+		u = 2u * pw - 1u - u;
+	}
+	if (v >= ph) {
+		v = 2u * ph - 1u - v;
+	}
+	uint x = MIP_X[k - 1u] + ((((field(vA.x, TEX_X, 6u) * 32u) >> k) + u) & (2047u >> k));
+	uint y = MIP_Y[k - 1u] + ((((field(vA.x, TEX_Y, 5u) * 32u) >> k) + v) & (1023u >> k));
+	uint t = texelFetch(sheets, ivec2(int(x), int(y + field(vA.x, TEX_PAGE, 1u) * 1024u)), 0).r;
+	return texel(t, field(vA.x, TEX_FORMAT, 3u));
+}
+
+uvec4 texLevel(uint k, uint u, uint v) {
+	u >>= k;
+	v >>= k;
+	uint umask = (((field(vA.x, MIRROR_U, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_WIDTH, 3u)) - 1u) >> k;
+	uint vmask = (((field(vA.x, MIRROR_V, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_HEIGHT, 3u)) - 1u) >> k;
+	uint u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
+	uint u2 = (u1 + 1u) & umask, v2 = (v1 + 1u) & vmask;
+	if (k == 0u) {
+		return bilinear(fetch(u1, v1), fetch(u2, v1), fetch(u1, v2), fetch(u2, v2), u & 255u, v & 255u);
+	}
+	return bilinear(fetchLevel(k, u1, v1), fetchLevel(k, u2, v1), fetchLevel(k, u1, v2), fetchLevel(k, u2, v2),
+		u & 255u, v & 255u);
+}
+
+// The texel at the pixel, as model3real3d.c's texFetch: the texture itself up close, else from two levels
 uvec4 texFetch() {
 	float intz = 1.0 / vP.y;
 	uint u = toU32(vP.z * intz), v = toU32(vP.w * intz);
-	uint umask = ((field(vA.x, MIRROR_U, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_WIDTH, 3u)) - 1u;
-	uint vmask = ((field(vA.x, MIRROR_V, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_HEIGHT, 3u)) - 1u;
-	uint u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
-	uint u2 = (u1 + 1u) & umask, v2 = (v1 + 1u) & vmask;
-	return bilinear(fetch(u1, v1), fetch(u2, v1), fetch(u1, v2), fetch(u2, v2), u & 255u, v & 255u);
+	float lod = vLodK - (float(floatBitsToUint(vP.y)) * (1.0 / 4194304.0));
+	uint levels = min(field(vA.x, TEX_WIDTH, 3u), field(vA.x, TEX_HEIGHT, 3u)) + 4u;
+	if (!(lod > 0.0)) {
+		return texLevel(0u, u, v);
+	}
+	if (lod >= float(levels)) {
+		return texLevel(levels, u, v);
+	}
+	uint k = uint(lod);
+	int g = int((lod - float(k)) * 512.0) - 128;  // (only the fraction's middle half blends, as there)
+	if (g <= 0) {
+		return texLevel(k, u, v);
+	}
+	if (g >= 256) {
+		return texLevel(k + 1u, u, v);
+	}
+	uint f = uint(g);
+	return (texLevel(k, u, v) * (256u - f) + texLevel(k + 1u, u, v) * f) >> 8;
 }
 
 // rgbaint_t's scale_imm_and_clamp (each channel times scale, over 256)

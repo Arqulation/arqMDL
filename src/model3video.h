@@ -35,6 +35,7 @@ struct M3Real3D {
 	uint64_t status;     // the status register, which changes at each read
 	uint32_t frames;     // display lists ended
 	uint16_t texture[2][2048 * 1024];  // the two texture sheets
+	uint64_t levels[2][32];  // the 32-texel tiles with smaller levels written for them: bit x of row y
 	uint32_t fb[496 * 384];            // the 3D as last drawn: ARGB, alpha 0 where nothing was
 };
 

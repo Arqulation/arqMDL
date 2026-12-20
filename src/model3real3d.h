@@ -59,6 +59,7 @@ struct Model3Corner {
 	// centre and size, the start and extent
 	uint32_t spot, spotFog, zPerW;  // (zPerW: a w to its distance, a float's bits)
 	float spotX, spotY, spotW, spotH, spotStart, spotExtent;
+	float lodK;  // the triangle's texture's level of detail, as model3real3d.c's spans take it
 };
 enum {
 	M3_TEX_X = 0,        // 6 bits: the texture's x in the sheet, in 32 texels
