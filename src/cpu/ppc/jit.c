@@ -340,6 +340,7 @@ void jitFlush(struct Jit* jit) {
 	jit->codeNext = jit->codeStart;
 	backendReset(jit);
 	memset(jit->idleLoops, 0, sizeof(jit->idleLoops));
+	jit->idleNewest = NULL;
 	memset(jit->idleSpans, 0, sizeof(jit->idleSpans));
 	memset(jit->idleHeads, 0, sizeof(jit->idleHeads));
 	memset(jit->idleRejected, 0, sizeof(jit->idleRejected));
@@ -698,9 +699,15 @@ static bool idleForbidden(const struct Inst* in) {
 	return false;
 }
 
-// Goes round from here twice with the exact CPU; it's a loop if the two times round match.
-static void idleProbe(struct Jit* jit, const struct IdleState* start) {
+// Goes round from here twice with the exact CPU; it's a loop if the two times round match. A loop
+// can leave the state it arrived in for good in its first time round (its loads set the TLB's order
+// of use as the code before it didn't), so back at the start in another state the first time round
+// begins again from there, a few times at most.
+static void idleProbe(struct Jit* jit, const struct IdleState* arrival) {
 	struct PPC* cpu = jit->cpu;
+	struct IdleState base = *arrival;
+	const struct IdleState* const start = &base;
+	int restarts = 0;
 	uint64_t from = cpu->cycles;
 	uint32_t insnFrom = cpu->insn;
 	int64_t period = 0;
@@ -738,6 +745,13 @@ static void idleProbe(struct Jit* jit, const struct IdleState* start) {
 		}
 		idleCapture(jit, &now);
 		if (memcmp(&now, start, sizeof(now))) {
+			if (jit->idleLap == 1 && restarts < IDLE_RESTARTS && now.msr == start->msr) {
+				++restarts;
+				base = now;
+				from = cpu->cycles;
+				insnFrom = cpu->insn;
+				jit->idleAccesses[0] = 0;
+			}
 			continue;
 		}
 		if (jit->idleLap == 1) {
@@ -775,7 +789,7 @@ static void idleProbe(struct Jit* jit, const struct IdleState* start) {
 	}
 	*jit->board.idleProbing = false;
 	jit->idleLap = 0;
-	uint32_t const hash = idleHash(start);
+	uint32_t const hash = idleHash(arrival);
 	unsigned const slot = hash & 255;
 	if (!found || period <= 0) {
 		if (jit->idleSeen[slot].fails < 6) {
@@ -789,6 +803,7 @@ static void idleProbe(struct Jit* jit, const struct IdleState* start) {
 		loop->valid = false;
 		return;
 	}
+	jit->idleNewest = loop;
 	++jit->idleFound;
 	jit->idleSeen[slot].fails = 0;
 	jit->idleNext = (jit->idleNext + 1) % IDLE_LOOPS;
@@ -900,6 +915,27 @@ static void idleNote(struct Jit* jit, uint32_t key) {
 	idleRecompile(jit, head);
 }
 
+// At a known idle loop's start (only, if given, that loop) with what it reads unchanged, skips ahead.
+static bool idleMatch(struct Jit* jit, const struct IdleState* now, const struct IdleLoop* only) {
+	for (int i = 0; i < IDLE_LOOPS; ++i) {
+		const struct IdleLoop* loop = &jit->idleLoops[i];
+		if ((only && loop != only) || !loop->valid || loop->start.pc != now->pc || memcmp(now, &loop->start, sizeof(*now))) {
+			continue;
+		}
+		bool same = true;
+		for (int r = 0; r < loop->reads && same; ++r) {
+			uint64_t value;
+			same = jit->board.idlePeek(loop->read[r].address, loop->read[r].size, &value) &&
+				value == loop->read[r].value;
+		}
+		if (same) {
+			idleSkip(jit, loop);
+			return true;
+		}
+	}
+	return false;
+}
+
 // Called at an idle head compiled code is about to run from. At a known idle loop's start, skips
 // ahead; at an unknown place, probes, unless probes there keep failing. Returns whether the CPU
 // moved on.
@@ -911,22 +947,9 @@ static bool idleCheck(struct Jit* jit) {
 	uint32_t const key = blockKey(cpu->pc, cpu->msr);
 	struct IdleState now;
 	idleCapture(jit, &now);
-	for (int i = 0; i < IDLE_LOOPS; ++i) {
-		const struct IdleLoop* loop = &jit->idleLoops[i];
-		if (!loop->valid || loop->start.pc != cpu->pc || memcmp(&now, &loop->start, sizeof(now))) {
-			continue;
-		}
-		bool same = true;
-		for (int r = 0; r < loop->reads && same; ++r) {
-			uint64_t value;
-			same = jit->board.idlePeek(loop->read[r].address, loop->read[r].size, &value) &&
-				value == loop->read[r].value;
-		}
-		if (same) {
-			idleSkip(jit, loop);
-			idleHeadCount(jit, key, false);
-			return false;
-		}
+	if (idleMatch(jit, &now, NULL)) {
+		idleHeadCount(jit, key, false);
+		return false;
 	}
 	uint32_t const hash = idleHash(&now);
 	unsigned const slot = hash & 255;
@@ -941,7 +964,16 @@ static bool idleCheck(struct Jit* jit) {
 		return false;
 	}
 	idleHeadCount(jit, key, true);
+	jit->idleNewest = NULL;
 	idleProbe(jit, &now);
+	// A probe that found the loop ends at its start, two times round on: the times round left in the
+	// run go as any arrival there would skip them.
+	if (jit->idleNewest && idleRoom(cpu) >= IDLE_MIN_ROOM && !exactNext(cpu)) {
+		idleCapture(jit, &now);
+		if (idleMatch(jit, &now, jit->idleNewest)) {
+			idleHeadCount(jit, key, false);
+		}
+	}
 	return true;
 }
 

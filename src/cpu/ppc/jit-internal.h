@@ -159,6 +159,8 @@ enum {
 	IDLE_SPAN_BYTES = 1024,
 	// Skips only with at least this many cycles left in the run.
 	IDLE_MIN_ROOM = 256,
+	// Times a probe begins its first time round again from a new state at the start.
+	IDLE_RESTARTS = 2,
 };
 
 // The CPU's state a time round starts from, with times relative to now.
@@ -300,6 +302,7 @@ struct Jit {
 	uint32_t idleHeadEvents;
 	struct IdleLoop idleLoops[IDLE_LOOPS];
 	int idleNext;
+	const struct IdleLoop* idleNewest;  // the loop the last probe found, or NULL
 	// Loops compiled code may go round: from a block ending in a branch back to an earlier address
 	// (the head, as a block key) through that branch, with how many runs ended in them this frame.
 	struct {
