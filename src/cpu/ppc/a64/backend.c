@@ -1157,14 +1157,134 @@ static void emitFMove(struct Ctx* c, const struct Inst* in) {
 
 // Floating-point arithmetic (I_FARITH): the exact CPU's operation, called where MSR[FP] is set and FE0
 // and FE1 are clear; else the exact CPU runs the instruction (the x86-64 backend's emitFArith).
+//
+// With the board's fast floating point (PpcBoard's fpFast), the arithmetic and frsp are compiled with
+// the host's (the x86-64 backend's emitFArithFast): ppcfpu.inc's ppc_fpFastArith and frsp's fast case,
+// to the bit, FPRF among them, where their rules hold (else the call): to nearest with no exception
+// enabled, finite operands (and a divisor not zero), and a normal or zero result.
+static void emitFArithFast(struct Ctx* c, const struct Inst* in, int kind, bool single, uint8_t** slow,
+	int* n) {
+	struct Emitter* e = &c->e;
+	uint32_t const op = in->opcode;
+	unsigned const d = op >> 21 & 31, ra = op >> 16 & 31, rb = op >> 11 & 31, rc = op >> 6 & 31;
+	ldCpu(e, 0, OFF(fpscr), 4);
+	if (kind == FAST_FP_FRSP) {
+		// frsp: a zero, or a value well inside single precision's normal range (exponents 904 to 1148,
+		// a little inside ppcfpu.inc's), with XE clear
+		tstImm(e, 0, FPSCR_FAST_FRSP, 16);
+		slow[(*n)++] = aBcond(e, C_NE, NULL);
+		ldCpu(e, 1, FPR(rb), 8);
+		aLsrImmX(e, 4, 1, 52);
+		andImm(e, 4, 4, 0x7ff, 16);
+		aLslImmX(e, 6, 1, 1);
+		uint8_t* const nonzero = aCbnzX(e, 6, NULL);
+		uint8_t* const isZero = aB(e, NULL);
+		patchHere(e, nonzero);
+		aDpImm(e, A_SUB_IMM, 4, 4, 904);
+		cmpImm(e, 4, 1148 - 904, 16);
+		slow[(*n)++] = aBcond(e, C_HI, NULL);
+		patchHere(e, isZero);
+		aFmovDX(e, 0, 1);
+		aFcvtSD(e, 0, 0);
+		aFcvtDS(e, 0, 0);
+	} else {
+		bool const usesB = kind != FAST_FP_MUL, usesC = kind == FAST_FP_MUL || kind >= FAST_FP_MADD;
+		tstImm(e, 0, FPSCR_FAST_ARITH, 16);
+		slow[(*n)++] = aBcond(e, C_NE, NULL);
+		int const regs[3] = {(int) ra, usesB ? (int) rb : -1, usesC ? (int) rc : -1};
+		for (int i = 0; i < 3; i++) {
+			if (regs[i] < 0) {
+				continue;
+			}
+			ldCpu(e, 1 + i, FPR(regs[i]), 8);
+			aLsrImmX(e, 4, 1 + i, 52);
+			andImm(e, 4, 4, 0x7ff, 16);
+			cmpImm(e, 4, 0x7ff, 16);
+			slow[(*n)++] = aBcond(e, C_EQ, NULL);   // an infinity or NaN
+			aFmovDX(e, 1 + i, 1 + i);
+		}
+		if (kind == FAST_FP_DIV) {
+			aLslImmX(e, 4, 2, 1);
+			uint8_t* const nonzero = aCbnzX(e, 4, NULL);
+			slow[(*n)++] = aB(e, NULL);
+			patchHere(e, nonzero);
+		}
+		switch (kind) {
+		case FAST_FP_ADD: aFpD(e, A_FADD_D, 0, 1, 2); break;
+		case FAST_FP_SUB: aFpD(e, A_FSUB_D, 0, 1, 2); break;
+		case FAST_FP_MUL: aFpD(e, A_FMUL_D, 0, 1, 3); break;
+		case FAST_FP_DIV: aFpD(e, A_FDIV_D, 0, 1, 2); break;
+		case FAST_FP_MADD: case FAST_FP_NMADD:
+			emit32(e, 0x1F400000 | 3 << 16 | 2 << 10 | 1 << 5 | 0);   // FMADD d0, d1, d3, d2: a * c + b
+			break;
+		default:
+			emit32(e, 0x1F608000 | 3 << 16 | 2 << 10 | 1 << 5 | 0);   // FNMSUB d0, d1, d3, d2: a * c - b
+			break;
+		}
+		if (single) {
+			aFcvtSD(e, 0, 0);
+			aFcvtDS(e, 0, 0);
+		}
+	}
+	// a zero, or a normal result (exponents 1 to 2046; 897 to 1150 single precision's)
+	aFmovXD(e, 5, 0);
+	aLslImmX(e, 6, 5, 1);
+	uint8_t* const nonzero = aCbnzX(e, 6, NULL);
+	uint8_t* const isZero = aB(e, NULL);
+	patchHere(e, nonzero);
+	if (kind != FAST_FP_FRSP) {
+		unsigned const lo = single ? 897 : 1, hi = single ? 1150 : 2046;
+		aLsrImmX(e, 4, 5, 52);
+		andImm(e, 4, 4, 0x7ff, 16);
+		aDpImm(e, A_SUB_IMM, 4, 4, lo);
+		cmpImm(e, 4, hi - lo, 16);
+		slow[(*n)++] = aBcond(e, C_HI, NULL);
+	}
+	patchHere(e, isZero);
+	if (kind == FAST_FP_NMADD || kind == FAST_FP_NMSUB) {
+		aMovImm64(e, 6, UINT64_C(0x8000000000000000));
+		aDp(e, A_EOR | W64, 5, 5, 6, S_LSL, 0);
+	}
+	stCpu(e, 5, FPR(d), 8);
+	// FPRF: a zero's 0x02 (0x12 negative), a normal number's 0x04 (0x08)
+	aLsrImmX(e, 7, 5, 63);
+	aLslImmX(e, 6, 5, 1);
+	uint8_t* const normal = aCbnzX(e, 6, NULL);
+	aLslImm(e, 7, 7, 4);
+	aDpImm(e, A_ADD_IMM, 7, 7, 2);
+	uint8_t* const classDone = aB(e, NULL);
+	patchHere(e, normal);
+	aDpImm(e, A_ADD_IMM, 7, 7, 1);
+	aLslImm(e, 7, 7, 2);
+	patchHere(e, classDone);
+	andImm(e, 0, 0, ~(uint32_t) FPSCR_FPRF, 16);
+	aDp(e, A_ORR, 0, 0, 7, S_LSL, 12);
+	stCpu(e, 0, OFF(fpscr), 4);
+}
+
 static void emitFArith(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	ldCpu(e, 0, OFF(msr), 4);
 	logicImm(e, A_EOR_IMM, A_EOR, 0, 0, PPC_MSR_FP, 16);
 	tstImm(e, 0, PPC_MSR_FP | PPC_MSR_FE0 | PPC_MSR_FE1, 16);
 	stepIf(c, C_NE, in);
+	bool single;
+	int const kind = jitFastFpKind(in->opcode, &single);
+	uint8_t* slow[8];
+	int n = 0;
+	uint8_t* over = NULL;
+	if (kind != FAST_FP_NONE && c->jit->board.fpFast && *c->jit->board.fpFast) {
+		emitFArithFast(c, in, kind, single, slow, &n);
+		over = aB(e, NULL);
+		for (int i = 0; i < n; i++) {
+			patchHere(e, slow[i]);
+		}
+	}
 	aMovImm(e, 0, in->opcode);
 	callAbs(e, c->jit->board.fpExecute);
+	if (over) {
+		patchHere(e, over);
+	}
 }
 
 // A direct branch out of the block: linked once its target is compiled.

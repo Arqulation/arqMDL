@@ -201,6 +201,42 @@ struct IdleLoop {
 	struct IdleAccess access[IDLE_ACCESSES];
 };
 
+// An I_FARITH instruction the backends compile with the host's floating point (PpcBoard's fpFast):
+// one of enum FastFp, with whether it rounds to single precision; FAST_FP_NONE for the rest. The
+// multiply-adds are frA times frC plus or minus frB, the negated forms negated after (as ppcfpu.inc's
+// ppc_fpFastArith); FAST_FP_FRSP is frsp.
+enum FastFp {
+	FAST_FP_NONE = -1,
+	FAST_FP_ADD, FAST_FP_SUB, FAST_FP_MUL, FAST_FP_DIV, FAST_FP_MADD, FAST_FP_MSUB, FAST_FP_NMADD,
+	FAST_FP_NMSUB, FAST_FP_FRSP,
+};
+
+// The FPSCR's bits it looks at (ppcfpu.inc's): RN and the enables VE, OE, UE, ZE and XE for the
+// arithmetic, RN and XE for frsp; and FPRF, which it sets.
+enum { FPSCR_FAST_ARITH = 0xfb, FPSCR_FAST_FRSP = 0x0b, FPSCR_FPRF = 0x1f000 };
+
+static inline int jitFastFpKind(uint32_t opcode, bool* single) {
+	uint32_t const primary = opcode >> 26;
+	*single = primary == 59;
+	if (primary == 63 && (opcode & 0x7ff) == 12 << 1) {
+		return FAST_FP_FRSP;
+	}
+	if (primary != 59 && primary != 63) {
+		return FAST_FP_NONE;
+	}
+	switch (opcode >> 1 & 31) {
+	case 18: return FAST_FP_DIV;
+	case 20: return FAST_FP_SUB;
+	case 21: return FAST_FP_ADD;
+	case 25: return FAST_FP_MUL;
+	case 28: return FAST_FP_MSUB;
+	case 29: return FAST_FP_MADD;
+	case 30: return FAST_FP_NMSUB;
+	case 31: return FAST_FP_NMADD;
+	}
+	return FAST_FP_NONE;
+}
+
 struct Jit {
 	// What compiled code reads and writes, first (the backends address it from the struct's address).
 	int32_t exitReason;

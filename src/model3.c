@@ -390,6 +390,7 @@ static void jitStart(void) {
 		.romBase = 0xff800000,
 		.step = jitStep,
 		.fpExecute = jitFpExecute,
+		.fpFast = &ppc_fpFast,
 		.access = jitAccess,
 		.physAccess = jitPhysAccess,
 		.frame = &jitFrames,
@@ -1778,6 +1779,13 @@ void model3SetScene(struct Model3Scene* s) {
 }
 
 void model3SetFastFp(bool on) {
+#ifdef ARQMDL_PPC_JIT
+	// (compiled code works floating point out as the mode has it: compiled afresh for another)
+	if (m3Jit && on != ppc_fpFast) {
+		ppc_fpFast = on;
+		jitFlush(m3Jit);
+	}
+#endif
 	ppc_fpFast = on;
 }
 

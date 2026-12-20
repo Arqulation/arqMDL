@@ -1083,14 +1083,146 @@ static void emitFMove(struct Ctx* c, const struct Inst* in) {
 // Floating-point arithmetic (I_FARITH): the exact CPU's operation, called where MSR[FP] is set and FE0
 // and FE1 are clear; else the exact CPU runs the instruction. It reads and writes the FPRs and FPSCR
 // alone, which compiled code keeps in the state.
+//
+// With the board's fast floating point (PpcBoard's fpFast), the arithmetic and frsp are compiled with
+// the host's (the AArch64 backend's emitFArithFast, which says more); the multiply-adds where the host
+// has FMA3, which rounds once, as the exact CPU's fma does.
+
+// VFMADD231SD (op 0xB9) and VFMSUB231SD (0xBB): xmm dst = xmm a * xmm b + (or -) xmm dst (registers 0-7).
+static void xFma231sd(struct Emitter* e, uint8_t op, int dst, int a, int b) {
+	e8(e, 0xC4);
+	e8(e, 0xE2);
+	e8(e, (uint8_t) (0x80 | (~a & 15) << 3 | 0x01));
+	e8(e, op);
+	e8(e, (uint8_t) (0xC0 | dst << 3 | b));
+}
+
+static void emitFArithFast(struct Ctx* c, const struct Inst* in, int kind, bool single, uint8_t** slow,
+	int* n) {
+	struct Emitter* e = &c->e;
+	uint32_t const op = in->opcode;
+	unsigned const d = op >> 21 & 31, ra = op >> 16 & 31, rb = op >> 11 & 31, rc = op >> 6 & 31;
+	int result = 1;   // the xmm register with the result
+	xLoad(e, 4, RAX, M(R15, OFF(fpscr)));
+	if (kind == FAST_FP_FRSP) {
+		// a zero, or a value well inside single precision's normal range (exponents 904 to 1148)
+		xTestI(e, 4, R(RAX), FPSCR_FAST_FRSP);
+		slow[(*n)++] = xJcc(e, CC_NE, NULL);
+		xLoad(e, 8, RCX, M(R15, FPR(rb)));
+		xMovRR(e, 8, R8, RCX);
+		xShiftI(e, X_SHL, 8, R(R8), 1);
+		uint8_t* const isZero = xJcc(e, CC_E, NULL);
+		xMovRR(e, 8, R8, RCX);
+		xShiftI(e, X_SHR, 8, R(R8), 52);
+		xAluI(e, X_AND, 4, R(R8), 0x7ff);
+		xAluI(e, X_SUB, 4, R(R8), 904);
+		xAluI(e, X_CMP, 4, R(R8), 1148 - 904);
+		slow[(*n)++] = xJcc(e, CC_A, NULL);
+		patchHere(e, isZero);
+		xMovToXmm(e, 8, 1, RCX);
+		xCvtsd2ss(e, 1, 1);
+		xCvtss2sd(e, 1, 1);
+	} else {
+		bool const usesB = kind != FAST_FP_MUL, usesC = kind == FAST_FP_MUL || kind >= FAST_FP_MADD;
+		xTestI(e, 4, R(RAX), FPSCR_FAST_ARITH);
+		slow[(*n)++] = xJcc(e, CC_NE, NULL);
+		int const regs[3] = {(int) ra, usesB ? (int) rb : -1, usesC ? (int) rc : -1};
+		int const host[3] = {RCX, RDX, RSI};
+		for (int i = 0; i < 3; i++) {
+			if (regs[i] < 0) {
+				continue;
+			}
+			xLoad(e, 8, host[i], M(R15, FPR(regs[i])));
+			xMovRR(e, 8, R8, host[i]);
+			xShiftI(e, X_SHR, 8, R(R8), 52);
+			xAluI(e, X_AND, 4, R(R8), 0x7ff);
+			xAluI(e, X_CMP, 4, R(R8), 0x7ff);
+			slow[(*n)++] = xJcc(e, CC_E, NULL);   // an infinity or NaN
+			xMovToXmm(e, 8, 1 + i, host[i]);
+		}
+		if (kind == FAST_FP_DIV) {
+			xMovRR(e, 8, R8, RDX);
+			xShiftI(e, X_SHL, 8, R(R8), 1);
+			slow[(*n)++] = xJcc(e, CC_E, NULL);
+		}
+		switch (kind) {
+		case FAST_FP_ADD: xSseD(e, X_ADDSD, 1, 2); break;
+		case FAST_FP_SUB: xSseD(e, X_SUBSD, 1, 2); break;
+		case FAST_FP_MUL: xSseD(e, X_MULSD, 1, 3); break;
+		case FAST_FP_DIV: xSseD(e, X_DIVSD, 1, 2); break;
+		case FAST_FP_MADD: case FAST_FP_NMADD: xFma231sd(e, 0xB9, 2, 1, 3); result = 2; break;
+		default: xFma231sd(e, 0xBB, 2, 1, 3); result = 2; break;
+		}
+		if (single) {
+			xCvtsd2ss(e, result, result);
+			xCvtss2sd(e, result, result);
+		}
+	}
+	// a zero, or a normal result (exponents 1 to 2046; 897 to 1150 single precision's)
+	xMovFromXmm(e, 8, R9, result);
+	xMovRR(e, 8, R10, R9);
+	xShiftI(e, X_SHL, 8, R(R10), 1);
+	uint8_t* const isZero = xJcc(e, CC_E, NULL);
+	if (kind != FAST_FP_FRSP) {
+		int32_t const lo = single ? 897 : 1, hi = single ? 1150 : 2046;
+		xMovRR(e, 8, R10, R9);
+		xShiftI(e, X_SHR, 8, R(R10), 52);
+		xAluI(e, X_AND, 4, R(R10), 0x7ff);
+		xAluI(e, X_SUB, 4, R(R10), lo);
+		xAluI(e, X_CMP, 4, R(R10), hi - lo);
+		slow[(*n)++] = xJcc(e, CC_A, NULL);
+	}
+	patchHere(e, isZero);
+	if (kind == FAST_FP_NMADD || kind == FAST_FP_NMSUB) {
+		xMovI64(e, R10, UINT64_C(0x8000000000000000));
+		xAluRR(e, X_XOR, 8, R(R9), R10);
+	}
+	xStore(e, 8, M(R15, FPR(d)), R9);
+	// FPRF: a zero's 0x02 (0x12 negative), a normal number's 0x04 (0x08)
+	xMovRR(e, 8, R11, R9);
+	xShiftI(e, X_SHR, 8, R(R11), 63);
+	xMovRR(e, 8, R10, R9);
+	xShiftI(e, X_SHL, 8, R(R10), 1);
+	uint8_t* const normal = xJcc(e, CC_NE, NULL);
+	xShiftI(e, X_SHL, 4, R(R11), 4);
+	xAluI(e, X_ADD, 4, R(R11), 2);
+	uint8_t* const classDone = xJmp(e, NULL);
+	patchHere(e, normal);
+	xAluI(e, X_ADD, 4, R(R11), 1);
+	xShiftI(e, X_SHL, 4, R(R11), 2);
+	patchHere(e, classDone);
+	xShiftI(e, X_SHL, 4, R(R11), 12);
+	xAluI(e, X_AND, 4, R(RAX), (int32_t) ~(uint32_t) FPSCR_FPRF);
+	xAluRR(e, X_OR, 4, R(RAX), R11);
+	xStore(e, 4, M(R15, OFF(fpscr)), RAX);
+}
+
 static void emitFArith(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	xLoad(e, 4, RAX, M(R15, OFF(msr)));
 	xAluI(e, X_XOR, 4, R(RAX), PPC_MSR_FP);
 	xAluI(e, X_AND, 4, R(RAX), PPC_MSR_FP | PPC_MSR_FE0 | PPC_MSR_FE1);
 	stepIf(c, CC_NE, in);
+	bool single;
+	int kind = jitFastFpKind(in->opcode, &single);
+	if (kind >= FAST_FP_MADD && kind <= FAST_FP_NMSUB && !__builtin_cpu_supports("fma")) {
+		kind = FAST_FP_NONE;
+	}
+	uint8_t* slow[8];
+	int n = 0;
+	uint8_t* over = NULL;
+	if (kind != FAST_FP_NONE && c->jit->board.fpFast && *c->jit->board.fpFast) {
+		emitFArithFast(c, in, kind, single, slow, &n);
+		over = xJmp(e, NULL);
+		for (int i = 0; i < n; i++) {
+			patchHere(e, slow[i]);
+		}
+	}
 	xMovI(e, RDI, in->opcode);
 	callAbs(e, c->jit->board.fpExecute);
+	if (over) {
+		patchHere(e, over);
+	}
 }
 
 // A direct branch out of the block: linked once its target is compiled.

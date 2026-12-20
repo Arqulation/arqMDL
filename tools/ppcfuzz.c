@@ -692,6 +692,7 @@ static int runProgram(const uint8_t* elf, long elfSize, bool useJit, struct Case
 		fuzzJit = jitInit(&(struct PpcBoard) {
 			.cpu = &ppc, .ram = noRam, .ramSize = sizeof(noRam), .rom = mem, .romBase = BASE,
 			.step = fuzzStep, .fpExecute = fuzzFpExecute, .access = fuzzAccess, .physAccess = fuzzPhysAccess, .frame = &(uint64_t) { 0 },
+			.fpFast = &ppc_fpFast,
 		});
 		if (!fuzzJit) {
 			return -1;
@@ -753,6 +754,9 @@ static int jitCompare(const char* elfPath) {
 	if (mem == MAP_FAILED) {
 		return 2;
 	}
+	// PPCFUZZ_FPFAST=1: both with the boards' fast floating point (ppcfpu.inc's ppc_fpFast), which the
+	// recompiler then compiles with the host's
+	ppc_fpFast = getenv("PPCFUZZ_FPFAST") && !strcmp(getenv("PPCFUZZ_FPFAST"), "1");
 	struct CaseResult *a, *b;
 	int const n = runProgram(elf, elfSize, false, &a);
 	int const m = runProgram(elf, elfSize, true, &b);

@@ -69,6 +69,12 @@ struct PpcBoard {
 	// and FE0 and FE1 clear, so that it raises nothing: ppc_fpOp59 or ppc_fpOp63 with ppc.op the
 	// instruction. NULL: the exact CPU runs those instructions.
 	void (*fpExecute)(uint32_t op);
+	// Where it points at true when a block is compiled (the board flushes compiled code when it changes):
+	// the arithmetic instructions among those (the add, subtract, multiply, divide and multiply-add
+	// forms) and frsp are compiled with the host's own floating point, as the exact CPU's fast floating
+	// point (ppcfpu.inc's ppc_fpFast) works them out, where its rules hold; elsewhere they still call
+	// fpExecute, which works them out the same way or takes the exact path. NULL: never.
+	const bool* fpFast;
 	// The board's frame count, for what the recompiler counts per frame.
 	const uint64_t* frame;
 	// A debugging hook, or NULL: called at the start of every block run, the CPU's state up to date
