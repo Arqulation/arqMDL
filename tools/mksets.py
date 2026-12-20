@@ -700,6 +700,10 @@ def device_steps(root, path, zipname, tag, bios, regions, devices):
 	return [step for i, step in enumerate(out) if i not in drop]
 
 
+# The regions of boards that belong to the cabinet rather than the game's revision.
+CABINET_REGIONS = ("drivebd", "ffcpu")
+
+
 def main():
 	if len(sys.argv) != 2:
 		sys.exit(__doc__)
@@ -710,6 +714,7 @@ def main():
 	sets = []
 	steps = []
 	controls = []
+	cabinet = {}  # (set, region tag): its steps for that region, for the set's clones
 	for path, board, classes in DRIVERS:
 		d = Driver(root, path, board, defines)
 		for g in d.games:
@@ -717,6 +722,19 @@ def main():
 				continue
 			first = len(steps)
 			steps += d.steps(g["name"], regions)
+			# A cabinet's own boards (the drive or force-feedback board) belong to the cabinet, not the
+			# game's revision: a clone MAME lists without them takes its parent's (the parent's zip holds
+			# the files).
+			own = {step[1] for step in steps[first:] if step[0] in ("MDL_STEP_REGION", "MDL_STEP_LOAD")}
+			for tag in CABINET_REGIONS:
+				if tag in regions and regions.index(tag) not in own:
+					steps += cabinet.get((g["parent"], tag), [])
+			for tag in CABINET_REGIONS:
+				if tag in regions:
+					mine = [step for step in steps[first:] if step[0] in ("MDL_STEP_REGION", "MDL_STEP_LOAD") and
+						step[1] == regions.index(tag)]
+					if mine:
+						cabinet[(g["name"], tag)] = mine
 			device = d.device(g)
 			if device:
 				steps += device_steps(root, device[0], device[1], device[2], device[3], regions, devices)
