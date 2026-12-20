@@ -181,15 +181,10 @@ static void contextDestroy(void) {
 	vulkan = NULL;
 }
 
+// The app's cache folder for compiled programs, or system/arqMDL/cache under other frontends.
 static void cacheFolder(void) {
-	const char* system = NULL;
-	cacheDir[0] = 0;
-	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
-		snprintf(cacheDir, sizeof(cacheDir), "%s/arqMDL", system);
-		mkdir(cacheDir, 0755);
-		snprintf(cacheDir, sizeof(cacheDir), "%s/arqMDL/cache", system);
-		mkdir(cacheDir, 0755);
-	}
+	const char* const folder = arqCacheDirectory(environ_cb, "arqMDL");
+	snprintf(cacheDir, sizeof(cacheDir), "%s", folder ? folder : "");
 }
 
 // A context like the frontend's: GLES 3.0, or a 3.3 core profile (both run gfx's GLSL)
