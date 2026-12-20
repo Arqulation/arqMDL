@@ -20,7 +20,7 @@ add_subdirectory(arqulators)
 # (Arqulators' ZLIB::ZLIB); the I/O board's and the digital sound board's Z80s, the sound boards'
 # 68000s, Model 1's YM3438 and 2A-CRX's SCSP are Arqulators' (cpu/z80, cpu/m68k, snd/opn, snd/scsp).
 add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c
-	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/dsb2.c src/driveboard.c src/m3drive.c src/skiboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c
+	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/dsb2.c src/driveboard.c src/m3drive.c src/m3comm.c src/skiboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c
 	src/model3.c src/model3video.c src/model3real3d.c src/lsi53c810.c src/rtc72421.c)
 # The i960's recompiler (src/cpu/i960/jit.h), laid out as arqGBA's, with backends for x86-64 and
 # AArch64; other hosts get src/cpu/i960/nojit.c, which leaves the board to the exact CPU. It runs Model 2

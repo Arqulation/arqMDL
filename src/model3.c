@@ -10,6 +10,7 @@
 #include "model1io.h"
 #include "model3video.h"
 #include "model3real3d.h"
+#include "m3comm.h"
 #include "m3drive.h"
 #include "skiboard.h"
 #include "model2snd.h"
@@ -120,9 +121,6 @@ static struct M3 {
 
 	// The comm board as the PowerPC sees it with nothing linked (its 68000 isn't run): its RAM, its
 	// 68000's RAM and two status registers.
-	uint8_t commRam[0x10000];
-	uint16_t comm68kRam[0x8000];
-	uint16_t commStatus0, commStatus1;
 } m3;
 
 // What doesn't change while a set runs: from the set, at power-on.
@@ -1390,18 +1388,7 @@ static void soundWrite(unsigned offset, uint8_t data) {
 }
 
 
-// ---- The comm board with nothing linked (MAME's m3comm m3_map, its 68000 held in reset)
-
-static uint16_t commIoRead(unsigned reg) {
-	switch (reg) {
-	case 0x00: return 1;
-	case 0x10: case 0x18: return 5;
-	case 0x82: return 0xa0;
-	case 0x88: return m3.commStatus0;
-	case 0x8a: return m3.commStatus1;
-	}
-	return 0;
-}
+// ---- The comm board with nothing linked (MAME's m3comm m3_map; the board, its 68000 running, in m3comm.c)
 
 static uint64_t commRead(uint32_t offset, uint64_t mask) {
 	model3Counts.commAccesses++;
@@ -1409,7 +1396,7 @@ static uint64_t commRead(uint32_t offset, uint64_t mask) {
 	if (offset < 0x10000) {
 		for (int i = 0; i < 8; i++) {
 			if ((mask >> (56 - 8 * i)) & 0xff) {
-				r |= (uint64_t) m3.commRam[(offset + (uint32_t) i) ^ 3] << (56 - 8 * i);
+				r |= (uint64_t) m3commRamRead(offset + (uint32_t) i, now()) << (56 - 8 * i);
 			}
 		}
 		return r;
@@ -1423,9 +1410,9 @@ static uint64_t commRead(uint32_t offset, uint64_t mask) {
 		uint32_t const word = (offset + 4 * (uint32_t) half) / 4;
 		uint16_t v = 0;
 		if (offset >= 0x10000 && offset < 0x10200) {
-			v = __builtin_bswap16(commIoRead((word - 0x10000 / 4) * 2));
+			v = __builtin_bswap16(m3commIoRead((word - 0x10000 / 4) * 2, now()));
 		} else if (offset >= 0x20000 && offset < 0x40000) {
-			v = m3.comm68kRam[word - 0x20000 / 4];
+			v = m3comm68kRead(word - 0x20000 / 4, now());
 		}
 		r |= (uint64_t) v << s;
 	}
@@ -1437,7 +1424,7 @@ static void commWrite(uint32_t offset, uint64_t data, uint64_t mask) {
 	if (offset < 0x10000) {
 		for (int i = 0; i < 8; i++) {
 			if ((mask >> (56 - 8 * i)) & 0xff) {
-				m3.commRam[(offset + (uint32_t) i) ^ 3] = (uint8_t) (data >> (56 - 8 * i));
+				m3commRamWrite(offset + (uint32_t) i, (uint8_t) (data >> (56 - 8 * i)), now());
 			}
 		}
 		return;
@@ -1451,15 +1438,9 @@ static void commWrite(uint32_t offset, uint64_t data, uint64_t mask) {
 		uint32_t const word = (offset + 4 * (uint32_t) half) / 4;
 		uint16_t const d = (uint16_t) (data >> s);
 		if (offset >= 0x10000 && offset < 0x10200) {
-			unsigned const reg = (word - 0x10000 / 4) * 2;
-			uint16_t const v = __builtin_bswap16(d), vm = __builtin_bswap16(m);
-			if (reg == 0x88) {
-				m3.commStatus0 = (uint16_t) ((m3.commStatus0 & ~vm) | (v & vm));
-			} else if (reg == 0x8a) {
-				m3.commStatus1 = (uint16_t) ((m3.commStatus1 & ~vm) | (v & vm));
-			}
+			m3commIoWrite((word - 0x10000 / 4) * 2, __builtin_bswap16(d), __builtin_bswap16(m), now());
 		} else if (offset >= 0x20000 && offset < 0x40000) {
-			m3.comm68kRam[word - 0x20000 / 4] = d;
+			m3comm68kWrite(word - 0x20000 / 4, d, now());
 		}
 	}
 }
@@ -1619,13 +1600,13 @@ static uint64_t ioRead64(uint32_t a, uint64_t mask) {
 }
 
 #ifdef ARQMDL_PPC_JIT
-// What an idle loop may wait on (cpu/ppc/jit.h's idlePeek): the RAM, the ROM, the comm board, the
-// system registers (the interrupts' state and enables) and the DMA's registers, which only the CPU
+// What an idle loop may wait on (cpu/ppc/jit.h's idlePeek): the RAM, the ROM, the comm board while its
+// 68000 is in reset, the system registers (the interrupts' state and enables) and the DMA's registers, which only the CPU
 // changes while it runs (the rest between runs) and which a read leaves as they were (but for the
 // count of the comm board's accesses, which idleRepeat keeps).
 static bool idleStable(uint32_t pa) {
 	uint32_t const s = pa & 0xf0ffffff;
-	return pa >= 0xff000000 || (commBoard && pa >= 0xc0000000 && pa < 0xc0040000) ||
+	return pa >= 0xff000000 || (commBoard && !m3commRunning() && pa >= 0xc0000000 && pa < 0xc0040000) ||
 		(pa >= 0xc2000000 && pa < 0xc2000100 && step >= 0x20) ||
 		((pa & 0xf1000000) == 0xf0000000 && s >= 0xf0100000 && s < 0xf0100040);
 }
@@ -2013,6 +1994,7 @@ void model3RunFrame(void) {
 	} while (m3.line != frameEnd);
 	soundSync();
 	m3driveRunTo(now());
+	m3commRunTo(now());
 	composeNow();
 	model3Counts.instructions = ppc.insn;
 	model3Counts.pc = ppc.pc;
@@ -2271,6 +2253,7 @@ void model3Power(void) {
 		hasWheel |= wheelSets[i] == set->name;
 	}
 	m3drivePower(cpuHz);
+	m3commPower(cpuHz);
 	hasSki = skiSet(set->name);
 	skiPower(&m3.ski);
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReady, uartReady};
@@ -2319,7 +2302,7 @@ static size_t soundSizes(uint32_t sizes[3]) {
 
 size_t model3StateSize(void) {
 	uint32_t sizes[3];
-	return sizeof(m3) + soundSizes(sizes) + m3driveStateSize();
+	return sizeof(m3) + soundSizes(sizes) + m3driveStateSize() + m3commStateSize();
 }
 
 void model3StateSave(void* data) {
@@ -2346,12 +2329,13 @@ void model3StateSave(void* data) {
 		p += sizes[2];
 	}
 	m3driveStateSave(p);
+	m3commStateSave(p + m3driveStateSize());
 }
 
 bool model3StateLoad(const void* data, size_t size) {
 	const uint8_t* p = data;
 	uint32_t sizes[3], want[3];
-	size_t const total = sizeof(m3) + soundSizes(want) + m3driveStateSize();
+	size_t const total = sizeof(m3) + soundSizes(want) + m3driveStateSize() + m3commStateSize();
 	if (size < total) {
 		return false;
 	}
@@ -2380,6 +2364,7 @@ bool model3StateLoad(const void* data, size_t size) {
 		p += sizes[2];
 	}
 	m3driveStateLoad(p);
+	m3commStateLoad(p + m3driveStateSize());
 #ifdef ARQMDL_PPC_JIT
 	if (m3Jit) {
 		jitStateLoaded(m3Jit);
