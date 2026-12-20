@@ -647,9 +647,15 @@ static void focus(struct Vtx* p) {
 }
 
 // An object's strip (MAME's geo_parse_np_ns, np_s, nn_ns and nn_s in one: normals present or computed
-// from the points, specular or not).
-static void parseObject(struct Src* in, uint32_t count) {
-	bool const computed = v.mode & 2, specularOn = v.mode & 1;
+// from the points, specular or not). The usual layout gives each polygon 13 words: the
+// attribute, a normal (skipped when normals are computed), a point and a
+// second point (skipped for a triangle). Command 0x11, the object command
+// with bit 4 set, reads a packed layout: no normal and no skipped words, so
+// a triangle is an attribute and one point, a quad an attribute and two,
+// and the normals are always computed from the points. (MAME reads 0x11
+// like 0x01, which loses its place after the first polygon.)
+static void parseObject(struct Src* in, uint32_t count, bool packed) {
+	bool const computed = packed || (v.mode & 2), specularOn = v.mode & 1;
 	struct Vtx point, normal, p0, p1, p2, p3;
 	memset(&point, 0, sizeof(point));
 	memset(&normal, 0, sizeof(normal));
@@ -675,7 +681,7 @@ static void parseObject(struct Src* in, uint32_t count) {
 		if ((attr & 3) == 0) {
 			break;
 		}
-		if (computed) {
+		if (computed && !packed) {
 			in->i += 3;
 		}
 		readPoint(in, &point);
@@ -730,7 +736,9 @@ static void parseObject(struct Src* in, uint32_t count) {
 			focus(&point);
 			pushPoint(&point);
 		} else {
-			in->i += 3;
+			if (!packed) {
+				in->i += 3;
+			}
 			p3 = p2;
 		}
 		if (computed) {
@@ -770,7 +778,7 @@ static void geoObjectData(uint32_t opcode, struct Src* in) {
 	if (obc == 0) {
 		obc = 0xfffff;  // a count of 0 is the most
 	}
-	parseObject(&obj, obc);
+	parseObject(&obj, obc, (opcode >> 23) & 0x10);
 }
 
 static void geoDirectData(uint32_t opcode, struct Src* in) {
