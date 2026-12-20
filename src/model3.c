@@ -2224,6 +2224,13 @@ void model3Power(void) {
 	has5881 = mdlGame.key5881 != 0;
 	scsiBase = (features & MDL_M3_SCSI_C0) ? 0xc0000000 : (features & MDL_M3_SCSI_C1) ? 0xc1000000 :
 		(features & MDL_M3_SCSI_F9) ? 0xf9000000 : 0;
+	// One family's first Step 1.5 release has its 53C810 at 0xc0000000, as Step 1.0's boards do: its
+	// program sets up and polls the chip's registers there (DSA, ISTAT, DMODE) and never touches
+	// 0xf9000000, where MAME's init for the whole family puts it, so with the comm board answering at
+	// 0xc0000000 instead it waits forever and draws nothing (MAME has the set as not working).
+	if (set->name == 0x3ecf8b1c) {
+		scsiBase = 0xc0000000;
+	}
 	if (scsiBase == 0xc0000000) {
 		commBoard = false;  // (Step 1.0's map has none there)
 	}
