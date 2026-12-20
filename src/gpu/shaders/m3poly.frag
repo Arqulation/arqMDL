@@ -19,7 +19,7 @@ layout(set = 0, binding = 0) uniform usampler2D sheets;
 
 // model3real3d.h's M3_TEX_ bits and M3_KIND_ kinds
 const uint TEX_X = 0u, TEX_Y = 6u, TEX_WIDTH = 11u, TEX_HEIGHT = 14u, TEX_FORMAT = 17u, TEX_PAGE = 20u, MIRROR_U = 21u,
-	MIRROR_V = 22u;
+	MIRROR_V = 22u, OWN_ALPHA = 23u;
 const uint SOLID = 0u, SOLID_TRANS = 1u, TEX = 2u, COLORMOD = 3u, CONTOUR = 4u, TEX_ALPHA = 5u;
 
 // A float to an int as x86-64 converts it: out of range, or NaN, gives the lowest int.
@@ -195,7 +195,7 @@ void main() {
 		o = shade(scaleBy(tx, color), in8, float(tx.x) / 256.0);
 	} else {
 		// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
-		uint fa = (tx.x * vA.w) >> 5;
+		uint fa = ((field(vA.x, OWN_ALPHA, 1u) != 0u ? tx.x : 255u) * vA.w) >> 5;
 		if (fa == 0u) {
 			discard;
 		}

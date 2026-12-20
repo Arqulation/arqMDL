@@ -68,6 +68,7 @@ enum {
 	M3_TEX_FORMAT = 17,  // 3 bits
 	M3_TEX_PAGE = 20,
 	M3_TEX_MIRROR_U = 21, M3_TEX_MIRROR_V = 22,
+	M3_TEX_ALPHA = 23,   // its texture's own alpha used (a translucency mode bit, or contour)
 };
 // MAME's spans: solid, solid_trans, tex, tex_colormod, tex_contour, tex_alpha
 enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIND_CONTOUR, M3_KIND_TEX_ALPHA };

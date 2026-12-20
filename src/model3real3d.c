@@ -45,6 +45,7 @@ enum {
 	TP_ALPHA_TEST = 0x10,
 	TP_COLOR_MOD = 0x20,
 	TP_LIT = 0x40,  // lit (not luminous): the viewport's spotlight adds to its light
+	TP_TEX_ALPHA = 0x80,  // its texture's own alpha used: a translucency mode bit (header word 6, bits 0-2)
 };
 
 uint64_t model3Real3dTriangles;
@@ -1109,7 +1110,8 @@ static void drawModel(uint32_t addr) {
 			t->port = w.port;
 			t->param = ((header[6] & 0x10000) ? 0 : TP_LIT) | ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
 				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
-				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0);
+				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0) |
+				((header[6] & 0x7) ? TP_TEX_ALPHA : 0);
 		}
 	}
 }
@@ -1649,8 +1651,12 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			}
 			default: {
 				// the texel's alpha times the polygon's transparency in 32nds (Supermodel's; MAME leaves
-				// out the polygon's, which drew a tinted glass layer solid)
-				uint32_t const fa = ((tx >> 24) * (uint32_t) td->transparency) >> 5;
+				// out the polygon's, which drew a tinted glass layer solid). The texel's alpha only with a
+				// translucency mode bit or contour (Supermodel's; MAME's takes it always, and a polygon
+				// translucent by its transparency alone had its texture's clear texels drawn as holes: a
+				// floor of tiles became a grid of dots)
+				uint32_t const ta = (td->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? tx >> 24 : 0xff;
+				uint32_t const fa = (ta * (uint32_t) td->transparency) >> 5;
 				if (fa != 0) {
 					uint32_t const c = shaded(tx, td, in, x, y, ooz);
 					row[x] = blend(c | 0xff000000, row[x], (uint8_t) fa);
@@ -1762,7 +1768,8 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 		kind = alpha ? M3_KIND_SOLID_TRANS : M3_KIND_SOLID;
 	}
 	uint32_t const tex = tri->texture | ((tri->param & TP_MIRROR_U) ? 1u << M3_TEX_MIRROR_U : 0) |
-		((tri->param & TP_MIRROR_V) ? 1u << M3_TEX_MIRROR_V : 0);
+		((tri->param & TP_MIRROR_V) ? 1u << M3_TEX_MIRROR_V : 0) |
+		((tri->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? 1u << M3_TEX_ALPHA : 0);
 	// (the spotlight as drawTri takes it)
 	const struct Port* const p = tri->port >= 0 && w.ports[tri->port].spot ? &w.ports[tri->port] : NULL;
 	uint32_t spot = 0;
