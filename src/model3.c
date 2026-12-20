@@ -10,6 +10,8 @@
 #include "model1io.h"
 #include "model3video.h"
 #include "model3real3d.h"
+#include "m3drive.h"
+#include "skiboard.h"
 #include "model2snd.h"
 #include "dsb.h"
 #include "dsb2.h"
@@ -23,6 +25,7 @@
 #include "mdlthread.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -78,18 +81,26 @@ static struct M3 {
 	uint32_t cromBank, cromBank2;
 	uint8_t cromBankReg;
 
-	// The Real3D's JTAG port (MAME's TAP): its state, instruction register and the data it shifts out.
+	// The Real3D's JTAG port: its state machine, the devices on its chain (tapChain) and the bit it
+	// presents on TDO, and TCK as last written.
 	int32_t tapState;
-	uint64_t ir;
-	uint8_t idData[32];
-	int32_t idSize;
-	int32_t tdo;
+	struct TapDevice {
+		uint64_t shift;     // the register between TDI and TDO, its first bit out in bit 0
+		uint32_t modeword;  // an ASIC's, as last updated
+		uint8_t size;       // its length in bits
+		uint8_t ir;         // the instruction
+	} tap[17];
+	uint8_t tdo, tck;
+	// The Real3D's configuration registers (0x9c000000: its buffers' sizes in words, as Supermodel
+	// reads them), the first three of which Mercury's instruction 9 reads and writes.
+	uint32_t real3dConfig[4];
 
 	// The 315-5649 (its ports A to G, their directions, its mode and next analog input) and the
 	// controls bank its port A picks for port B (MAME's m_controls_bank).
 	uint8_t ioPortValue[7], ioPortConfig, ioMode, ioAnalog, controlsBank;
 	struct M3Mech mech;
 	uint8_t wheelReport;  // the wheel board's report once its link test has started, 0 before
+	struct SkiBoard ski;
 	struct Eeprom93c46 eeprom;
 	struct Rtc72421 rtc;
 
@@ -121,7 +132,7 @@ static int step;            // 0x10, 0x15, 0x20 or 0x21
 static uint32_t features;
 static uint32_t cpuHz, lineCycles;
 static uint32_t real3dId;
-static bool mpc106, commBoard, has5881, hasMech, hasWheel;
+static bool mpc106, commBoard, has5881, hasMech, hasWheel, hasSki;
 static uint32_t scsiBase;   // 0 for none
 static FILE* traceFile;
 
@@ -607,93 +618,182 @@ static uint64_t getBe64(const uint8_t* p) {
 	return (uint64_t) be32(p) << 32 | be32(p + 4);
 }
 
-// ---- The Real3D's JTAG port (MAME's tap_read, tap_write, tap_set_asic_ids and tap_reset)
+// ---- The Real3D's JTAG port
+//
+// IEEE 1149.1, as Supermodel models the board (its reading of the hardware): the video board's ASICs
+// and 3D-RAMs in one chain, TDI into the first, TDO from the last. An ASIC has a 5-bit instruction
+// register (Capture-IR loads 00001) and answers instruction 3 with its ID code, 8 with its mode word
+// (32 bits, kept as written) and, on Mercury, 9 with the Real3D's three memory-size registers (19 bits
+// each, 57 in all, read and written); any other instruction is BYPASS (one bit, 0). A 3D-RAM has a
+// 4-bit instruction register (Capture-IR loads 1001) and is always BYPASS. Test-Logic-Reset puts the
+// ASICs on IDCODE and the 3D-RAMs on BYPASS. Step 1.x boards have the chain's first ten devices; Step
+// 2.x boards all seventeen. A rising edge of TCK acts in the state it leaves (a capture, a shift), a
+// falling edge in the state it enters (TDO from the last device, an update).
+
+enum { TAP_JUPITER, TAP_MERCURY, TAP_VENUS, TAP_EARTH, TAP_MARS, TAP_3DRAM };
+static const uint8_t tapChain[17] = {
+	TAP_JUPITER, TAP_MERCURY, TAP_VENUS, TAP_EARTH, TAP_3DRAM, TAP_MARS, TAP_MARS, TAP_3DRAM, TAP_3DRAM,
+	TAP_3DRAM, TAP_EARTH, TAP_3DRAM, TAP_MARS, TAP_MARS, TAP_3DRAM, TAP_3DRAM, TAP_3DRAM,
+};
 
 // The TAP's state machine: each state's next with TMS low and with it high.
+enum { TAP_RESET, TAP_IDLE, TAP_SELECT_DR, TAP_CAPTURE_DR, TAP_SHIFT_DR, TAP_EXIT1_DR, TAP_PAUSE_DR,
+	TAP_EXIT2_DR, TAP_UPDATE_DR, TAP_SELECT_IR, TAP_CAPTURE_IR, TAP_SHIFT_IR, TAP_EXIT1_IR, TAP_PAUSE_IR,
+	TAP_EXIT2_IR, TAP_UPDATE_IR };
 static const int8_t tapNext[16][2] = {
 	{1, 0}, {1, 2}, {3, 9}, {4, 5}, {4, 5}, {6, 8}, {6, 7}, {4, 8},
 	{1, 2}, {10, 0}, {11, 12}, {11, 12}, {13, 15}, {13, 14}, {11, 15}, {1, 2},
 };
 
-// A bit of a bit field, bit 0 the first byte's top bit.
-static void insertBit(uint8_t* buf, int bitNum, int bit) {
-	int const inByte = 7 - (bitNum & 7);
-	buf[bitNum / 8] = (uint8_t) ((buf[bitNum / 8] & ~(1 << inByte)) | bit << inByte);
+static int tapDevices(void) {
+	return step >= 0x20 ? 17 : 10;
 }
 
-static void insertId(uint32_t id, int startBit) {
-	for (int i = 31; i >= 0; i--) {
-		insertBit(m3.idData, startBit++, (id >> i) & 1);
+// Each Step's revisions of the ASICs' ID codes (Jupiter, Mercury, Venus, Earth, Mars).
+static uint32_t tapIdCode(int kind) {
+	static const uint32_t ids[4][5] = {
+		{0x116c7057, 0x216c3057, 0x116c4057, 0x216c5057, 0x116c6057},
+		{0x316c7057, 0x316c3057, 0x216c4057, 0x316c5057, 0x216c6057},
+		{0x416c7057, 0x416c3057, 0x316c4057, 0x416c5057, 0x316c6057},
+		{0x516c7057, 0x416c3057, 0x316c4057, 0x516c5057, 0x316c6057},
+	};
+	return ids[step == 0x10 ? 0 : step == 0x15 ? 1 : step == 0x20 ? 2 : 3][kind];
+}
+
+static void tapDeviceReset(int i) {
+	struct TapDevice* const d = &m3.tap[i];
+	if (tapChain[i] == TAP_3DRAM) {
+		d->ir = 15;
+		d->size = 1;
+		d->shift = 0;
+	} else {
+		d->ir = 3;
+		d->size = 32;
+		d->shift = tapIdCode(tapChain[i]);
 	}
 }
 
-// The field shifted right (towards the first byte's low bit) by a bit: the bit shifted out.
-static int shiftOut(uint8_t* data, int numBits) {
-	int shiftIn = 0, out = 0, i;
-	for (i = 0; i < numBits / 8; i++) {
-		out = data[i] & 1;
-		data[i] = (uint8_t) (data[i] >> 1 | shiftIn << 7);
-		shiftIn = out;
+static void tapReset(void) {
+	m3.tapState = TAP_RESET;
+	m3.tdo = 0;
+	m3.tck = 0;
+	for (int i = 0; i < 17; i++) {
+		m3.tap[i].modeword = 0;
+		tapDeviceReset(i);
 	}
-	if (numBits & 7) {
-		out = (data[i] >> (8 - (numBits & 7))) & 1;
-		data[i] = (uint8_t) (data[i] >> 1 | shiftIn << 7);
+}
+
+static void tapCaptureDr(int i) {
+	struct TapDevice* const d = &m3.tap[i];
+	int const kind = tapChain[i];
+	d->size = 1;
+	d->shift = 0;
+	if (kind == TAP_3DRAM) {
+		return;
+	}
+	if (d->ir == 3) {
+		d->size = 32;
+		d->shift = tapIdCode(kind);
+	} else if (d->ir == 8) {
+		d->size = 32;
+		d->shift = d->modeword;
+	} else if (d->ir == 9 && kind == TAP_MERCURY) {
+		d->size = 57;
+		d->shift = (uint64_t) (m3.real3dConfig[0] & 0x7ffff) << 38 | (uint64_t) (m3.real3dConfig[1] & 0x7ffff) << 19 |
+			(m3.real3dConfig[2] & 0x7ffff);
+	}
+}
+
+static void tapUpdateDr(int i) {
+	struct TapDevice* const d = &m3.tap[i];
+	if (tapChain[i] == TAP_3DRAM) {
+		return;
+	}
+	if (d->ir == 8) {
+		d->modeword = (uint32_t) d->shift;
+	} else if (d->ir == 9 && tapChain[i] == TAP_MERCURY) {
+		m3.real3dConfig[0] = (uint32_t) (d->shift >> 38) & 0x7ffff;
+		m3.real3dConfig[1] = (uint32_t) (d->shift >> 19) & 0x7ffff;
+		m3.real3dConfig[2] = (uint32_t) d->shift & 0x7ffff;
+	}
+}
+
+// A bit through a device's register: in at its top, out of its bottom.
+static int tapShift(struct TapDevice* d, int tdi) {
+	int const out = (int) (d->shift & 1);
+	d->shift >>= 1;
+	if (tdi) {
+		d->shift |= 1ull << (d->size - 1);
 	}
 	return out;
 }
 
-// The six ASICs' ID codes, each Step's revisions of them.
-static void tapSetAsicIds(void) {
-	memset(m3.idData, 0, sizeof(m3.idData));
-	static const uint32_t ids[3][5] = {
-		{0x116C7057, 0x216C3057, 0x116C4057, 0x216C5057, 0x116C6057},
-		{0x316C7057, 0x316C3057, 0x216C4057, 0x316C5057, 0x216C6057},
-		{0x416C7057, 0x416C3057, 0x316C4057, 0x416C5057, 0x316C6057},
-	};
-	const uint32_t* id = ids[step == 0x10 ? 0 : step == 0x15 ? 1 : 2];
-	for (int i = 0; i < 4; i++) {
-		insertId(id[i], 1 + i * 32);
-	}
-	insertId(id[4], 1 + 4 * 32 + 1);
-	insertId(id[4], 1 + 5 * 32 + 1);
-	m3.idSize = 197;
-}
-
-static void tapReset(void) {
-	m3.tapState = 0;
-	tapSetAsicIds();
-}
-
-static void tapWrite(int tck, int tms, int tdi) {
-	if (!tck) {
-		return;
-	}
-	m3.tapState = tapNext[m3.tapState][tms];
+static void tapRising(int tms, int tdi) {
+	int const n = tapDevices();
 	switch (m3.tapState) {
-	case 3:  // Capture-DR
-		if (m3.ir == 0x000023fffffffffeull) {
-			memset(m3.idData, 0, sizeof(m3.idData));
-			m3.idSize = 41;
-			for (int i = 41, bit = 0; i >= 0; i--) {
-				insertBit(m3.idData, bit++, (0x0040000000ull >> i) & 1);
-			}
-		} else if (m3.ir == 0x00000c631f8c7ffeull) {
-			tapSetAsicIds();
+	case TAP_RESET:
+		for (int i = 0; i < n; i++) {
+			tapDeviceReset(i);
 		}
 		break;
-	case 4:  // Shift-DR
-		m3.tdo = shiftOut(m3.idData, m3.idSize);
+	case TAP_CAPTURE_DR:
+		for (int i = 0; i < n; i++) {
+			tapCaptureDr(i);
+		}
 		break;
-	case 10:  // Capture-IR: the low two bits 01, as IEEE 1149.1 has them
-		m3.ir = 1;
+	case TAP_CAPTURE_IR:
+		for (int i = 0; i < n; i++) {
+			bool const ram = tapChain[i] == TAP_3DRAM;
+			m3.tap[i].size = ram ? 4 : 5;
+			m3.tap[i].shift = ram ? 9 : 1;
+		}
 		break;
-	case 11:  // Shift-IR
-		m3.tdo = (int) (m3.ir & 1);
-		m3.ir = m3.ir >> 1 | (uint64_t) tdi << 45;
+	case TAP_SHIFT_DR:
+	case TAP_SHIFT_IR:
+		for (int i = 0; i < n; i++) {
+			tdi = tapShift(&m3.tap[i], tdi);
+		}
 		break;
-	case 15:  // Update-IR
-		m3.ir &= 0x3fffffffffffull;
+	}
+	m3.tapState = tapNext[m3.tapState][tms];
+}
+
+static void tapFalling(void) {
+	int const n = tapDevices();
+	switch (m3.tapState) {
+	case TAP_SHIFT_DR:
+	case TAP_SHIFT_IR:
+		m3.tdo = (uint8_t) (m3.tap[n - 1].shift & 1);
 		break;
+	case TAP_UPDATE_DR:
+		for (int i = 0; i < n; i++) {
+			tapUpdateDr(i);
+		}
+		break;
+	case TAP_UPDATE_IR:
+		for (int i = 0; i < n; i++) {
+			m3.tap[i].ir = (uint8_t) m3.tap[i].shift;
+		}
+		break;
+	}
+}
+
+// TRST low holds the devices in their reset; otherwise an edge of TCK clocks the chain.
+static void tapWrite(int tck, int tms, int tdi, int trst) {
+	if (!trst) {
+		for (int i = 0; i < tapDevices(); i++) {
+			tapDeviceReset(i);
+		}
+		return;
+	}
+	if (tck == m3.tck) {
+		return;
+	}
+	m3.tck = (uint8_t) tck;
+	if (tck) {
+		tapRising(tms, tdi);
+	} else {
+		tapFalling();
 	}
 }
 
@@ -960,8 +1060,14 @@ static uint8_t ioPortRead(int offset) {
 	case 2:
 		return hasMech ? m3.mech.lines[1] : model1ioInputs.digital[1];  // IN2
 	case 3:
+		if (m3drivePresent()) {
+			return m3driveAnswer(now());  // the drive board's answer
+		}
 		if (hasWheel) {
 			return wheelRead();
+		}
+		if (hasSki) {
+			return skiAnswer(&m3.ski, now(), cpuHz, model1ioInputs.digital[2]);
 		}
 		return hasMech ? m3.mech.lines[2] : model1ioInputs.digital[2];  // IN3
 	case 6:
@@ -1002,6 +1108,12 @@ static void ioWrite(int offset, uint8_t data) {
 		}
 		if (hasWheel && offset == 4 && data != m3.ioPortValue[4]) {
 			wheelCommand(data);
+		}
+		if (offset == 4) {
+			m3driveCommand(data, now());  // (and a drive board's command)
+			if (hasSki) {
+				skiCommand(&m3.ski, data, now(), cpuHz);
+			}
 		}
 		m3.ioPortValue[offset] = data;
 		if (offset == 0) {
@@ -1224,7 +1336,7 @@ static void sysWrite(unsigned offset, uint64_t data, uint64_t mask) {
 		}
 		if (lanes(mask, 31, 24)) {
 			uint32_t const d = (uint32_t) (data >> 24);
-			tapWrite(d >> 6 & 1, d >> 2 & 1, d >> 5 & 1);  // TCK, TMS, TDI (and TRST, bit 7, unused)
+			tapWrite(d >> 6 & 1, d >> 2 & 1, d >> 5 & 1, d >> 7 & 1);  // TCK, TMS, TDI, TRST
 		}
 		break;
 	case 2:
@@ -1276,6 +1388,7 @@ static void soundWrite(unsigned offset, uint8_t data) {
 		break;
 	}
 }
+
 
 // ---- The comm board with nothing linked (MAME's m3comm m3_map, its 68000 held in reset)
 
@@ -1667,6 +1780,16 @@ static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
 		displayListEnd();  // the Real3D's command: the display list's end
 		return;
 	}
+	if (a >= 0x9c000000 && a < 0x9c000010) {
+		unsigned const r = (a & 8) / 4;
+		if (lanes(mask, 63, 32)) {
+			m3.real3dConfig[r] = __builtin_bswap32((uint32_t) (data >> 32));
+		}
+		if (lanes(mask, 31, 0)) {
+			m3.real3dConfig[r + 1] = __builtin_bswap32((uint32_t) data);
+		}
+		return;
+	}
 	if ((a >= 0x8e000000 && a < 0x8e100000) || (a >= 0x98000000 && a < 0x98100000)) {
 		uint32_t* to = a < 0x98000000 ? m3.real3d.displayList : m3.real3d.polygon;
 		uint32_t const o = (a & 0xfffff) / 8 * 2;
@@ -1889,6 +2012,7 @@ void model3RunFrame(void) {
 		m3.line = (m3.line + 1) % M3_LINES;
 	} while (m3.line != frameEnd);
 	soundSync();
+	m3driveRunTo(now());
 	composeNow();
 	model3Counts.instructions = ppc.insn;
 	model3Counts.pc = ppc.pc;
@@ -2139,6 +2263,9 @@ void model3Power(void) {
 	for (size_t i = 0; i < sizeof(wheelSets) / sizeof(wheelSets[0]); i++) {
 		hasWheel |= wheelSets[i] == set->name;
 	}
+	m3drivePower(cpuHz);
+	hasSki = skiSet(set->name);
+	skiPower(&m3.ski);
 	i8251Lines[0] = (struct I8251Lines) {uartTxd, uartReady, uartReady};
 	i8251Power(&m3.uart, 0);
 	i8251Reset(&m3.uart);
@@ -2185,7 +2312,7 @@ static size_t soundSizes(uint32_t sizes[3]) {
 
 size_t model3StateSize(void) {
 	uint32_t sizes[3];
-	return sizeof(m3) + soundSizes(sizes);
+	return sizeof(m3) + soundSizes(sizes) + m3driveStateSize();
 }
 
 void model3StateSave(void* data) {
@@ -2209,13 +2336,15 @@ void model3StateSave(void* data) {
 	}
 	if (sizes[2]) {
 		dsb2StateSave(p);
+		p += sizes[2];
 	}
+	m3driveStateSave(p);
 }
 
 bool model3StateLoad(const void* data, size_t size) {
 	const uint8_t* p = data;
 	uint32_t sizes[3], want[3];
-	size_t const total = sizeof(m3) + soundSizes(want);
+	size_t const total = sizeof(m3) + soundSizes(want) + m3driveStateSize();
 	if (size < total) {
 		return false;
 	}
@@ -2241,7 +2370,9 @@ bool model3StateLoad(const void* data, size_t size) {
 	}
 	if (sizes[2]) {
 		dsb2StateLoad(p);
+		p += sizes[2];
 	}
+	m3driveStateLoad(p);
 #ifdef ARQMDL_PPC_JIT
 	if (m3Jit) {
 		jitStateLoaded(m3Jit);

@@ -25,6 +25,7 @@
 #include "crypt5881.h"
 #include "crc32.h"
 #include "driveboard.h"
+#include "skiboard.h"
 #include "dsb.h"
 #include "dsb2.h"
 #include "model2video.h"
@@ -165,6 +166,7 @@ static struct {
 	uint64_t frame, frameNum;
 	bool blankEnds;
 	bool stopped;
+	struct SkiBoard ski;  // a ski cabinet's drive board
 } m2;
 
 // What the video reads of the board (pointers into m2, so set once, at power).
@@ -198,7 +200,7 @@ static bool sndBoth;       // Model 1's sound board beside 2A-CRX's
 static bool extraSnd;      // a digital sound board (the Z80 one or the 68000 one) beside 2A-CRX's
 static bool fourPlayers;   // players 3 and 4 on ports C and D when port F's bit 7 is set
 static bool serialGuns;    // light guns on the 315-5649's second serial channel
-static bool driveEcho;     // MAME's stand-in for a motion board on ports D and E
+static bool driveEcho, skiBoard;     // MAME's stand-in for a motion board on ports D and E
 static uint8_t compText[50];  // what it gives (compFind)
 static const uint8_t* mainRom;      // 2 MB
 static const uint8_t* mainData;     // 32 MB
@@ -694,6 +696,9 @@ static uint8_t ioRead(int offset) {
 			return m2.ctrlMode ? (uint8_t) (0xc0 | eeDataOut() << 5 | 0x10 | (in0 & 0x0f)) : in0;
 		}
 		case 3:
+			if (skiBoard) {
+				return skiAnswer(&m2.ski, nowAt(), M2_UNIT_HZ, model1ioInputs.digital[2]);
+			}
 			if (driveEcho) {
 				// MAME's stand-in for one set's motion board (rchase2_drive_board_r): a bit low for each
 				// of four commands written to port E
@@ -735,6 +740,9 @@ static void ioWrite(int offset, uint8_t data) {
 		m2.ioPortValue[offset] = data;
 		if (offset == 4) {
 			driveCommand(data, nowAt());  // port E: the drive board's command (MAME's drive_board_w)
+			if (skiBoard) {
+				skiCommand(&m2.ski, data, nowAt(), M2_UNIT_HZ);
+			}
 		}
 		if (offset == 0) {
 			// MAME's eeprom_w
@@ -2254,6 +2262,7 @@ void model2Power(void) {
 	fourPlayers = mdlGame.set->features & MDL_FOUR_PLAYERS;
 	serialGuns = mdlGame.set->features & MDL_SERIAL_GUNS;
 	driveEcho = mdlGame.set->features & MDL_DRIVE_ECHO;
+	skiBoard = skiSet(mdlGame.set->name);
 	if (comp5838) {
 		compFind();
 	}

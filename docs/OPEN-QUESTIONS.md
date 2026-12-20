@@ -751,7 +751,7 @@ ported from its devices. Where it differs, or stops short:
   1800 (3 million triangles drawn since power-on), a Step 1.5 set's frame 600 and a Step 2.0 set's
   logo at frame 1200. Of fourteen more parents at frame 1200, nine match pixel for pixel (most of
   them before any 3D), and three show the same 3D a frame or so out of step, or with a tile layer's
-  blinking out of step; the others are the link screen and the JTAG stall above. Whether the Real3D
+  blinking out of step; the others are the link screen and a set stalled on the JTAG chain (since passed). Whether the Real3D
   itself rounds as either does isn't known.
 - **States** now hold the texture RAM (8 MB) and the 3D frame buffer, about 32 MB in all; the decoded
   textures are dropped at each load and decoded again from the texture RAM as they are drawn. With the
@@ -766,10 +766,39 @@ ported from its devices. Where it differs, or stops short:
   polygons' edges). Its depth is w times 2^-34 in a float buffer, so every w keeps its order. A pixel any
   triangle drew is opaque even if it was blended by 0, as in MAME, where it is blended with the cleared,
   black frame buffer.
-- **The Real3D's JTAG chain** answers with each ASIC's ID, as MAME's does, and nothing more. A
-  Step 2.0 set and a Step 2.1 set, with their clones, then check the chain further (an instruction, 255 data shifts, a 32-bit result it
-  waits to see as 0x04000000) and retries for ever; MAME patches those calls out of its ROM. The chain
-  behind the IDs is undocumented.
+- **The Real3D's JTAG chain** follows Supermodel's reading of it (behaviour only): the ASICs and
+  3D-RAMs in one IEEE 1149.1 chain (ten devices on Step 1.x, seventeen on Step 2.x), each ASIC with
+  its ID code, a mode word and, on one, the three memory-size registers, the 3D-RAMs always bypassed.
+  MAME answers only the IDs; a Step 2.0 set and a Step 2.1 set, with their clones, check the chain
+  further (they shift patterns through it and read them back a device's length later) and wait for
+  ever without it, so MAME patches those calls out of their ROMs. They now pass. Step 2.1's Jupiter
+  and Earth give 0x516c7057 and 0x516c5057 (Supermodel's), where MAME gives Step 2.0's. The mode
+  words are kept but not used: one Mars bit clamps the sun's light in Supermodel. Step 2.1 sets that
+  print what they find at boot now say a daughter board was detected (the chain's second half), where
+  they said none was; their attract runs as before, a few frames apart. One Step 2.0 prototype now
+  gets past the check and stops on its own debug message about an illegal loop (in its program).
+- **The drive boards** (`src/m3drive.c`): the sets whose program the set carries (a wheel's board,
+  and the force-feedback lever's on the Step 2.1 set above) run it on a Z80 at 4 MHz, as Supermodel
+  does: the command on the 315-5649's port E, the answer on port D, its A/D converter reading the I/O
+  board's inputs for the same controls, a non-maskable interrupt every 2.5 ms while the board turns
+  them on. The lever's set showed "failed feedback lever initialize" without it, after the JTAG check;
+  the wheel's sets now see their board start up (about ten seconds, its wheel centring) before their
+  attract, where they read 0xff before (the linked sets' settings screen now says the drive board
+  is initialising, hands off). The Step 2.0 deluxe version of the rally set, black before, plays its
+  attract. The motors drive nothing.
+- **The ski cabinet's board** (`src/skiboard.c`, on one Step 2.0 set and one 2C-CRX set) has no
+  program in the sets; it follows what the games ask of it. Once the main board drives its command
+  lines it reports CF, CE, CD and CC, a second each, then its status (0xff, nothing at fault) or what
+  a D0-D7 command picks (D1 its DIP switches, D4 the foot sensors). The games wait for CE, send their
+  settings, and wait for 0xff; any other status is a trouble code (an incrementing status, as
+  Supermodel answers, shows code 11). Both now pass their check. The 2C-CRX set plays its attract; the
+  Step 2.0 set plays its demos, then at frame 1846 holds a course title for good: a scene's hold flag
+  (0x1fa77c in RAM) stays set, and nothing on the board's port changes there. Why isn't found.
+- **One Step 2.0 set's comm board:** it tests the comm board's RAM, finds it, uploads a program for
+  the board's 68000 and waits for the board to answer (status bit 15), which with the 68000 held in
+  reset never comes; it stays black. MAME lets the 68000 run when the set writes that register (a
+  hack it notes for this set); Supermodel, without its net board, has nothing there, so the RAM test
+  fails and the set goes on. With the comm board taken away it plays its attract here too.
 - **The link sets** wait on their network screens, as they do in MAME, with no other cabinet. One
   Step 2.1 set stops on a cabinet network error that MAME patches out of its ROM (with the attract's
   sound behind it); here it stays there, silent.
