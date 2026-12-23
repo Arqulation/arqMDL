@@ -1391,6 +1391,7 @@ static uint32_t regRead(uint32_t a, uint32_t mask) {
 		break;
 	case 0xe8:
 		if ((a & 0xffff) == 0) {
+			edgesToNow();
 			return m2.intReq;
 		}
 		if ((a & 0xffff) == 4) {
@@ -1610,11 +1611,13 @@ static void regWrite(uint32_t a, uint32_t data, uint32_t mask) {
 		break;
 	case 0xe8:
 		if ((a & 0xffff) == 0) {
+			edgesToNow();
 			m2.intReq &= data;
 			irqUpdate();
 			return;
 		}
 		if ((a & 0xffff) == 4) {
+			edgesToNow();
 			m2.intEnaNext = (m2.intEna & ~mask) | (data & mask);
 			m2.intEnaAt = nowAt() + 80 * (M2_UNIT_HZ / 1000000000);
 			rareChanged();
@@ -2697,7 +2700,9 @@ static void runEdges(uint64_t now) {
 }
 
 // Batched, the link's edges are brought up to the CPU's time before it reads or writes the link's chip,
-// so it sees the chip as it would be.
+// or the interrupts its ready lines ask for, so it sees them as they would be. An edge left until after
+// the CPU acknowledged its interrupt asked for it again: one game's handler reads the request back and
+// waited for ever, and another release of it took the interrupt where it doesn't expect one and stopped.
 static void edgesToNow(void) {
 	uint64_t const now = nowAt();
 	if (batched && m2.edgeAt <= now) {
@@ -2707,6 +2712,9 @@ static void edgesToNow(void) {
 
 static OUT_OF_LINE void runEvents(void) {
 	uint64_t const now = m2.time;
+	if (batched && m2.edgeAt < now) {
+		runEdges(now - 1);  // before what is due now: an interrupt enable turned off now was on for them
+	}
 	if (rareEventAt() <= now) {
 		runTimers(now);
 	}
