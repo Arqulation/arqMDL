@@ -42,6 +42,7 @@ enum {
 	MDL_M3_OLD_REAL3D = 1 << 14,  // a Step 2.x board whose Real3D gives Step 1.x's PCI ID
 	MDL_NOT_WORKING = 1 << 15,  // MAME 0.289 marks it not working
 	MDL_M3_ROM_BANK2 = 1 << 16,   // a second bank of the CROMs at 0xc3000000
+	MDL_BOOT_PIC = 1 << 17,       // a modified set's own protection chip, a PIC with its program ROMs
 };
 
 enum MdlStepOp {

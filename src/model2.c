@@ -166,7 +166,13 @@ static struct {
 	uint64_t frame, frameNum;
 	bool blankEnds;
 	bool stopped;
-	struct SkiBoard ski;  // a ski cabinet's drive board
+	// What one set or another has and the rest don't, in the same place, so that states keep their size.
+	union {
+		struct SkiBoard ski;   // a ski cabinet's drive board
+		bool seatReady;        // a motorbike cabinet's (seatAnswer)
+		uint8_t bootPicReads;  // a protection PIC's 16-bit reads so far, of 16 (bootPicRead)
+		uint8_t overlayBank;   // a data ROM overlay's bank (overlayRead)
+	};
 } m2;
 
 // What the video reads of the board (pointers into m2, so set once, at power).
@@ -196,11 +202,15 @@ static bool newMap;      // 2B- or 2C-CRX: texture RAM at 0x11000000, luma RAM a
 static int64_t coproFine = M2_TGP_FINE;  // the geometry processor's cycle, in fine units
 static uint32_t cryptKey;  // the 315-5881's key, 0 for none
 static bool comp5838;      // the 315-5838
+enum { OVERLAY_AT = 0x2c00000 };
+static bool bootPic;       // a modified set's protection PIC
+static const uint8_t* overlay;  // another's data ROM overlay, three banks of a megabyte, or NULL
 static bool sndBoth;       // Model 1's sound board beside 2A-CRX's
 static bool extraSnd;      // a digital sound board (the Z80 one or the 68000 one) beside 2A-CRX's
 static bool fourPlayers;   // players 3 and 4 on ports C and D when port F's bit 7 is set
 static bool serialGuns;    // light guns on the 315-5649's second serial channel
-static bool driveEcho, skiBoard;     // MAME's stand-in for a motion board on ports D and E
+static bool driveEcho;            // MAME's stand-in for a motion board on ports D and E
+static bool skiBoard, seatBoard;  // a ski cabinet's drive board, a motorbike cabinet's
 static uint8_t compText[50];  // what it gives (compFind)
 static const uint8_t* mainRom;      // 2 MB
 static const uint8_t* mainData;     // 32 MB
@@ -269,6 +279,9 @@ static void mapMemory(void) {
 	mapRead(0x1d00000, 0x10000, m2.backup);
 	mapRead(0x2000000, 0x2000000, mainData);
 	mapRead(0x6000000, 0x1000000, mainData + 0x1000000);
+	if (overlay) {
+		memset(&readPage[OVERLAY_AT >> PAGE_SHIFT], 0, sizeof(readPage[0]) * (0x100000 >> PAGE_SHIFT));  // overlayRead
+	}
 	mapRam(0x11600000, 0x80000, m2.frameBuffer[0]);
 	mapRam(0x11680000, 0x80000, m2.frameBuffer[1]);
 	for (int t = 0; t < 2; t++) {
@@ -672,6 +685,34 @@ static int eeDataOut(void) {
 	return ee93c46DataOut(&m2.eeprom, nowAt());
 }
 
+// The motorbike cabinets' drive board, which tilts the deluxe one's seat. Its program isn't in the sets
+// (MAME has no board, and the deluxe sets stop on their check of it), so this follows what the games ask
+// of it, with a seat at rest and nothing at fault. The main board writes it a command on port E, each bit
+// inverted, and reads its answer on port D. It reports CE, the seat centred, until it's sent the seat's
+// centre (a command from 70 to 8F), and then CD, ready; command C0 starts it over. E0 to EF check the
+// wires: each is answered with one bit low, the command's low three bits' own. B0 to B7 would be faults.
+static bool seatSet(uint32_t name) {
+	return name == 0x3cda53d5 || name == 0xf03c2367 || name == 0x10bb489c || name == 0xae2045eb ||
+			name == 0xa5aa744a;
+}
+
+static void seatCommand(uint8_t port) {
+	uint8_t const command = (uint8_t) ~port;
+	if (command == 0xc0) {
+		m2.seatReady = false;
+	} else if (command >= 0x70 && command < 0x90) {
+		m2.seatReady = true;
+	}
+}
+
+static uint8_t seatAnswer(uint8_t port) {
+	uint8_t const command = (uint8_t) ~port;
+	if (command >= 0xe0 && command < 0xf0) {
+		return (uint8_t) ~(1 << (command & 7));
+	}
+	return m2.seatReady ? 0xcd : 0xce;
+}
+
 static uint8_t ioRead(int offset) {
 	switch (offset) {
 	case 0x06:
@@ -698,6 +739,9 @@ static uint8_t ioRead(int offset) {
 		case 3:
 			if (skiBoard) {
 				return skiAnswer(&m2.ski, nowAt(), M2_UNIT_HZ, model1ioInputs.digital[2]);
+			}
+			if (seatBoard) {
+				return seatAnswer(m2.ioPortValue[4]);
 			}
 			if (driveEcho) {
 				// MAME's stand-in for one set's motion board (rchase2_drive_board_r): a bit low for each
@@ -742,6 +786,9 @@ static void ioWrite(int offset, uint8_t data) {
 			driveCommand(data, nowAt());  // port E: the drive board's command (MAME's drive_board_w)
 			if (skiBoard) {
 				skiCommand(&m2.ski, data, nowAt(), M2_UNIT_HZ);
+			}
+			if (seatBoard) {
+				seatCommand(data);
 			}
 		}
 		if (offset == 0) {
@@ -1333,8 +1380,53 @@ static void linkCn(uint8_t data) {
 }
 
 
+// A modified set's program ROMs come with a PIC, which answers at the start of their second half: a
+// 16-bit read of the high half there gives a value by how many there have been (MAME's maxx_r, a
+// simulation; the PIC's program isn't dumped). The rest is the ROM.
+static uint32_t bootPicRead(uint32_t a, uint32_t mask) {
+	if ((a & 0xffff) < 0x20 && mask == 0xffff0000) {
+		m2.bootPicReads = (m2.bootPicReads + 1) & 0x0f;
+		return !m2.bootPicReads ? 0x00070000 : m2.bootPicReads & 2 ? 0 : 0x00040000;
+	}
+	return le32(mainRom + 0x40000 + (a & 0xfffc));
+}
+
+// Another modified set's board lays banks of its own over a megabyte of the data ROMs, and reading some
+// addresses picks the bank (MAME's gtx_r). Its last bank is all ones.
+static uint32_t overlayRead(uint32_t a, uint32_t mask) {
+	uint32_t r = 0;
+	for (uint32_t i = 0; i < 4; i++) {
+		if (!(mask >> (8 * i) & 0xff)) {
+			continue;
+		}
+		uint32_t const o = (a & 0xffffc) + i;
+		switch (o) {
+		case 0xffffc:
+			m2.overlayBank = 2;
+			break;
+		case 0xff00c:
+		case 0xf0003:
+			m2.overlayBank = 0;
+			break;
+		case 0xff000:
+			m2.overlayBank = 1;
+			break;
+		}
+		r |= (uint32_t) overlay[m2.overlayBank * 0x100000u + o] << (8 * i);
+	}
+	return r;
+}
+
 static uint32_t regRead(uint32_t a, uint32_t mask) {
+	if (overlay && a >> 20 == OVERLAY_AT >> 20) {
+		return overlayRead(a, mask);
+	}
 	switch (a >> PAGE_SHIFT) {
+	case 0x24:
+		if (bootPic) {
+			return bootPicRead(a, mask);
+		}
+		break;
 	case 0x80:
 		if (a < 0x804000) {
 			if ((a & 0x3fff) == 0x2008) {
@@ -2262,10 +2354,14 @@ void model2Power(void) {
 	coproFine = sharcBoard ? M2_SHARC_FINE : tgpx4Board ? M2_TGPX4_FINE : M2_TGP_FINE;
 	cryptKey = mdlGame.key5881;
 	comp5838 = (mdlGame.set->features & MDL_COMP5838) && !cryptKey;
+	bootPic = (mdlGame.set->features & MDL_BOOT_PIC) != 0;
+	const struct MdlRegionData* const prot = &mdlGame.region[MDL_REGION_PROT_DATA];
+	overlay = prot->data && prot->size >= 0x300000 ? prot->data : NULL;
 	fourPlayers = mdlGame.set->features & MDL_FOUR_PLAYERS;
 	serialGuns = mdlGame.set->features & MDL_SERIAL_GUNS;
 	driveEcho = mdlGame.set->features & MDL_DRIVE_ECHO;
 	skiBoard = skiSet(mdlGame.set->name);
+	seatBoard = seatSet(mdlGame.set->name);
 	if (comp5838) {
 		compFind();
 	}

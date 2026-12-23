@@ -343,6 +343,8 @@ class Driver:
 			f.append("MDL_TRACKER")
 		if "SEGA315_5838_COMP(" in body:
 			f.append("MDL_COMP5838")
+		if "model2o_maxx_mem" in body:
+			f.append("MDL_BOOT_PIC")
 		if "m_key_matrix" in body:
 			f.append("MDL_FOUR_PLAYERS")
 		if "lightgun_mux_r" in body:

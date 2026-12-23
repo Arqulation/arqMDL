@@ -444,6 +444,17 @@ has it.
 - **Sets on more than one board:** clones on 2A-CRX whose parents are 2B-CRX sets need the parent's zip.
   The set with Model 1's sound board beside its own runs both on the one link, each answering on the
   main board's RxD (where, as in MAME, the last to change the line counts), their samples added.
+- **The motorbike cabinets' seat** (`seatAnswer` in `src/model2.c`, five sets on 2A-CRX): the deluxe
+  cabinet's drive board tilts the seat, and its program isn't dumped; MAME has no board there, and the
+  deluxe sets stop on their check of it. Read from the programs of 3cda53d5 and a5aa744a
+  (disassembled): they wait for CE on the 315-5649's port D, send a command from 70 to 8F on port E
+  (inverted), and wait for CD; a5aa744a then sends E0 to EF and wants one bit low for each, the low
+  three bits' own. B0 to B7 are faults, by their messages. The stand-in answers that at once, a seat
+  at rest. A guess: that C0, which both send as they start, is what starts the board over. The two
+  twin sets draw the same with it or without.
+- **Two modified sets' protection:** 52d46a03's PIC (MAME's maxx_r, by a count of its reads) and
+  df895b84's banks over a megabyte of the data ROMs (gtx_r) are MAME 0.289's simulations. Without them
+  the first stops on its settings screen and the second draws a garbled sign in its races.
 - **The drive board** (`src/driveboard.c`, two sets and their clones, b3e245f8's on the original
   board and b82f6f5d's on 2A-CRX): its Z80 runs its program as MAME's does, behind the main board
   (nothing there reads it back), brought up to each command, each vertical blank and each frame's end.

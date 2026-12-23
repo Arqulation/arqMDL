@@ -1,19 +1,20 @@
 # arqMDL
 
 An emulator for Sega's Model 1, Model 2 and Model 3 arcade boards, for ARM and x86 handhelds and
-desktops. It runs all three: every set MAME 0.289 lists for them loads, and 151 of the 162 reach
+desktops. It runs all three: every set MAME 0.289 lists for them loads, and 155 of the 162 reach
 their attract modes and play (below). `docs/ROADMAP.md` has what each board needed and what is left.
 
 ## What runs
 
-Checked on 1.0 by running every set in MAME 0.289's split sets for 4500 frames (75 seconds) and
-looking at its pictures, and by timing one or two sets of each board on a handheld's four Cortex-A55
-cores (an RK3566's), in Fast mode with the software renderer and the threads the core uses.
+Checked on 1.0, and since then for Model 2, by running every set in MAME 0.289's split sets for 4500
+frames (75 seconds) and looking at its pictures, and by timing one or two sets of each board on a
+handheld's four Cortex-A55 cores (an RK3566's), in Fast mode with the software renderer and the
+threads the core uses.
 
 | Board | Sets | Reach their attract mode | Sets timed | Speed on four A55 cores |
 |---|---|---|---|---|
 | Model 1 | 10 | all 10 | 2 | 1.5-1.7x full speed |
-| Model 2, original board | 90 across the four boards | 81 | 2 | 1.1-1.5x |
+| Model 2, original board | 90 across the four boards | 85 | 2 | 1.1-1.5x |
 | Model 2A-CRX | | | 2 | 1.2-2.0x |
 | Model 2B-CRX | | | 1 | 1.6x |
 | Model 2C-CRX | | | 2 | 1.2x |
@@ -29,16 +30,13 @@ closely they were compared). Model 3's 3D is MAME's renderer with Supermodel's r
 MAME's falls short: fog measured in true distance and its fog layer, lighting and spotlights, levels
 of detail, a texture's mipmap levels, and translucency by a polygon's mode bits and transparency.
 The racers built for linked cabinets start set to a single cabinet, and the cabinets' drive,
-force-feedback and ski boards answer as the games expect.
+force-feedback and ski boards and the motorbikes' moving seat answer as the games expect.
 
 Known not to work:
 
 - **Model 2, waiting on a cabinet's hardware:** three sets of a sled racer, waiting as the slave
-  machine of a link; a set built only to relay linked cabinets' races; a network game waiting for its
-  network board (pressing Shot 1 skips the wait); and two motorbike sets checking a motion seat.
-- **Model 2, not looked into yet:** a racing clone that leaves the factory set as a linked master and
-  stops on its settings screen (Model 3's linked racers start set to a single cabinet; this one doesn't
-  yet), and a deluxe set whose drive board doesn't answer.
+  machine of a link; a set built only to relay linked cabinets' races; and a network game waiting for
+  its network board (pressing Shot 1 skips the wait).
 - **Model 3:** two prototypes of the second rally game, which stop at boot (out of memory, or a black
   screen) as they do in MAME.
 - **Picture:** the fog Supermodel draws over Model 3's 2D layers isn't drawn yet, and one fighter's
