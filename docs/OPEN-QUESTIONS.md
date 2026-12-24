@@ -682,7 +682,8 @@ ported from its devices. Where it differs, or stops short:
   board's side is followed from that ROM's program (`mech` in `src/model3.c`): it takes a command
   once its 4 ms timer interrupt has seen the same lines four times running, flips a status bit for
   each, answers the test from its two tables, and reports what the D0 to D6 commands pick: its
-  switches, its status, its DIP switches. What it doesn't have is the mechanism: the motors and the
+  switches, its status, its DIP switches (all through the same two bytes, so after C1 to C3 it repeats
+  the last report, which the game reads for its status). What it doesn't have is the mechanism: the motors and the
   brake move nothing, the switches rest (the limits open, the line's four sensors off), the board
   reports no fault, and its start-up takes the five seconds its program takes when a DIP switch says
   there's no mechanism, where the real one's homing time is unknown. The rod's two buttons reach the

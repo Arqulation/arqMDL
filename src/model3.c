@@ -1181,9 +1181,10 @@ static void wheelCommand(uint8_t data) {
 // Its commands: 0x to Bx, Ex and Fx run the motors, brake and vibrator, which only the mechanism sees;
 // C0 initialises the mechanism and takes nothing but Cx until that's done; C1 to C3 return to normal;
 // C4 starts a link test, answering each Fx and xF from two tables and anything else with itself;
-// D0 to D6 pick what it reports. The initialisation is the one its program runs when a DIP switch
-// says there's no mechanism to move: five steps of a second (10 ticks of its 25-tick counter), each
-// reporting C0 to C4, and then ready.
+// D0 to D6 pick what it reports. All its reports share two bytes, so after C1 to C3 it goes on giving
+// the last report until it's told what to report, and the game may read its status then. The
+// initialisation is the one its program runs when a DIP switch says there's no mechanism to move: five
+// steps of a second (10 ticks of its 25-tick counter), each reporting C0 to C4, and then ready.
 
 enum MechMode { MECH_NORMAL, MECH_STANDBY, MECH_LINK_TEST };
 enum MechReport { MECH_VALUES, MECH_LINK, MECH_REPORT_D0 };  // D0 to D6 follow
@@ -1279,24 +1280,24 @@ static void mechTick(void) {
 	mechSwitches(sw);
 	uint8_t const first = (uint8_t) ((sw[1] & 0x3c) << 2 | sw[0] >> 4);   // D0's
 	uint8_t const second = (uint8_t) ((sw[1] & 0x03) << 4 | (sw[0] & 15));  // D1's
-	uint8_t c0, c1;
+	uint8_t* const v = m->value;
 	switch (m->report) {
 	case MECH_LINK:
 		m->lines[0] = (uint8_t) (~m->test & 0xf0);
 		m->lines[1] = m->lines[2] = (uint8_t) ~m->test;
 		return;
-	case MECH_REPORT_D0 + 0: c0 = first;          c1 = MECH_STATUS_OK; break;
-	case MECH_REPORT_D0 + 1: c0 = second;         c1 = 0;              break;  // (a register reading 0)
-	case MECH_REPORT_D0 + 2: c0 = 0;              c1 = 0;              break;  // (the same; the reel's count)
-	case MECH_REPORT_D0 + 3: c0 = 0x80;           c1 = 0xff;           break;  // the rod's pull, at rest
-	case MECH_REPORT_D0 + 4: c0 = MECH_STATUS_OK; c1 = 0xff;           break;
-	case MECH_REPORT_D0 + 5: c0 = 0;              c1 = 0;              break;  // its DIP switches, all off
-	case MECH_REPORT_D0 + 6: c0 = first;          c1 = second;         break;
-	default:                 c0 = m->value[0];    c1 = m->value[1];    break;
+	case MECH_REPORT_D0 + 0: v[0] = first;          v[1] = MECH_STATUS_OK; break;
+	case MECH_REPORT_D0 + 1: v[0] = second;         v[1] = 0;              break;  // (a register reading 0)
+	case MECH_REPORT_D0 + 2: v[0] = 0;              v[1] = 0;              break;  // (the same; the reel's count)
+	case MECH_REPORT_D0 + 3: v[0] = 0x80;           v[1] = 0xff;           break;  // the rod's pull, at rest
+	case MECH_REPORT_D0 + 4: v[0] = MECH_STATUS_OK; v[1] = 0xff;           break;
+	case MECH_REPORT_D0 + 5: v[0] = 0;              v[1] = 0;              break;  // its DIP switches, all off
+	case MECH_REPORT_D0 + 6: v[0] = first;          v[1] = second;         break;
+	default: break;  // (MECH_VALUES: the last report's bytes again, or the initialisation's step)
 	}
 	m->lines[0] = (uint8_t) (~m->status & 0xf0);
-	m->lines[1] = (uint8_t) ~c0;
-	m->lines[2] = (uint8_t) ~c1;
+	m->lines[1] = (uint8_t) ~v[0];
+	m->lines[2] = (uint8_t) ~v[1];
 }
 
 static void mechCatchUp(void) {
