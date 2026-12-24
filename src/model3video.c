@@ -50,41 +50,36 @@ void model3VideoPaletteAll(const struct M3Tilegen* t) {
 	}
 }
 
-// MAME's draw_layer: a layer's rows each scrolled across by their row scroll, and shown only in the
-// 32-pixel spans their row mask has (the layers in pairs, the second of each with the mask inverted),
-// where the palette's colour isn't transparent.
-static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, unsigned sx, unsigned sy) {
+// After MAME's draw_layer: a layer scrolled by its register, down by bits 16-24 and left by bits 0-8,
+// or left by a table's value for each row where bit 15 is set. It shows only in the 32-pixel spans
+// its row mask has (the layers in pairs, the second of each with the mask inverted), where the
+// palette's colour isn't transparent. Unlike MAME's, the row scroll is in single pixels, wraps, and
+// needs its bit, and the mask is the screen's: it doesn't scroll with a layer, and its top bit is the
+// leftmost span (docs/OPEN-QUESTIONS.md).
+static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, uint32_t reg) {
 	bool const depth4 = t->layerPriority & (0x10u << layer);
-	unsigned iy = sy;
+	bool const byRow = reg & 0x8000;
+	unsigned iy = (reg >> 16) & 0x1ff;
 	for (int y = 0; y < H; y++, iy++) {
 		uint32_t* dst = out + y * W;
-		int rowscroll = (int) (le16(t->charRam + 0xf6000 + 2 * (layer * 0x200 + y)) & 0x7fff);
-		if (rowscroll & 0x100) {
-			rowscroll |= ~0x1ff;
-		}
 		uint32_t rowmask = (le32(t->charRam + 0xf7000 + 4 * (y & 0x1ff)) >> ((layer & 2) ? 0 : 16)) & 0xffff;
 		if (layer & 1) {
 			rowmask ^= 0xffff;
 		}
-		unsigned iix = sx & 0x1ff;
-		int rx1 = 0 - rowscroll * 2, rx2 = W - 1 - rowscroll * 2;
-		if (rx1 < 0) {
-			iix += (unsigned) -rx1;
-			rx1 = 0;
-		}
-		if (rx2 > W - 1) {
-			rx2 = W - 1;
-		}
-		// a tile's pixels at a time: a tile is always in one of the mask's 32-pixel spans
+		unsigned iix = (byRow ? le16(t->charRam + 0xf6000 + 2 * (layer * 0x200 + y)) : reg) & 0x1ff;
+		// a tile's pixels at a time, or up to the end of the mask's 32-pixel span
 		unsigned const py = iy & 0x1ff, cy = py & 7;
 		const uint8_t* const map = t->tileRam + 0x2000 * layer + (py >> 3) * 128;
-		for (int x = rx1; x <= rx2;) {
+		for (int x = 0; x < W;) {
 			unsigned const px = iix & 0x1ff;
 			int n = 8 - (int) (px & 7);
-			if (n > rx2 - x + 1) {
-				n = rx2 - x + 1;
+			if (n > 32 - (x & 31)) {
+				n = 32 - (x & 31);
 			}
-			if (rowmask & (1u << (px >> 5))) {
+			if (n > W - x) {
+				n = W - x;
+			}
+			if (rowmask & (0x8000u >> (x >> 5))) {
 				uint32_t const e = le16(map + (((px >> 3) * 2) ^ 2));
 				unsigned cx = px & 7;
 				if (depth4) {
@@ -160,7 +155,7 @@ void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* 
 	for (int i = 0; i < 4; i++) {
 		int const l = under[i];
 		if ((data[l] & 0x80000000) && !(t->layerPriority & (1u << l))) {
-			drawLayer(t, out, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+			drawLayer(t, out, l, data[l]);
 		}
 	}
 	// the 3D's pixels over them by their cover (model3video.h's model3Over)
@@ -170,7 +165,7 @@ void model3VideoDraw(const struct M3Tilegen* t, const uint32_t* fb3d, uint32_t* 
 	for (int i = 0; i < 4; i++) {
 		int const l = over[i];
 		if ((data[l] & 0x80000000) && (t->layerPriority & (1u << l))) {
-			drawLayer(t, out, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+			drawLayer(t, out, l, data[l]);
 		}
 	}
 }
@@ -189,13 +184,13 @@ void model3VideoLayers(const struct M3Tilegen* t, uint32_t* back, uint32_t* fron
 	for (int i = 0; i < 4; i++) {
 		int const l = under[i];
 		if ((data[l] & 0x80000000) && !(t->layerPriority & (1u << l))) {
-			drawLayer(t, back, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+			drawLayer(t, back, l, data[l]);
 		}
 	}
 	for (int i = 0; i < 4; i++) {
 		int const l = over[i];
 		if ((data[l] & 0x80000000) && (t->layerPriority & (1u << l))) {
-			drawLayer(t, front, l, data[l] & 0x1ff, (data[l] >> 16) & 0x1ff);
+			drawLayer(t, front, l, data[l]);
 		}
 	}
 }

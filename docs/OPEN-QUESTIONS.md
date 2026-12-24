@@ -753,7 +753,7 @@ ported from its devices. Where it differs, or stops short:
   the intensity times the start plus the density times its w, held to 0 to 1, before any blending
   with what is drawn. One fishing set's evening dock is lit by no ambient light with the sun
   behind it, so it was black against the sunset; in the fog it is a dark blue silhouette.
-  Supermodel's scroll fog (on the tile layers) and its spotlight are not drawn.
+  Its scroll fog, on the tile layers, is drawn too (`fillFor`), but not a spotlight's light on it.
 - **Against MAME 0.289's pictures** on the test machine: its core is built for x86-64-v3, where the
   compiler fuses multiplies and adds into FMA instructions, rounding once instead of twice. This core
   doesn't (its results are the same on ARM and x86), so on textured 3D a third of the pixels differ
@@ -820,9 +820,17 @@ ported from its devices. Where it differs, or stops short:
 - **The link sets** wait on their network screens, as they do in MAME, with no other cabinet. One
   Step 2.1 set stops on a cabinet network error that MAME patches out of its ROM (with the attract's
   sound behind it); here it stays there, silent.
-- **The tile generator's row scroll** reads its table at 0xf6000 as little-endian halfwords, the
-  way MAME's driver addresses it; whether the board swaps them in pairs as it does the tile words is
-  unchecked until a set scrolls its rows.
+- **The tile generator's row scroll and row mask** have no manual, and MAME and Supermodel differ. The
+  games settle it. The row scroll (0xf6000, little-endian halfwords) moves a row left by single
+  pixels and wraps at 512; MAME doubles it, and doesn't wrap. The row mask (0xf7000), which picks the
+  layer of a pair in each 32 pixels, stays with the screen, its top bit the leftmost span; MAME's
+  moves with each layer and starts from the low bit. That is Supermodel's way, without the 16 pixels
+  of overscan its notes put before the first span: b6ac7ff4's title loses the end of its copyright
+  line with them. With MAME's order the same title loses the start of a logo, and other sets a logo
+  and their credit count.
+  A layer's row scroll is on by its register's bit 15, which MAME doesn't read: 6a7016f5 clears the
+  bit after a slide and leaves the old values in the table. With it on, the table is used in place
+  of the register's own scroll, as Supermodel has it; no set seen has both.
 
 ## The sets
 

@@ -39,8 +39,7 @@ Known not to work:
   its network board (pressing Shot 1 skips the wait).
 - **Model 3:** two prototypes of the second rally game, which stop at boot (out of memory, or a black
   screen) as they do in MAME.
-- **Picture:** the fog Supermodel draws over Model 3's 2D layers isn't drawn yet, and one fighter's
-  later edition draws striped bars at the sides of some of its scenes.
+- **Picture:** a spotlight's light on the fog over Model 3's 2D layers isn't drawn yet.
 
 ## Status
 
