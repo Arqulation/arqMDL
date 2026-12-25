@@ -1092,6 +1092,20 @@ static float lodFor(uint32_t header5, const float* face, const struct Vertex* ve
 	return base < INFINITY ? 254.0f - log2f(base) : -1e30f;  // (a NaN or infinite base: the texture itself)
 }
 
+// Whether a polygon's own normal points away from the eye, over all its vertices (the eye is at 0, so
+// a vertex's place is the way to it).
+static bool facesAway(const float face[3], const struct Vertex* v, int n, const Matrix m) {
+	float d = 0.0f;
+	for (int j = 0; j < 3; j++) {
+		float p = 0.0f;
+		for (int i = 0; i < n; i++) {
+			p += (v[i].x * m[0][j]) + (v[i].y * m[1][j]) + (v[i].z * m[2][j]) + m[3][j];
+		}
+		d += p * ((face[0] * m[0][j]) + (face[1] * m[1][j]) + (face[2] * m[2][j]));
+	}
+	return d > 0.0f;
+}
+
 static void drawModel(uint32_t addr) {
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
@@ -1207,9 +1221,22 @@ static void drawModel(uint32_t addr) {
 			}
 			continue;
 		}
+		// Its own normal against the way from the eye: past 0 it faces away. A one-sided polygon (header[1] bit
+		// 4 clear) then isn't drawn, and a two-sided one is lit by its normals turned round (Supermodel's
+		// reading; MAME works out a back face, then draws it anyway).
+		float flip = 1.0f;
+		if (facesAway(face, vertex, n, transform)) {
+			if (!(header[1] & 0x10)) {
+				if ((header[6] & 0x400) && (((header[3] >> 3) & 7) >= 6 || (header[3] & 7) >= 6)) {
+					return;
+				}
+				continue;
+			}
+			flip = -1.0f;
+		}
 		// a polygon lit by its own normal: the same at every vertex
 		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
-			lightDot(face[0], face[1], face[2], transform);
+			flip * lightDot(face[0], face[1], face[2], transform);
 		float lodK = 0.0f;
 		if (header[6] & 0x400) {
 			int const tx = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
@@ -1224,8 +1251,8 @@ static void drawModel(uint32_t addr) {
 			clip[i].p[3] = 0.0f;
 			float intensity;
 			if ((header[6] & 0x10000) == 0) {
-				float dot = fixedShade ? vertex[i].shade : smooth ? lightDot(vertex[i].nx, vertex[i].ny,
-					vertex[i].nz, transform) : faceDot;
+				float dot = fixedShade ? vertex[i].shade : smooth ? flip * lightDot(vertex[i].nx,
+					vertex[i].ny, vertex[i].nz, transform) : faceDot;
 				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
 				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
 				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f ? 255.0f : intensity;
@@ -1247,7 +1274,6 @@ static void drawModel(uint32_t addr) {
 			clip[i].y = (((clip[i].y * 0.5f) + 0.5f) * w.viewportHeight) + w.viewportY;
 			clip[i].z = (((clip[i].z * 0.5f) + 0.5f) * (w.viewportFar - w.viewportNear)) + w.viewportNear;
 		}
-		// (MAME works out a back face, then draws it anyway)
 
 		bool colormod = false;
 		uint32_t texture = 0;
