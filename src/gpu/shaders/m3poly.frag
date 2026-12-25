@@ -13,6 +13,8 @@ layout(location = 6) flat in vec4 vSpot;
 layout(location = 7) flat in vec2 vSpotRange;
 layout(location = 8) flat in uvec3 vSpotBits;  // (z: a w to its distance, a float's bits)
 layout(location = 9) flat in float vLodK;  // the texture's level of detail, as model3real3d.c's lodFor
+layout(location = 10) in float vCosine;  // the highlight's: the sun's cosine, and its brightness
+layout(location = 11) flat in float vShineK;
 layout(location = 0) out vec4 o;
 
 // The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
@@ -172,6 +174,30 @@ uvec4 fogged(uvec4 c) {
 	return (c * j + fc * k) >> 8;
 }
 
+// The highlight at the pixel, 0 to 255 (its shape in the kind's word, from bit 8), as model3real3d.c's
+uint shineAt() {
+	uint shape = vA.y >> 8;
+	if (shape == 0u) {
+		return 0u;
+	}
+	float k = vShineK;
+	if (shape < 5u) {
+		float c = clamp(vCosine, 0.0, 1.0);
+		c *= c;
+		c *= c;
+		c *= c;
+		for (uint i = 1u; i < shape; i++) {
+			c *= c;
+		}
+		k *= c;
+	}
+	return uint(clamp(k, 0.0, 255.0));
+}
+
+uvec4 addShine(uvec4 c) {
+	return uvec4(c.x, min(c.yzw + shineAt(), uvec3(255u)));
+}
+
 vec4 out8(uvec4 argb, float alpha) {
 	argb = fogged(argb);
 	return vec4(vec3(argb.yzw) / 255.0, alpha);
@@ -180,7 +206,7 @@ vec4 out8(uvec4 argb, float alpha) {
 // The pixel lit by in8 and fogged, with its viewport's spotlight as model3real3d.c's spotShaded
 vec4 shade(uvec4 c, int in8, float alpha) {
 	if (vSpotBits.x == 0u) {
-		return out8(scaleImm(c, in8), alpha);
+		return out8(addShine(scaleImm(c, in8)), alpha);
 	}
 	float z = 1.0 / vP.y, d0 = z * uintBitsToFloat(vSpotBits.z);
 	vec2 e2 = (vAt - vSpot.xy) / vSpot.zw;
@@ -204,6 +230,7 @@ vec4 shade(uvec4 c, int in8, float alpha) {
 	} else {
 		o = scaleImm(c, in8);
 	}
+	o = addShine(o);
 	if (!(vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0))) {
 		return vec4(vec3(o.yzw) / 255.0, alpha);
 	}
@@ -222,7 +249,7 @@ void main() {
 	// w times 2^-34: exact, so every w keeps its order, and below the cleared 1.0 as MAME's are below its
 	// cleared 1e10
 	gl_FragDepth = vP.x * exp2(-34.0);
-	uint kind = vA.y;
+	uint kind = vA.y & 255u;
 	int in8 = toInt(vIn);
 	uvec4 color = uvec4(0u, (vA.z >> 16) & 255u, (vA.z >> 8) & 255u, vA.z & 255u);
 	if (kind == SOLID) {
@@ -232,7 +259,7 @@ void main() {
 	if (kind == SOLID_TRANS) {
 		uint t = vA.w;
 		uint trans = ((t << 3) | (t >> 2)) & 255u;
-		o = shade(color, in8, trans == 255u ? 1.0 : float(trans) / 256.0);
+		o = shade(color, in8, trans == 255u ? 1.0 : float(max(trans, shineAt())) / 256.0);
 		return;
 	}
 	uvec4 tx = texFetch();
@@ -250,6 +277,9 @@ void main() {
 		uint fa = ((field(vA.x, OWN_ALPHA, 1u) != 0u ? tx.x : 255u) * vA.w) >> 5;
 		if (fa == 0u) {
 			discard;
+		}
+		if (vA.w < 32u || (field(vA.x, OWN_ALPHA, 1u) != 0u && tx.x < 255u)) {
+			fa = max(fa, shineAt());
 		}
 		o = shade((vA.z & 0xffffffu) != 0xffffffu ? scaleBy(tx, color) : tx, in8, float(fa) / 256.0);
 	}

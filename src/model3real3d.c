@@ -681,7 +681,8 @@ static void multiplyVector(const Matrix m, const float* v, float* p) {
 
 // ---- The walk's state (none of it kept between frames)
 
-// A vertex for clipping (poly.h's frustum_clip_vertex<float, 4>): x, y, z, w, then u, v and intensity.
+// A vertex for clipping (poly.h's frustum_clip_vertex<float, 4>): x, y, z, w, then u, v, intensity and,
+// for a highlight, how squarely it faces the sun (the cosine, -1 to 1).
 struct ClipVertex {
 	float x, y, z, w;
 	float p[4];
@@ -700,6 +701,10 @@ struct Tri {
 	int port;  // its viewport in w.ports (-1: past them)
 	const struct Tex* tex;  // its texture decoded, before the drawing (texturesFor)
 	float lodK;  // its texture's level at a pixel: lodK less the bits of the pixel's 1/w over 2^22 (lodFor)
+	// its highlight (Supermodel's reading; MAME draws none): the shape (0: none, 1 to 4: a smooth polygon's,
+	// its cosine to the 8th, 16th, 32nd or 64th; 5: a flat one's, the same all over) and its brightness
+	int shine;
+	float shineK;
 	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
@@ -1178,7 +1183,8 @@ static void drawModel(uint32_t addr) {
 			vertex[vi].nx = normal[(uint8_t) xw];
 			vertex[vi].ny = normal[(uint8_t) yw];
 			vertex[vi].nz = normal[(uint8_t) zw];
-			vertex[vi].shade = shade[(uint8_t) xw];
+			// (unsigned on a polygon with a highlight: Supermodel's reading)
+			vertex[vi].shade = (header[0] & 0x80) ? (float) (uint8_t) xw / 255.0f : shade[(uint8_t) xw];
 		}
 		memcpy(prev, vertex, sizeof(prev));
 
@@ -1245,6 +1251,27 @@ static void drawModel(uint32_t addr) {
 			lodK = hasLevels(w.r, page, tx, ty, (int) ((header[3] >> 3) & 7), (int) (header[3] & 7)) ?
 				lodFor(header[5], face, vertex, n, transform) : -1e30f;
 		}
+		// its highlight, on a lit polygon: a smooth one's is the sun's cosine at the pixel to a power, a flat
+		// one's how nearly the sun's reflection in it comes straight back along the view (z, without a power)
+		int shine = 0;
+		float shineK = 0.0f;
+		if ((header[0] & 0x80) && (header[0] >> 26) && !(header[6] & 0x10000) && w.lightIntensity > 0.0f) {
+			static float const mult[4] = {1.6f, 1.6f, 2.4f, 3.2f};
+			int const power = (int) ((header[6] >> 5) & 3);
+			shineK = (float) (header[0] >> 26) / 63.0f * w.lightIntensity * 255.0f;
+			if (smooth) {
+				shine = 1 + power;
+				shineK *= mult[power];
+			} else {
+				float nz = 0.0f;
+				for (int j = 0; j < 3; j++) {
+					nz += face[j] * transform[j][2];
+				}
+				float const back = w.light[2] - (2.0f * lightDot(face[0], face[1], face[2], transform) * nz);
+				shine = back > 0.0f ? 5 : 0;
+				shineK *= back < 1.0f ? back : 1.0f;
+			}
+		}
 		for (int i = 0; i < n; i++) {
 			clip[i].p[0] = vertex[i].u * uvScale * 256.0f;  // (8 bits below the texel for the filter)
 			clip[i].p[1] = vertex[i].v * uvScale * 256.0f;
@@ -1253,6 +1280,7 @@ static void drawModel(uint32_t addr) {
 			if ((header[6] & 0x10000) == 0) {
 				float dot = fixedShade ? vertex[i].shade : smooth ? flip * lightDot(vertex[i].nx,
 					vertex[i].ny, vertex[i].nz, transform) : faceDot;
+				clip[i].p[3] = shine ? dot : 0.0f;
 				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
 				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
 				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f ? 255.0f : intensity;
@@ -1310,6 +1338,8 @@ static void drawModel(uint32_t addr) {
 			t->v[2] = clip[i];
 			t->texture = texture;
 			t->lodK = lodK;
+			t->shine = shine;
+			t->shineK = shineK;
 			t->transparency = transparency;
 			t->color = color;
 			t->fogStart = w.fogStart;
@@ -1609,6 +1639,8 @@ struct TriData {
 	uint32_t fogRB, fogG;  // the fog color's red and blue, and its green
 	const struct Port* spot;  // its viewport's spotlight (NULL: none)
 	float lodK;  // its texture's level of detail (struct Tri's)
+	int shine;  // its highlight: struct Tri's, and the cosine across the picture, from its corners
+	float shineK, shine0, shineX, shineY;
 };
 
 // The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
@@ -1626,6 +1658,42 @@ static inline uint32_t fogged(uint32_t c, const struct TriData* td, float ooz) {
 	uint32_t const rb = ((((c & 0xff00ff) * j) + td->fogRB * k) >> 8) & 0xff00ff;
 	uint32_t const g = ((((c & 0xff00) * j) + td->fogG * k) >> 8) & 0xff00;
 	return rb | g;
+}
+
+// The highlight at a pixel, 0 to 255: added to each channel after the light, and the least alpha of a
+// translucent pixel (Supermodel's reading: a reflection on glass is as solid as it is bright).
+static uint32_t shineAt(const struct TriData* td, int x, int y) {
+	float k = td->shineK;
+	if (td->shine < 5) {
+		float c = td->shine0 + (((float) x + 0.5f) * td->shineX) + (((float) y + 0.5f) * td->shineY);
+		c = c > 0.0f ? (c < 1.0f ? c : 1.0f) : 0.0f;
+		c *= c;
+		c *= c;
+		c *= c;
+		for (int i = 1; i < td->shine; i++) {
+			c *= c;
+		}
+		k *= c;
+	}
+	return k < 255.0f ? (uint32_t) k : 255;
+}
+
+static inline uint32_t addShine(uint32_t c, uint32_t k) {
+	uint32_t o = c & 0xff000000;
+	for (int s = 0; s < 24; s += 8) {
+		uint32_t const ch = ((c >> s) & 0xff) + k;
+		o |= (ch < 255 ? ch : 255) << s;
+	}
+	return o;
+}
+
+// A translucent pixel's alpha with its highlight's
+static inline uint32_t shineAlpha(const struct TriData* td, uint32_t alpha, int x, int y) {
+	if (__builtin_expect(td->shine, 0)) {
+		uint32_t const k = shineAt(td, x, y);
+		return k > alpha ? k : alpha;
+	}
+	return alpha;
 }
 
 // A pixel lit with its viewport's spotlight, as Supermodel has it: the ellipse's strength at the pixel
@@ -1660,6 +1728,9 @@ static uint32_t spotShaded(uint32_t c, const struct TriData* td, float in, int x
 	} else {
 		o = scaleImm(c, toInt(in));
 	}
+	if (td->shine) {
+		o = addShine(o, shineAt(td, x, y));
+	}
 	if (!td->fog) {
 		return o;
 	}
@@ -1682,7 +1753,11 @@ static inline uint32_t shaded(uint32_t c, const struct TriData* td, float in, in
 	if (__builtin_expect(td->spot != NULL, 0)) {
 		return spotShaded(c, td, in, x, y, ooz);
 	}
-	return fogged(scaleImm(c, toInt(in)), td, ooz);
+	c = scaleImm(c, toInt(in));
+	if (__builtin_expect(td->shine, 0)) {
+		c = addShine(c, shineAt(td, x, y));
+	}
+	return fogged(c, td, ooz);
 }
 
 // Whether any of the triangle's pixels takes some fog. Fog grows with w (the density is its
@@ -1857,7 +1932,7 @@ static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, 
 		if (z <= zrow[x]) {
 			uint32_t c = shaded(td->color, td, in, x, y, ooz) | 0xff000000;
 			if (trans != 0xff) {
-				c = blend(c, row[x], (uint8_t) trans);  // (and the pixel's cover, in the top byte)
+				c = blend(c, row[x], (uint8_t) shineAlpha(td, (uint32_t) trans, x, y));  // (and the pixel's cover, in the top byte)
 			}
 			row[x] = c;
 		}
@@ -1909,7 +1984,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				uint32_t const fa = (ta * (uint32_t) td->transparency) >> 5;
 				if (fa != 0) {
 					uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
-					row[x] = blend(c | 0xff000000, row[x], (uint8_t) fa);
+					row[x] = blend(c | 0xff000000, row[x], (uint8_t) (td->transparency < 32 || ta < 0xff ? shineAlpha(td, fa, x, y) : fa));
 				}
 				break;
 			}
@@ -1989,12 +2064,22 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 	}
 	const struct Port* const port = tri->port >= 0 && w.ports[tri->port].spot ? &w.ports[tri->port] : NULL;
 	bool const fog = anyFog(tri);
-	struct TriData const d = {texture, tri->color, tri->param, tri->transparency, fog,
+	struct TriData d = {texture, tri->color, tri->param, tri->transparency, fog,
 		tri->fogStart, tri->fogDensity, tri->fogI * 256.0f, tri->fogColor & 0xff00ff,
 		tri->fogColor & 0xff00,
 		// (the spotlight's light only on a lit polygon, its fog only with fog)
 		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL,
-		tri->lodK};
+		tri->lodK, tri->shine, tri->shineK, 0.0f, 0.0f, 0.0f};
+	if (tri->shine && tri->shine < 5) {
+		const struct ClipVertex *const a = &tri->v[0], *const b = &tri->v[1], *const c = &tri->v[2];
+		float const bx = b->x - a->x, by = b->y - a->y, cx = c->x - a->x, cy = c->y - a->y;
+		float const det = (bx * cy) - (cx * by), bk = b->p[3] - a->p[3], ck = c->p[3] - a->p[3];
+		if (fabsf(det) >= 0.00001f) {
+			d.shineX = ((bk * cy) - (ck * by)) / det;
+			d.shineY = ((ck * bx) - (bk * cx)) / det;
+		}
+		d.shine0 = a->p[3] - (a->x * d.shineX) - (a->y * d.shineY);
+	}
 	if (tri->param & TP_TEXTURE) {
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
@@ -2060,8 +2145,8 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 	for (int i = 0; i < 3; i++) {
 		const struct ClipVertex* const v = &tri->v[i];
 		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
-		*c = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2],
-			{tex, kind, tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
+		*c = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
+			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE, tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
 			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK};
 		if (spot) {
 			c->spotX = p->spotX, c->spotY = p->spotY, c->spotW = p->spotW, c->spotH = p->spotH;

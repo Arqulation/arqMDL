@@ -5,7 +5,7 @@
 // renderer carries them.
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec4 aP;
-layout(location = 2) in float aIn;
+layout(location = 2) in vec3 aIn;  // (and the highlight's cosine and brightness)
 layout(location = 3) in uvec4 aA;
 layout(location = 4) in vec3 aFog;
 layout(location = 5) in uvec4 aFogColor;  // (and the spotlight's bits and fog color)
@@ -21,6 +21,8 @@ layout(location = 6) flat out vec4 vSpot;
 layout(location = 7) flat out vec2 vSpotRange;
 layout(location = 8) flat out uvec3 vSpotBits;
 layout(location = 9) flat out float vLodK;
+layout(location = 10) out float vCosine;
+layout(location = 11) flat out float vShineK;
 
 layout(push_constant) uniform Constants {
 	vec4 screen;
@@ -29,7 +31,7 @@ layout(push_constant) uniform Constants {
 void main() {
 	gl_Position = vec4(aPos * c.screen.xy - 1.0, 0.5, 1.0);
 	vP = aP;
-	vIn = aIn;
+	vIn = aIn.x;
 	vA = aA;
 	vFog = aFog;
 	vFogColor = aFogColor.x;
@@ -37,5 +39,7 @@ void main() {
 	vSpot = aSpot;
 	vSpotRange = aSpotRange.xy;
 	vLodK = aSpotRange.z;
+	vCosine = aIn.y;
+	vShineK = aIn.z;
 	vSpotBits = aFogColor.yzw;
 }

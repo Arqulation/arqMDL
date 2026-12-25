@@ -139,7 +139,7 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 			.attributes = {
 				{ GFX_FLOAT2, 0, offsetof(struct Model3Corner, x) },
 				{ GFX_FLOAT4, 1, offsetof(struct Model3Corner, w) },
-				{ GFX_FLOAT, 2, offsetof(struct Model3Corner, in) },
+				{ GFX_FLOAT3, 2, offsetof(struct Model3Corner, in) },  // (and the highlight's cosine and brightness)
 				{ GFX_UINT4, 3, offsetof(struct Model3Corner, a) },
 				{ GFX_FLOAT3, 4, offsetof(struct Model3Corner, fogStart) },
 				{ GFX_UINT4, 5, offsetof(struct Model3Corner, fogColor) },  // (and the spotlight's bits and fog color)

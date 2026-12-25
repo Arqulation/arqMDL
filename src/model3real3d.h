@@ -51,6 +51,7 @@ extern uint64_t model3Real3dTriangles;
 // color (0xRRGGBB), a[3] its transparency (0-32).
 struct Model3Corner {
 	float x, y, w, ooz, uoz, voz, in;
+	float cosine, shineK;  // its highlight: how squarely the corner faces the sun, and its brightness (0 to 255)
 	uint32_t a[4];
 	float fogStart, fogDensity, fogI;  // the triangle's fog, as model3real3d.c's spans take it
 	uint32_t fogColor;
@@ -73,7 +74,8 @@ enum {
 	M3_TEX_ALPHA = 23,   // its texture's own alpha used (a translucency mode bit, or contour)
 };
 // MAME's spans: solid, solid_trans, tex, tex_colormod, tex_contour, tex_alpha
-enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIND_CONTOUR, M3_KIND_TEX_ALPHA };
+enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIND_CONTOUR, M3_KIND_TEX_ALPHA,
+	M3_KIND_SHINE = 8 };  // (from this bit: its highlight's shape, model3real3d.c's struct Tri)
 // A field as the GPU draws it: the tile layers under the 3D (back) and over it (front, 0xff000000 where
 // none is drawn), both XRGB8888; the 3D's triangles (corners, three a triangle), by priority: priority
 // p's from start[p] to start[p + 1], with a cleared depth buffer, those that write depth first, in
