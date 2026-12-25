@@ -2246,17 +2246,20 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, const struct Rows* rows
 
 static struct Model3Scene* scene;
 static bool listNew, anyList;  // a display list made since the last field, and since power-on
+// The last display list as the GPU will have it (only the 3D's part and the texture RAM), until the field that
+// shows it: one that ends in the vertical blank, after its field was taken, is the next field's.
+static struct Model3Scene next;
 
 static void addCorners(const struct Tri* tri) {
 	bool const alpha = tri->clear;
-	if (scene->cornerCount + 3 > scene->cornerSpace) {
-		uint32_t const space = scene->cornerSpace ? scene->cornerSpace * 2 : 3 * 4096;
-		struct Model3Corner* const more = realloc(scene->corners, sizeof(*more) * space);
+	if (next.cornerCount + 3 > next.cornerSpace) {
+		uint32_t const space = next.cornerSpace ? next.cornerSpace * 2 : 3 * 4096;
+		struct Model3Corner* const more = realloc(next.corners, sizeof(*more) * space);
 		if (!more) {
 			return;
 		}
-		scene->corners = more;
-		scene->cornerSpace = space;
+		next.corners = more;
+		next.cornerSpace = space;
 	}
 	uint32_t kind;
 	if (tri->param & TP_TEXTURE) {
@@ -2281,7 +2284,7 @@ static void addCorners(const struct Tri* tri) {
 	}
 	for (int i = 0; i < 3; i++) {
 		const struct ClipVertex* const v = &tri->v[i];
-		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
+		struct Model3Corner* const c = &next.corners[next.cornerCount++];
 		*c = (struct Model3Corner) {v->x, v->y, v->w * tri->depth, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
 			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE | tri->micro << M3_KIND_MICRO |
 				(uint32_t) tri->half << M3_KIND_HALF | ((tri->param & TP_ALPHA_TEST) ? 1u << M3_KIND_CUT : 0) |
@@ -2301,18 +2304,18 @@ static void toScene(const struct M3Real3D* r) {
 	for (uint64_t dirty = texDirty; dirty; dirty &= dirty - 1) {
 		int const i = __builtin_ctzll(dirty), page = i >> 5, band = i & 31;
 		size_t const at = (size_t) band * 32 * 2048;
-		memcpy(scene->texture[page] + at, r->texture[page] + at, sizeof(uint16_t) * 32 * 2048);
+		memcpy(next.texture[page] + at, r->texture[page] + at, sizeof(uint16_t) * 32 * 2048);
 	}
-	scene->textureDirty |= texDirty;
+	next.textureDirty |= texDirty;
 	texDirty = 0;
-	scene->cornerCount = 0;
+	next.cornerCount = 0;
 	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
-		scene->start[pri] = scene->cornerCount;
+		next.start[pri] = next.cornerCount;
 		for (int t = w.triIndex[pri]; t < w.triIndex[pri + 1]; t++) {
 			addCorners(&tris[t]);
 		}
 	}
-	scene->start[MODEL3_PASSES] = scene->cornerCount;
+	next.start[MODEL3_PASSES] = next.cornerCount;
 	listNew = anyList = true;
 }
 
@@ -2330,6 +2333,22 @@ void model3Real3dScene(struct Model3Scene* s) {
 
 void model3Real3dField(struct Model3Scene* s) {
 	s->polys = listNew ? M3_POLYS_NEW : anyList ? M3_POLYS_AGAIN : M3_POLYS_NONE;
+	if (listNew) {
+		struct Model3Corner* const corners = s->corners;
+		uint32_t const space = s->cornerSpace;
+		s->corners = next.corners, s->cornerSpace = next.cornerSpace, s->cornerCount = next.cornerCount;
+		next.corners = corners, next.cornerSpace = space, next.cornerCount = 0;
+		memcpy(s->start, next.start, sizeof(s->start));
+		s->fill = next.fill;
+		s->fillX = next.fillX, s->fillY = next.fillY, s->fillW = next.fillW, s->fillH = next.fillH;
+		for (uint64_t bands = next.textureDirty; bands; bands &= bands - 1) {
+			int const i = __builtin_ctzll(bands), page = i >> 5, band = i & 31;
+			size_t const at = (size_t) band * 32 * 2048;
+			memcpy(s->texture[page] + at, next.texture[page] + at, sizeof(uint16_t) * 32 * 2048);
+		}
+		s->textureDirty |= next.textureDirty;
+		next.textureDirty = 0;
+	}
 	listNew = false;
 }
 
@@ -2679,8 +2698,8 @@ static void traverse(struct M3Real3D* r) {
 	int rect[4] = {0, 0, 0, 0};
 	uint32_t const layer = fillFor(rect);
 	if (scene) {
-		scene->fill = layer;
-		scene->fillX = rect[0], scene->fillY = rect[1], scene->fillW = rect[2], scene->fillH = rect[3];
+		next.fill = layer;
+		next.fillX = rect[0], next.fillY = rect[1], next.fillW = rect[2], next.fillH = rect[3];
 		toScene(r);
 		return;
 	}
