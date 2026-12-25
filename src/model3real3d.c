@@ -47,6 +47,7 @@ enum {
 	TP_ALPHA_TEST = 0x10,
 	TP_COLOR_MOD = 0x20,
 	TP_LIT = 0x40,  // lit (not luminous): the viewport's spotlight adds to its light
+	TP_CLAMP_U = 0x100, TP_CLAMP_V = 0x200,  // its texture's last texel doesn't blend into its first (header word 3, bits 7 and 6 clear)
 	TP_TEX_ALPHA = 0x80,  // its texture's own alpha used: a translucency mode bit (header word 6, bits 0-2)
 };
 
@@ -705,6 +706,11 @@ struct Tri {
 	// its cosine to the 8th, 16th, 32nd or 64th; 5: a flat one's, the same all over) and its brightness
 	int shine;
 	float shineK;
+	// its detail texture, up close (Supermodel's reading; MAME draws none): 0 for none, else 8 plus header
+	// word 2's bits 5-7, which of the other sheet's eight, and bits 2-3 over 16; its level as lodK; decoded
+	uint32_t micro;
+	float microK;
+	const struct Tex* microTex;
 	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
@@ -1243,13 +1249,18 @@ static void drawModel(uint32_t addr) {
 		// a polygon lit by its own normal: the same at every vertex
 		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
 			flip * lightDot(face[0], face[1], face[2], transform);
-		float lodK = 0.0f;
+		float lodK = 0.0f, microK = 0.0f;
+		uint32_t micro = 0;
 		if (header[6] & 0x400) {
 			int const tx = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
 			int const ty = (int) ((header[5] & 0x1f) + w.texOffY) & 31;
 			bool const page = ((header[4] & 0x40) != 0) != (w.texPage != 0);
 			lodK = hasLevels(w.r, page, tx, ty, (int) ((header[3] >> 3) & 7), (int) (header[3] & 7)) ?
 				lodFor(header[5], face, vertex, n, transform) : -1e30f;
+			if (header[2] & 0x10) {
+				micro = 8 | ((header[2] >> 5) & 7) | (((header[2] >> 2) & 3) << 4);
+				microK = lodK > -1e30f ? lodK : lodFor(header[5], face, vertex, n, transform);
+			}
 		}
 		// its highlight, on a lit polygon: a smooth one's is the sun's cosine at the pixel to a power, a flat
 		// one's how nearly the sun's reflection in it comes straight back along the view (z, without a power)
@@ -1338,6 +1349,8 @@ static void drawModel(uint32_t addr) {
 			t->v[2] = clip[i];
 			t->texture = texture;
 			t->lodK = lodK;
+			t->micro = micro;
+			t->microK = microK;
 			t->shine = shine;
 			t->shineK = shineK;
 			t->transparency = transparency;
@@ -1350,6 +1363,7 @@ static void drawModel(uint32_t addr) {
 			t->param = ((header[6] & 0x10000) ? 0 : TP_LIT) | ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
 				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
 				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0) |
+				((header[3] & 0x80) ? 0 : TP_CLAMP_U) | ((header[3] & 0x40) ? 0 : TP_CLAMP_V) |
 				((header[6] & 0x7) ? TP_TEX_ALPHA : 0);
 		}
 	}
@@ -1643,6 +1657,9 @@ struct TriData {
 	float lodK;  // its texture's level of detail (struct Tri's)
 	int shine;  // its highlight: struct Tri's, and the cosine across the picture, from its corners
 	float shineK, shine0, shineX, shineY;
+	const struct Tex* micro;  // its detail texture (NULL: none), its scale and blend as shifts, and its level
+	int microShift, microMin;
+	float microK;
 };
 
 // The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
@@ -1859,13 +1876,17 @@ static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const str
 
 // TEX_FETCH_BILINEAR: the texel at (u, v) in 256ths, perspective-corrected.
 // Level k's texel at u, v (8 bits below level 0's texel), bilinear from its four
-static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t v, uint32_t umask, uint32_t vmask) {
+static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t v, uint32_t umask, uint32_t vmask,
+		uint32_t param) {
 	u >>= k;
 	v >>= k;
 	umask >>= k;
 	vmask >>= k;
 	uint32_t const u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
-	uint32_t const u2 = (u1 + 1) & umask, v2 = (v1 + 1) & vmask;
+	uint32_t u2 = (u1 + 1) & umask, v2 = (v1 + 1) & vmask;
+	// (a texture that doesn't wrap smoothly: its last texel is not blended with its first)
+	u2 = u2 == 0 && (param & TP_CLAMP_U) ? u1 : u2;
+	v2 = v2 == 0 && (param & TP_CLAMP_V) ? v1 : v2;
 	return bilinear(fetchLevel(t, k, u1, v1), fetchLevel(t, k, u2, v1), fetchLevel(t, k, u1, v2),
 		fetchLevel(t, k, u2, v2), (uint8_t) u, (uint8_t) v);
 }
@@ -1876,7 +1897,7 @@ static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t
 // which saves the second level's texels at half the pixels and looks the same. (Kept out of the spans,
 // which stay as small as they were for the texels up close.)
 static __attribute__((noinline)) uint32_t texMip(const struct Tex* t, uint32_t u, uint32_t v, uint32_t umask,
-		uint32_t vmask, float lod) {
+		uint32_t vmask, float lod, uint32_t param) {
 	int k = t->decoded;
 	int g = 0;
 	if (lod < (float) k) {
@@ -1887,27 +1908,43 @@ static __attribute__((noinline)) uint32_t texMip(const struct Tex* t, uint32_t u
 			g = 0;
 		}
 	}
-	uint32_t const a = texLevel(t, k, u, v, umask, vmask);
+	uint32_t const a = texLevel(t, k, u, v, umask, vmask, param);
 	if (g <= 0) {
 		return a;
 	}
-	uint32_t const f = (uint32_t) g, b = texLevel(t, k + 1, u, v, umask, vmask);
+	uint32_t const f = (uint32_t) g, b = texLevel(t, k + 1, u, v, umask, vmask, param);
 	return (((((a & 0xff00ff) * (256 - f)) + ((b & 0xff00ff) * f)) >> 8) & 0xff00ff) |
 		(((((a >> 8) & 0xff00ff) * (256 - f)) + (((b >> 8) & 0xff00ff) * f)) & 0xff00ff00);
 }
 
+// The texel c with its polygon's detail texture (128 by 128, repeating 2, 4, 16 or 256 times as fast as
+// the texture's own texels), blended in as the level of detail goes below 0, up to a half.
+static __attribute__((noinline)) uint32_t texMicro(uint32_t c, const struct TriData* td, uint32_t u, uint32_t v,
+		uint32_t bits) {
+	float const f = ((float) bits * (1.0f / 4194304.0f)) - td->microK;  // (the level, below 0)
+	if (!(f > 0.0f)) {
+		return c;
+	}
+	float const g = f * 128.0f / (float) (1 << td->microMin);
+	uint32_t const k = g < 128.0f ? (uint32_t) g : 128;  // (in 256ths)
+	uint32_t const b = texLevel(td->micro, 0, u << td->microShift, v << td->microShift, 127, 127, 0);
+	return (((((c & 0xff00ff) * (256 - k)) + ((b & 0xff00ff) * k)) >> 8) & 0xff00ff) |
+		(((((c >> 8) & 0xff00ff) * (256 - k)) + (((b >> 8) & 0xff00ff) * k)) & 0xff00ff00);
+}
+
 // The texel at the pixel: from the texture itself up close (a level of detail of 0 or less), else texMip
 static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float voz, uint32_t umask, uint32_t vmask,
-		float lodK) {
+		const struct TriData* td) {
 	float const intz = 1.0f / ooz;
 	uint32_t const u = toU32(uoz * intz), v = toU32(voz * intz);
 	uint32_t bits;
 	memcpy(&bits, &ooz, sizeof(bits));
-	float const lod = lodK - ((float) bits * (1.0f / 4194304.0f));
+	float const lod = td->lodK - ((float) bits * (1.0f / 4194304.0f));
 	if (!(lod > 0.0f)) {
-		return texLevel(t, 0, u, v, umask, vmask);
+		uint32_t const c = texLevel(t, 0, u, v, umask, vmask, td->param);
+		return __builtin_expect(td->micro != NULL, 0) ? texMicro(c, td, u, v, bits) : c;
 	}
-	return texMip(t, u, v, umask, vmask, lod);
+	return texMip(t, u, v, umask, vmask, lod, td->param);
 }
 
 static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
@@ -1957,7 +1994,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	uint32_t const vmask = (((td->param & TP_MIRROR_V) ? 64u : 32u) << t->height) - 1;
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask, td->lodK);
+			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask, td);
 			switch (kind) {
 			case TEX_PLAIN:
 				row[x] = 0xff000000 | (shaded(tx, td, in, x, y, ooz) & 0xffffff);
@@ -2033,7 +2070,7 @@ static void texturesFor(struct Tri* t, int count) {
 		}
 		t->top = roundCoordinate(v1->y);
 		t->bottom = roundCoordinate(v3->y);
-		t->tex = NULL;
+		t->tex = t->microTex = NULL;
 		if (t->param & TP_TEXTURE) {
 			uint32_t const x = t->texture;
 			// the levels its pixels reach (one past the deepest, at its corners' smallest 1/w: a pixel's
@@ -2053,6 +2090,12 @@ static void texturesFor(struct Tri* t, int count) {
 			if (!t->tex) {
 				continue;
 			}
+			if (t->micro) {
+				// (one of eight in the top left of the other sheet, in the texture's own format)
+				uint32_t const id = t->micro & 7;
+				t->microTex = getTexture(w.r, ((x >> M3_TEX_PAGE) & 1) ^ 1, (id & 2) * 2, ((id & 1) * 4) + ((id & 4) * 2), 2, 2,
+					(int) (((x >> M3_TEX_FORMAT) & 7) + ((x >> M3_TEX_CONTOUR) & 1) * 7), 0);
+			}
 		}
 		model3Real3dTriangles++;
 	}
@@ -2071,7 +2114,8 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 		tri->fogColor & 0xff00,
 		// (the spotlight's light only on a lit polygon, its fog only with fog)
 		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL,
-		tri->lodK, tri->shine, tri->shineK, 0.0f, 0.0f, 0.0f};
+		tri->lodK, tri->shine, tri->shineK, 0.0f, 0.0f, 0.0f, tri->microTex,
+		1 << ((tri->micro >> 4) & 3), (int) ((tri->micro >> 4) & 3), tri->microK};
 	if (tri->shine && tri->shine < 5) {
 		const struct ClipVertex *const a = &tri->v[0], *const b = &tri->v[1], *const c = &tri->v[2];
 		float const bx = b->x - a->x, by = b->y - a->y, cx = c->x - a->x, cy = c->y - a->y;
@@ -2148,8 +2192,10 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 		const struct ClipVertex* const v = &tri->v[i];
 		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
 		*c = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
-			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE, tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
-			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK};
+			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE | tri->micro << M3_KIND_MICRO |
+				((tri->param & TP_CLAMP_U) ? 1u << M3_KIND_CLAMP_U : 0) | ((tri->param & TP_CLAMP_V) ? 1u << M3_KIND_CLAMP_V : 0),
+				 tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
+			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK, tri->microK};
 		if (spot) {
 			c->spotX = p->spotX, c->spotY = p->spotY, c->spotW = p->spotW, c->spotH = p->spotH;
 			c->spotStart = p->spotStart, c->spotExtent = p->spotExtent, c->spotFog = p->spotFog;

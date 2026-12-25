@@ -15,6 +15,7 @@ layout(location = 8) flat in uvec3 vSpotBits;  // (z: a w to its distance, a flo
 layout(location = 9) flat in float vLodK;  // the texture's level of detail, as model3real3d.c's lodFor
 layout(location = 10) in float vCosine;  // the highlight's: the sun's cosine, and its brightness
 layout(location = 11) flat in float vShineK;
+layout(location = 12) flat in float vMicroK;  // the detail texture's level, likewise
 layout(location = 0) out vec4 o;
 
 // The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
@@ -120,11 +121,41 @@ uvec4 texLevel(uint k, uint u, uint v) {
 	uint vmask = (((field(vA.x, MIRROR_V, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_HEIGHT, 3u)) - 1u) >> k;
 	uint u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
 	uint u2 = (u1 + 1u) & umask, v2 = (v1 + 1u) & vmask;
+	if (u2 == 0u && field(vA.y, 17u, 1u) != 0u) {
+		u2 = u1;  // (its last texel not blended with its first)
+	}
+	if (v2 == 0u && field(vA.y, 18u, 1u) != 0u) {
+		v2 = v1;
+	}
 	if (k == 0u) {
 		return bilinear(fetch(u1, v1), fetch(u2, v1), fetch(u1, v2), fetch(u2, v2), u & 255u, v & 255u);
 	}
 	return bilinear(fetchLevel(k, u1, v1), fetchLevel(k, u2, v1), fetchLevel(k, u1, v2), fetchLevel(k, u2, v2),
 		u & 255u, v & 255u);
+}
+
+// The texel with its detail texture, as model3real3d.c's texMicro
+uvec4 microTexel(uint u, uint v) {
+	uint id = field(vA.y, 11u, 3u);
+	uint x = (id & 2u) * 64u + (u & 127u), y = (id & 1u) * 128u + (id & 4u) * 64u + (v & 127u);
+	uint t = texelFetch(sheets, ivec2(int(x), int(y + (1u - field(vA.x, TEX_PAGE, 1u)) * 1024u)), 0).r;
+	return texel(t, field(vA.x, TEX_FORMAT, 3u) + field(vA.x, 24u, 1u) * 7u);
+}
+
+uvec4 micro(uvec4 c, uint u, uint v) {
+	uint least = field(vA.y, 15u, 2u);
+	float f = (float(floatBitsToUint(vP.y)) * (1.0 / 4194304.0)) - vMicroK;
+	if (field(vA.y, 14u, 1u) == 0u || !(f > 0.0)) {
+		return c;
+	}
+	uint k = uint(min(f * 128.0 / float(1u << least), 128.0));
+	uint s = 1u << least;  // (1, 2, 4 or 8 bits: 2, 4, 16 or 256 times)
+	u <<= s;
+	v <<= s;
+	uint u1 = u >> 8, v1 = v >> 8;
+	uvec4 b = bilinear(microTexel(u1, v1), microTexel(u1 + 1u, v1), microTexel(u1, v1 + 1u), microTexel(u1 + 1u, v1 + 1u),
+		u & 255u, v & 255u);
+	return (c * (256u - k) + b * k) >> 8;
 }
 
 // The texel at the pixel, as model3real3d.c's texFetch: the texture itself up close, else from two levels
@@ -134,7 +165,7 @@ uvec4 texFetch() {
 	float lod = vLodK - (float(floatBitsToUint(vP.y)) * (1.0 / 4194304.0));
 	uint levels = min(field(vA.x, TEX_WIDTH, 3u), field(vA.x, TEX_HEIGHT, 3u)) + 4u;
 	if (!(lod > 0.0)) {
-		return texLevel(0u, u, v);
+		return micro(texLevel(0u, u, v), u, v);
 	}
 	if (lod >= float(levels)) {
 		return texLevel(levels, u, v);
@@ -176,7 +207,7 @@ uvec4 fogged(uvec4 c) {
 
 // The highlight at the pixel, 0 to 255 (its shape in the kind's word, from bit 8), as model3real3d.c's
 uint shineAt() {
-	uint shape = vA.y >> 8;
+	uint shape = field(vA.y, 8u, 3u);
 	if (shape == 0u) {
 		return 0u;
 	}

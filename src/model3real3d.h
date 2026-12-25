@@ -61,6 +61,7 @@ struct Model3Corner {
 	uint32_t spot, spotFog, zPerW;  // (zPerW: a w to its distance, a float's bits)
 	float spotX, spotY, spotW, spotH, spotStart, spotExtent;
 	float lodK;  // the triangle's texture's level of detail, as model3real3d.c's spans take it
+	float microK;  // and its detail texture's
 };
 enum {
 	M3_TEX_X = 0,        // 6 bits: the texture's x in the sheet, in 32 texels
@@ -75,7 +76,9 @@ enum {
 };
 // MAME's spans: solid, solid_trans, tex, tex_colormod, tex_contour, tex_alpha
 enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIND_CONTOUR, M3_KIND_TEX_ALPHA,
-	M3_KIND_SHINE = 8 };  // (from this bit: its highlight's shape, model3real3d.c's struct Tri)
+	// and from these bits: its highlight's shape (3 bits), its detail texture (6 bits; both struct Tri's in
+	// model3real3d.c) and a texture that doesn't blend across its edges
+	M3_KIND_SHINE = 8, M3_KIND_MICRO = 11, M3_KIND_CLAMP_U = 17, M3_KIND_CLAMP_V = 18 };
 // A field as the GPU draws it: the tile layers under the 3D (back) and over it (front, 0xff000000 where
 // none is drawn), both XRGB8888; the 3D's triangles (corners, three a triangle), by priority: priority
 // p's from start[p] to start[p + 1], with a cleared depth buffer, those that write depth first, in
