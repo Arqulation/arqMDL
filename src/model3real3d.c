@@ -578,8 +578,13 @@ static uint32_t texel(uint32_t t, int format) {
 	case 2: return argb(pal4(t), pal4(t >> 4), pal4(t >> 4), pal4(t >> 4));         // L4A4, low byte (MAME: A4L4?)
 	case 3: return argb(pal4(t >> 12), pal4(t >> 8), pal4(t >> 8), pal4(t >> 8));   // A4L4, high byte
 	case 4: return argb(pal4(t >> 8), pal4(t >> 12), pal4(t >> 12), pal4(t >> 12)); // L4A4, high byte
-	case 5: return argb(0xff, t & 0xff, t & 0xff, t & 0xff);                         // L8, low byte
-	case 6: return argb(0xff, t >> 8, t >> 8, t >> 8);                               // L8, high byte
+	case 5: return argb((t & 0xff) != 0xff ? 0xff : 0, t & 0xff, t & 0xff, t & 0xff);  // L8, low byte: white is clear
+	case 6: return argb((t >> 8) != 0xff ? 0xff : 0, t >> 8, t >> 8, t >> 8);          // L8, high byte
+	// 1 to 4 on a cut out polygon (contour): the grey nibble alone, with white clear (Supermodel's reading)
+	case 8: return argb((t & 15) != 15 ? 0xff : 0, pal4(t), pal4(t), pal4(t));
+	case 9: return argb((t >> 4 & 15) != 15 ? 0xff : 0, pal4(t >> 4), pal4(t >> 4), pal4(t >> 4));
+	case 10: return argb((t >> 8 & 15) != 15 ? 0xff : 0, pal4(t >> 8), pal4(t >> 8), pal4(t >> 8));
+	case 11: return argb((t >> 12) != 15 ? 0xff : 0, pal4(t >> 12), pal4(t >> 12), pal4(t >> 12));
 	default: return argb(pal4(t), pal4(t >> 12), pal4(t >> 8), pal4(t >> 4));       // 4-4-4-4
 	}
 }
@@ -1261,7 +1266,8 @@ static void drawModel(uint32_t addr) {
 			}
 			// (decoded as it is drawn, after this display list's uploads, as MAME's are before its walk)
 			texture = (uint32_t) texX << M3_TEX_X | (uint32_t) texY << M3_TEX_Y | (uint32_t) texW << M3_TEX_WIDTH |
-				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | (texPage ? 1u << M3_TEX_PAGE : 0);
+				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | (texPage ? 1u << M3_TEX_PAGE : 0) |
+				((header[6] & 0x80000000) && format >= 1 && format <= 4 ? 1u << M3_TEX_CONTOUR : 0);
 		}
 		for (int i = 2; i < n; i++) {
 			// translucent, or any transparency: drawn after, back to front. A texture's own alpha is used
@@ -1939,7 +1945,8 @@ static void texturesFor(struct Tri* t, int count) {
 			float const lod = t->lodK - ((float) bits * (1.0f / 4194304.0f));
 			int const k = lod > 0.0f ? (lod < 16.0f ? (int) lod + 2 : 16) : 0;
 			t->tex = getTexture(w.r, (x >> M3_TEX_PAGE) & 1, (x >> M3_TEX_X) & 63, (x >> M3_TEX_Y) & 31,
-				(x >> M3_TEX_WIDTH) & 7, (x >> M3_TEX_HEIGHT) & 7, (x >> M3_TEX_FORMAT) & 7, k);
+				(x >> M3_TEX_WIDTH) & 7, (x >> M3_TEX_HEIGHT) & 7,
+				(int) (((x >> M3_TEX_FORMAT) & 7) + ((x >> M3_TEX_CONTOUR) & 1) * 7), k);
 			if (!t->tex) {
 				continue;
 			}

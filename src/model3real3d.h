@@ -69,6 +69,7 @@ enum {
 	M3_TEX_FORMAT = 17,  // 3 bits
 	M3_TEX_PAGE = 20,
 	M3_TEX_MIRROR_U = 21, M3_TEX_MIRROR_V = 22,
+	M3_TEX_CONTOUR = 24,  // cut out (contour): a grey format has no alpha then, its white is clear
 	M3_TEX_ALPHA = 23,   // its texture's own alpha used (a translucency mode bit, or contour)
 };
 // MAME's spans: solid, solid_trans, tex, tex_colormod, tex_contour, tex_alpha

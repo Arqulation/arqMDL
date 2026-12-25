@@ -58,8 +58,12 @@ uvec4 texel(uint t, uint format) {
 	if (format == 2u) return uvec4(pal4(t), uvec3(pal4(t >> 4)));
 	if (format == 3u) return uvec4(pal4(t >> 12), uvec3(pal4(t >> 8)));
 	if (format == 4u) return uvec4(pal4(t >> 8), uvec3(pal4(t >> 12)));
-	if (format == 5u) return uvec4(255u, uvec3(t & 255u));
-	if (format == 6u) return uvec4(255u, uvec3(t >> 8));
+	if (format == 5u) return uvec4((t & 255u) != 255u ? 255u : 0u, uvec3(t & 255u));
+	if (format == 6u) return uvec4((t >> 8) != 255u ? 255u : 0u, uvec3(t >> 8));
+	if (format >= 8u) {
+		uint g = (t >> ((format - 8u) * 4u)) & 15u;  // (cut out: the grey nibble, white clear)
+		return uvec4(g != 15u ? 255u : 0u, uvec3(pal4(g)));
+	}
 	return uvec4(pal4(t), pal4(t >> 12), pal4(t >> 8), pal4(t >> 4));
 }
 
@@ -79,7 +83,7 @@ uvec4 fetch(uint u, uint v) {
 	}
 	uint i = ((field(vA.x, TEX_Y, 5u) * 32u + v) * 2048u + field(vA.x, TEX_X, 6u) * 32u + u) & 0x1fffffu;
 	uint t = texelFetch(sheets, ivec2(int(i & 2047u), int((i >> 11) + field(vA.x, TEX_PAGE, 1u) * 1024u)), 0).r;
-	return texel(t, field(vA.x, TEX_FORMAT, 3u));
+	return texel(t, field(vA.x, TEX_FORMAT, 3u) + field(vA.x, 24u, 1u) * 7u);
 }
 
 // rgbaint_t::bilinear_filter as its SSE2 version rounds
@@ -104,7 +108,7 @@ uvec4 fetchLevel(uint k, uint u, uint v) {
 	uint x = MIP_X[k - 1u] + ((((field(vA.x, TEX_X, 6u) * 32u) >> k) + u) & (2047u >> k));
 	uint y = MIP_Y[k - 1u] + ((((field(vA.x, TEX_Y, 5u) * 32u) >> k) + v) & (1023u >> k));
 	uint t = texelFetch(sheets, ivec2(int(x), int(y + field(vA.x, TEX_PAGE, 1u) * 1024u)), 0).r;
-	return texel(t, field(vA.x, TEX_FORMAT, 3u));
+	return texel(t, field(vA.x, TEX_FORMAT, 3u) + field(vA.x, 24u, 1u) * 7u);
 }
 
 uvec4 texLevel(uint k, uint u, uint v) {
