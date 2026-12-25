@@ -744,6 +744,7 @@ static struct {
 	// fades it to (Supermodel's reading; MAME draws every node whole, at its first level).
 	uint32_t lodTable;
 	float modelScale, modelAlpha;
+	float perScale;  // 1 over the size of modelScale (1 for a scale of 0 or not a number)
 	bool noCulling;
 	int port;  // the viewport's, in ports
 	int triCount, alphaCount;
@@ -969,13 +970,16 @@ static int inOrder(struct Tri* t, int count, const int* orders, bool layeredBack
 }
 
 // The light's term for a normal: the normal through the model's transform (a row times it, as the
-// vertices go; MAME takes the transform turned over), dotted with the sun.
+// vertices go; MAME takes the transform turned over), dotted with the sun. Over the model's own scale, which
+// the transform has in it, and held to -1 to 1 (Supermodel's reading: some games enlarge a model without
+// giving its scale).
 static inline float lightDot(float nx, float ny, float nz, Matrix transform) {
 	float nv[3];
 	for (int j = 0; j < 3; j++) {
 		nv[j] = (nx * transform[0][j]) + (ny * transform[1][j]) + (nz * transform[2][j]);
 	}
-	return (nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2]);
+	float const d = ((nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2])) * w.perScale;
+	return d < 1.0f ? (d > -1.0f ? d : -1.0f) : d >= 1.0f ? 1.0f : d;  // (a NaN stays)
 }
 
 // A vertex's normal from its signed bytes (each over 127), and a fixed-shaded one's light (twice it plus
@@ -1150,6 +1154,8 @@ static bool facesAway(const float face[3], const struct Vertex* v, int n, const 
 static void drawModel(uint32_t addr) {
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
+	float const size = fabsf(w.modelScale);
+	w.perScale = size > 0.0f && size < INFINITY ? 1.0f / size : 1.0f;
 	bool last = false, first = true;
 	struct Vertex vertex[4], prev[4];
 	struct ClipVertex clip[16];
@@ -1310,7 +1316,7 @@ static void drawModel(uint32_t addr) {
 			} else {
 				float nz = 0.0f;
 				for (int j = 0; j < 3; j++) {
-					nz += face[j] * transform[j][2];
+					nz += face[j] * transform[j][2] * w.perScale;
 				}
 				float const back = w.light[2] - (2.0f * lightDot(face[0], face[1], face[2], transform) * nz);
 				shine = back > 0.0f ? 5 : 0;
