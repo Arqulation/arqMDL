@@ -21,7 +21,8 @@
 void model3Real3dPower(int step);
 // The display list's end: the textures in the FIFO uploaded, then the scene drawn into r->fb (on the
 // drawing thread, with model3Real3dThread: done once model3Real3dWait returns).
-void model3Real3dRender(struct M3Real3D* r);
+// below: a side facing away from the sun is darkened below the ambient light (Mars's mode word, bit 18).
+void model3Real3dRender(struct M3Real3D* r, bool below);
 // The scene drawn on a thread of its own, where the machine has a second core, while the board runs
 // on: with the same pictures. Off until asked for.
 bool model3Real3dThread(bool on);
@@ -37,7 +38,7 @@ void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t head
 void model3Real3dLoaded(void);
 // After a state is loaded, with a scene (model3Real3dScene): the display list in the Real3D's memory made
 // into the scene again, as the GPU has no picture of the state's last list. (The CPU's is in the state.)
-void model3Real3dRedraw(struct M3Real3D* r);
+void model3Real3dRedraw(struct M3Real3D* r, bool below);
 
 // Triangles drawn since power-on.
 extern uint64_t model3Real3dTriangles;
@@ -78,7 +79,8 @@ enum {
 enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIND_CONTOUR, M3_KIND_TEX_ALPHA,
 	// and from these bits: its highlight's shape (3 bits), its detail texture (6 bits; both struct Tri's in
 	// model3real3d.c) and a texture that doesn't blend across its edges
-	M3_KIND_SHINE = 8, M3_KIND_MICRO = 11, M3_KIND_CLAMP_U = 17, M3_KIND_CLAMP_V = 18 };
+	M3_KIND_SHINE = 8, M3_KIND_MICRO = 11, M3_KIND_CLAMP_U = 17, M3_KIND_CLAMP_V = 18,
+	M3_KIND_CUT = 19 };  // (cut out: a clear texel takes a neighbour's colour before the filter)
 // A field as the GPU draws it: the tile layers under the 3D (back) and over it (front, 0xff000000 where
 // none is drawn), both XRGB8888; the 3D's triangles (corners, three a triangle), by priority: priority
 // p's from start[p] to start[p + 1], with a cleared depth buffer, those that write depth first, in

@@ -797,6 +797,12 @@ static void tapWrite(int tck, int tms, int tdi, int trst) {
 	}
 }
 
+// The first Mars's mode word, bit 18: the sun's light on a side facing away from it goes below 0, darker
+// than the ambient light alone (Supermodel's reading)
+static bool sunBelow(void) {
+	return (m3.tap[5].modeword & 0x40000) != 0;
+}
+
 // ---- The bridge (MAME's mpc105_* and mpc106_*) and the PCI devices behind it
 
 static void bridgeInit(void) {
@@ -893,7 +899,7 @@ static void displayListEnd(void) {
 		model3Counts.textureUploads++;
 		i += m3.real3d.textureFifo[i] / 2 + 2;
 	}
-	model3Real3dRender(&m3.real3d);
+	model3Real3dRender(&m3.real3d, sunBelow());
 	m3.real3d.frames++;
 	model3Counts.displayLists++;
 }
@@ -2377,7 +2383,7 @@ bool model3StateLoad(const void* data, size_t size) {
 	composePending = false;
 	memcpy(&m3, p, sizeof(m3));
 	model3Real3dLoaded();
-	model3Real3dRedraw(&m3.real3d);
+	model3Real3dRedraw(&m3.real3d, sunBelow());
 	model3VideoPaletteAll(&m3.tilegen);
 	p += sizeof(m3) + sizeof(sizes);
 	if (sizes[0]) {

@@ -939,6 +939,8 @@ struct Vertex {
 	float shade;  // a fixed-shaded polygon's light at the vertex (the x word's low byte)
 };
 
+static bool sunBelow;  // the sun's light can go below 0 (model3Real3dRender)
+
 static struct Tri* pushTri(bool alpha) {
 	if (!alpha) {
 		return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
@@ -1291,6 +1293,17 @@ static void drawModel(uint32_t addr) {
 			flip * lightDot(face[0], face[1], face[2], transform);
 		float lodK = 0.0f, microK = 0.0f;
 		uint32_t micro = 0;
+		bool const textured = (header[6] & 0x400) != 0;
+		// cut out: a 4-4-4-4 texture isn't, its 16 steps of alpha being used or not as its modes say
+		// (Supermodel's reading)
+		bool const cut = (header[6] & 0x80000000) && !(textured && ((header[6] >> 7) & 7) == 7);
+		// translucent, or any transparency: drawn after, back to front. A texture's own alpha is used
+		// when any of the three translucency mode bits is set (Supermodel's reading; MAME takes bit 0
+		// only, which drew a mode 2 or 4 texture's clear texels as solid squares).
+		// So is a cut out texture's edge with header[1] bit 7: translucent as filtered, not cut.
+		bool const alpha = (header[6] & 0x1) || transparency < 32 || (cut && textured && (header[1] & 0x80)) ||
+			((header[6] & 0x6) && textured);
+		bool const clear = transparency < 32 || ((header[6] & 0x7) && textured);
 		if (header[6] & 0x400) {
 			int const tx = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
 			int const ty = (int) ((header[5] & 0x1f) + w.texOffY) & 31;
@@ -1332,7 +1345,9 @@ static void drawModel(uint32_t addr) {
 				float dot = fixedShade ? vertex[i].shade : smooth ? flip * lightDot(vertex[i].nx,
 					vertex[i].ny, vertex[i].nz, transform) : faceDot;
 				clip[i].p[3] = shine ? dot : 0.0f;
-				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
+				// (a side turned from the sun darker than the ambient light, where the game has the Real3D
+				// let it: model3Real3dRender. A translucent polygon never is: Supermodel's reading)
+				dot = dot > 0.0f || (sunBelow && !clear) ? dot : 0.0f;
 				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
 				// (past full only on Step 1.5 and later: Supermodel's reading; MAME holds every one to it)
 				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f && step < 0x15 ? 255.0f : intensity;
@@ -1379,13 +1394,6 @@ static void drawModel(uint32_t addr) {
 				((header[6] & 0x80000000) && format >= 1 && format <= 4 ? 1u << M3_TEX_CONTOUR : 0);
 		}
 		for (int i = 2; i < n; i++) {
-			// translucent, or any transparency: drawn after, back to front. A texture's own alpha is used
-			// when any of the three translucency mode bits is set (Supermodel's reading; MAME takes bit 0
-			// only, which drew a mode 2 or 4 texture's clear texels as solid squares).
-			// So is a cut out texture's edge with header[1] bit 7: translucent as filtered, not cut.
-			bool const alpha = (header[6] & 0x1) || transparency < 32 ||
-				((header[6] & 0x80000400) == 0x80000400 && (header[1] & 0x80)) ||
-				((header[6] & 0x6) && (header[6] & 0x400));
 			struct Tri* const t = pushTri(alpha);
 			if (!t) {
 				return;
@@ -1411,7 +1419,7 @@ static void drawModel(uint32_t addr) {
 			t->port = w.port;
 			t->param = ((header[6] & 0x10000) ? 0 : TP_LIT) | ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
 				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
-				((header[6] & 0x80000000) ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0) |
+				(cut ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0) |
 				((header[3] & 0x80) ? 0 : TP_CLAMP_U) | ((header[3] & 0x40) ? 0 : TP_CLAMP_V) |
 				((header[6] & 0x7) ? TP_TEX_ALPHA : 0);
 		}
@@ -1924,6 +1932,24 @@ static void renderTriangle(uint32_t* fb, int np, const struct RVtx* a, const str
 }
 
 // TEX_FETCH_BILINEAR: the texel at (u, v) in 256ths, perspective-corrected.
+// A cut out texture's four texels before they are blended (00, 01 to its right, 10 below, 11): a clear one
+// takes the colour of a neighbour that isn't, so the edge doesn't take the clear colour in (Supermodel's
+// reading)
+static __attribute__((noinline)) uint32_t bilinearCut(uint32_t c00, uint32_t c01, uint32_t c10, uint32_t c11, uint8_t u,
+		uint8_t v) {
+	uint32_t c[4] = {c00, c01, c10, c11};
+	static const uint8_t next[4][2] = {{1, 2}, {0, 3}, {0, 3}, {2, 1}};
+	for (int i = 0; i < 4; i++) {
+		for (int k = 0; k < 2; k++) {
+			uint32_t* const to = &c[next[i][k]];
+			if (c[i] >> 24 > *to >> 24) {
+				*to = (*to & 0xff000000) | (c[i] & 0xffffff);
+			}
+		}
+	}
+	return bilinear(c[0], c[1], c[2], c[3], u, v);
+}
+
 // Level k's texel at u, v (8 bits below level 0's texel), bilinear from its four
 static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t v, uint32_t umask, uint32_t vmask,
 		uint32_t param) {
@@ -1936,8 +1962,12 @@ static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t
 	// (a texture that doesn't wrap smoothly: its last texel is not blended with its first)
 	u2 = u2 == 0 && (param & TP_CLAMP_U) ? u1 : u2;
 	v2 = v2 == 0 && (param & TP_CLAMP_V) ? v1 : v2;
-	return bilinear(fetchLevel(t, k, u1, v1), fetchLevel(t, k, u2, v1), fetchLevel(t, k, u1, v2),
-		fetchLevel(t, k, u2, v2), (uint8_t) u, (uint8_t) v);
+	uint32_t const c00 = fetchLevel(t, k, u1, v1), c01 = fetchLevel(t, k, u2, v1), c10 = fetchLevel(t, k, u1, v2),
+		c11 = fetchLevel(t, k, u2, v2);
+	if ((param & TP_ALPHA_TEST) && (((c00 ^ c01) | (c00 ^ c10) | (c00 ^ c11)) >> 24)) {
+		return bilinearCut(c00, c01, c10, c11, (uint8_t) u, (uint8_t) v);
+	}
+	return bilinear(c00, c01, c10, c11, (uint8_t) u, (uint8_t) v);
 }
 
 // The texel at a pixel past level 0 (texFetch): from the two levels either side of its level of detail
@@ -1976,7 +2006,7 @@ static __attribute__((noinline)) uint32_t texMicro(uint32_t c, const struct TriD
 	}
 	float const g = f * 128.0f / (float) (1 << td->microMin);
 	uint32_t const k = g < 128.0f ? (uint32_t) g : 128;  // (in 256ths)
-	uint32_t const b = texLevel(td->micro, 0, u << td->microShift, v << td->microShift, 127, 127, 0);
+	uint32_t const b = texLevel(td->micro, 0, u << td->microShift, v << td->microShift, 127, 127, td->param & TP_ALPHA_TEST);
 	return (((((c & 0xff00ff) * (256 - k)) + ((b & 0xff00ff) * k)) >> 8) & 0xff00ff) |
 		(((((c >> 8) & 0xff00ff) * (256 - k)) + (((b >> 8) & 0xff00ff) * k)) & 0xff00ff00);
 }
@@ -2054,10 +2084,9 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				zrow[x] = z;
 				break;
 			case TEX_CONTOUR: {
-				uint32_t const fa = tx >> 24;
-				if (fa >= 0xf8) {
-					uint32_t const c = shaded(scaleBy(tx, td->color), td, in, x, y, ooz);
-					row[x] = blend(c | 0xff000000, row[x], (uint8_t) fa);
+				// (drawn solid from an eighth of cover on: Supermodel's reading; MAME takes 248 of 255)
+				if (tx >> 24 >= 32) {
+					row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
 					zrow[x] = z;
 				}
 				break;
@@ -2242,6 +2271,7 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
 		*c = (struct Model3Corner) {v->x, v->y, v->w * tri->depth, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
 			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE | tri->micro << M3_KIND_MICRO |
+				((tri->param & TP_ALPHA_TEST) ? 1u << M3_KIND_CUT : 0) |
 				((tri->param & TP_CLAMP_U) ? 1u << M3_KIND_CLAMP_U : 0) | ((tri->param & TP_CLAMP_V) ? 1u << M3_KIND_CLAMP_V : 0),
 				 tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
 			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK, tri->microK};
@@ -2396,8 +2426,9 @@ static void copyDirty(uint32_t* to, const uint32_t* from, uint64_t* bits, size_t
 	}
 }
 
-void model3Real3dRender(struct M3Real3D* r) {
+void model3Real3dRender(struct M3Real3D* r, bool below) {
 	model3Real3dWait();
+	sunBelow = below;
 	uint32_t i = 0;
 	while (i < r->textureFifoPos) {
 		uint32_t const length = r->textureFifo[i] / 2 + 2;
@@ -2608,8 +2639,9 @@ static void drawBands(void) {
 	}
 }
 
-void model3Real3dRedraw(struct M3Real3D* r) {
+void model3Real3dRedraw(struct M3Real3D* r, bool below) {
 	model3Real3dWait();
+	sunBelow = below;
 	dirty[0] = dirty[1] = dirty[2] = ~0ull;
 	if (scene) {
 		w.displayList = r->displayList;

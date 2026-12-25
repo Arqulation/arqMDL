@@ -96,6 +96,25 @@ uvec4 bilinear(uvec4 c00, uvec4 c01, uvec4 c10, uvec4 c11, uint u, uint v) {
 	return min((top * (256u - v) + bot * v) >> 15, uvec4(255u));
 }
 
+uvec4 spread(uvec4 from, uvec4 to) {
+	return from.x > to.x ? uvec4(to.x, from.yzw) : to;
+}
+
+// The four blended, a cut out texture's clear ones in a neighbour's colour (model3real3d.c's bilinearCut)
+uvec4 filtered(uvec4 c00, uvec4 c01, uvec4 c10, uvec4 c11, uint u, uint v) {
+	if (field(vA.y, 19u, 1u) != 0u) {
+		c01 = spread(c00, c01);
+		c10 = spread(c00, c10);
+		c00 = spread(c01, c00);
+		c11 = spread(c01, c11);
+		c00 = spread(c10, c00);
+		c11 = spread(c10, c11);
+		c10 = spread(c11, c10);
+		c01 = spread(c11, c01);
+	}
+	return bilinear(c00, c01, c10, c11, u, v);
+}
+
 // A texel of level k (1 and past) of the texture, as model3real3d.c's fetchLevel: from its mipmap area,
 // wrapping in it.
 const uint MIP_X[9] = uint[](1024u, 1536u, 1792u, 1920u, 1984u, 2016u, 2032u, 2040u, 2044u);
@@ -128,9 +147,9 @@ uvec4 texLevel(uint k, uint u, uint v) {
 		v2 = v1;
 	}
 	if (k == 0u) {
-		return bilinear(fetch(u1, v1), fetch(u2, v1), fetch(u1, v2), fetch(u2, v2), u & 255u, v & 255u);
+		return filtered(fetch(u1, v1), fetch(u2, v1), fetch(u1, v2), fetch(u2, v2), u & 255u, v & 255u);
 	}
-	return bilinear(fetchLevel(k, u1, v1), fetchLevel(k, u2, v1), fetchLevel(k, u1, v2), fetchLevel(k, u2, v2),
+	return filtered(fetchLevel(k, u1, v1), fetchLevel(k, u2, v1), fetchLevel(k, u1, v2), fetchLevel(k, u2, v2),
 		u & 255u, v & 255u);
 }
 
@@ -153,7 +172,7 @@ uvec4 micro(uvec4 c, uint u, uint v) {
 	u <<= s;
 	v <<= s;
 	uint u1 = u >> 8, v1 = v >> 8;
-	uvec4 b = bilinear(microTexel(u1, v1), microTexel(u1 + 1u, v1), microTexel(u1, v1 + 1u), microTexel(u1 + 1u, v1 + 1u),
+	uvec4 b = filtered(microTexel(u1, v1), microTexel(u1 + 1u, v1), microTexel(u1, v1 + 1u), microTexel(u1 + 1u, v1 + 1u),
 		u & 255u, v & 255u);
 	return (c * (256u - k) + b * k) >> 8;
 }
@@ -299,10 +318,10 @@ void main() {
 	} else if (kind == COLORMOD) {
 		o = shade(scaleBy(tx, color), in8, 1.0);
 	} else if (kind == CONTOUR) {
-		if (tx.x < 248u) {
+		if (tx.x < 32u) {
 			discard;
 		}
-		o = shade(scaleBy(tx, color), in8, float(tx.x) / 256.0);
+		o = shade(scaleBy(tx, color), in8, 1.0);
 	} else {
 		// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
 		uint fa = ((field(vA.x, OWN_ALPHA, 1u) != 0u ? tx.x : 255u) * vA.w) >> 5;
