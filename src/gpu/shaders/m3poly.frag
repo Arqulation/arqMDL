@@ -16,7 +16,9 @@ layout(location = 9) flat in float vLodK;  // the texture's level of detail, as 
 layout(location = 10) in float vCosine;  // the highlight's: the sun's cosine, and its brightness
 layout(location = 11) flat in float vShineK;
 layout(location = 12) flat in float vMicroK;  // the detail texture's level, likewise
+layout(location = 13) in vec3 vSide;  // the triangle's sides from here, in the picture's pixels
 layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 edge;  // (r: the nearest side's code, as model3real3d.c's edgeOf)
 
 // The texture RAM: two sheets of 2048 by 1024 16-bit texels, sheet 1 below sheet 0.
 layout(set = 0, binding = 0) uniform usampler2D sheets;
@@ -312,7 +314,24 @@ float onHalf(uint fa) {
 	return float(fa) / 255.0;
 }
 
+// The nearest of the polygon's sides, if under a pixel off: which neighbour is that way (left, right, above,
+// below) in bits 6 and 7, and under them 1 plus how far, in 62nds
+float edgeCode() {
+	float best = 1.0;
+	uint code = 0u;
+	for (int i = 0; i < 3; i++) {
+		float far = abs(vSide[i]);
+		if (far < best) {
+			best = far;
+			code = (field(vA.y, 21u + uint(i), 1u) != 0u ? 0u : 128u) | (vSide[i] < 0.0 ? 0u : 64u) |
+				(1u + uint(far * 62.0 + 0.5));
+		}
+	}
+	return float(code) / 255.0;
+}
+
 void main() {
+	edge = vec4(edgeCode(), 0.0, 0.0, 1.0);
 	// w times 2^-34: exact, so every w keeps its order, and below the cleared 1.0 as MAME's are below its
 	// cleared 1e10
 	gl_FragDepth = vP.x * exp2(-34.0);

@@ -81,6 +81,8 @@ their power off (the battery-backed RAM and the I/O board's EEPROM) as the core'
   whatever the frontend draws with, Vulkan or OpenGL, else on the CPU; Software, Vulkan and OpenGL pick
   one. Model 1 is drawn on the CPU.
 - **Video: Resolution.** 1x to 8x the boards' 496x384, for the GPU renderer.
+- **Video: Edge Smoothing.** Model 3's polygons with their edges softened, as the board does it. Off by default: it
+  takes a little more time.
 - **Input: Wheel Rumble.** What a drive board's steering wheel motor does to the first player's pad:
   Jolts (the default) shakes it as the motor's force changes, Torque as hard as the motor pushes, or Off.
 

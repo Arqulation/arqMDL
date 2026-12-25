@@ -8,6 +8,7 @@
 #include "model1.h"
 #include "model2.h"
 #include "model3.h"
+#include "model3real3d.h"
 #include "model1io.h"
 #include "model1snd.h"
 #include "model2snd.h"
@@ -393,6 +394,10 @@ bool mdlScene3(struct Model3Scene* scene) {
 void mdlMode(enum MdlMode mode) {
 	model2SetBatched(mode != MDL_EXACT);
 	model3SetFastFp(mode != MDL_EXACT);
+}
+
+void mdlSmooth(bool on) {
+	model3Real3dSmooth(on);
 }
 
 void mdlUnload(void) {

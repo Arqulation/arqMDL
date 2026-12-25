@@ -40,6 +40,10 @@ void model3Real3dLoaded(void);
 // into the scene again, as the GPU has no picture of the state's last list. (The CPU's is in the state.)
 void model3Real3dRedraw(struct M3Real3D* r, bool below);
 
+// Polygons' edges smoothed, as the Real3D does, from the next display list on: off until asked for, as it takes
+// a little time.
+void model3Real3dSmooth(bool on);
+
 // Triangles drawn since power-on.
 extern uint64_t model3Real3dTriangles;
 
@@ -51,8 +55,11 @@ extern uint64_t model3Real3dTriangles;
 // words, the same at each corner: a[0] its texture (M3_TEX_ bits), a[1] its kind (M3_KIND_), a[2] its
 // color (0xRRGGBB), a[3] its transparency (0-32).
 struct Model3Corner {
-	float x, y, w, ooz, uoz, voz, in;
+	float x, y;
+	float side0, side1;  // how far the corner is from each of the triangle's sides (side2 the third), along M3_KIND_STEEP's axis
+	float w, ooz, uoz, voz, in;
 	float cosine, shineK;  // its highlight: how squarely the corner faces the sun, and its brightness (0 to 255)
+	float side2;
 	uint32_t a[4];
 	float fogStart, fogDensity, fogI;  // the triangle's fog, as model3real3d.c's spans take it
 	uint32_t fogColor;
@@ -82,6 +89,7 @@ enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIN
 	// model3real3d.c) and a texture that doesn't blend across its edges
 	M3_KIND_SHINE = 8, M3_KIND_MICRO = 11, M3_KIND_CLAMP_U = 17, M3_KIND_CLAMP_V = 18,
 	M3_KIND_CUT = 19,  // (cut out: a clear texel takes a neighbour's colour before the filter)
+	M3_KIND_STEEP = 21,  // (3 bits: whether the distance to each side is along x; else y)
 	M3_KIND_HALF = 20 };  // (which half of the checkerboard a translucent one is drawn on)
 // A field as the GPU draws it: the tile layers under the 3D (back) and over it (front, 0xff000000 where
 // none is drawn), both XRGB8888; the 3D's triangles (corners, three a triangle), by priority: priority
@@ -100,6 +108,7 @@ struct Model3Scene {
 	// its cover in the top byte (0: none)
 	int fillX, fillY, fillW, fillH;
 	uint32_t fill;
+	bool smoothing;  // the polygons' edges are to be smoothed (model3Real3dSmooth)
 	uint16_t texture[2][2048 * 1024];
 	uint64_t textureDirty;
 };

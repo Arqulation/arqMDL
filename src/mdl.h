@@ -45,6 +45,10 @@ void mdlThreads(bool on);
 enum MdlMode { MDL_EXACT, MDL_BALANCED, MDL_FAST };
 void mdlMode(enum MdlMode mode);
 
+// Model 3's polygons with their edges smoothed, as the board does. Off until asked for, as it takes a little
+// time; kept over loads. Set between frames.
+void mdlSmooth(bool on);
+
 // For a GPU renderer: a Model 2 set's fields drawn into scene (model2video.h) after each frame, instead
 // of into mdlVideo; NULL for pictures again. False for a Model 1 set, whose pictures stay in mdlVideo.
 // Set after a load and between frames; mdlUnload sets it back.

@@ -65,6 +65,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Applies when a game next starts.",
 		NULL, "video", { { "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL },
 			{ "7x", NULL }, { "8x", NULL }, { NULL, NULL } }, "1x" },
+	{ "arq_mdl_edge_smoothing", "Edge Smoothing", NULL,
+		"Softens the jagged edges of Model 3's polygons, as the board itself does. It takes a little more time: about 5 to "
+		"7% on a handheld with the software renderer.",
+		NULL, "video", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
 	{ "arq_mdl_rumble", "Wheel Rumble", "Rumble",
 		"On a set with a drive board, the first player's pad rumbles with the steering wheel's motor. Jolts follows how fast "
 		"its force changes, as kicks; Torque follows the force itself, steady pushes included.",
@@ -283,10 +287,11 @@ static void askRenderer(void) {
 }
 #endif
 
-// The Mode option, as the board runs (mdlMode).
+// The Mode option, as the board runs (mdlMode), and Edge Smoothing.
 static void readMode(void) {
 	mdlMode(optionIs(environ_cb, "arq_mdl_mode", "Exact") ? MDL_EXACT
 		: optionIs(environ_cb, "arq_mdl_mode", "Balanced") ? MDL_BALANCED : MDL_FAST);
+	mdlSmooth(optionIs(environ_cb, "arq_mdl_edge_smoothing", "enabled"));
 }
 
 // The first pad's rumble: the drive board's torque on the wheel, while the option is on.

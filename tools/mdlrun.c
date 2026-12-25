@@ -7,7 +7,7 @@
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
 //          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-picturelog file] [-state file]
 //          [-from file]
-//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip
+//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -205,7 +205,7 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-from file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] set.zip\n";
+		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -274,6 +274,8 @@ int main(int argc, char** argv) {
 			!strcmp(argv[i + 1], "fast"))) {
 			i++;
 			mode = !strcmp(argv[i], "fast") ? MDL_FAST : !strcmp(argv[i], "balanced") ? MDL_BALANCED : MDL_EXACT;
+		} else if (!strcmp(argv[i], "-smooth")) {
+			mdlSmooth(true);
 		} else if (!strcmp(argv[i], "-mame285")) {
 			model1Mame285 = true;
 		} else if (!strcmp(argv[i], "-mamedrive")) {

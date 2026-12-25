@@ -668,6 +668,13 @@ struct ClipVertex {
 	float p[4];
 };
 
+// A triangle's sides: how far one is from (x, y) along its axis is at + x * perX + y * perY (a side that isn't its
+// polygon's, or has no length: too far to count); steep's bit is set for one whose axis is x
+struct Sides {
+	float at[3], perX[3], perY[3];
+	uint8_t steep;
+};
+
 struct Tri {
 	struct ClipVertex v[3];
 	uint32_t texture;  // its place, size, format and sheet, as M3_TEX_ bits (model3real3d.h)
@@ -697,6 +704,8 @@ struct Tri {
 	float depth;
 	bool clear;  // translucent: drawn on half of a checkerboard, and which
 	uint8_t half;
+	uint8_t edges;  // which of its sides are its polygon's: bit 0 v[0] to v[1], 1 v[1] to v[2], 2 v[2] to v[0]
+	uint8_t sided;  // whether its sidesFor is worked out: when the first of its pixels needs it
 	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
@@ -896,6 +905,14 @@ static bool surelyClipped(const struct ClipVertex* v, int n) {
 		}
 	}
 	return false;
+}
+
+// Whether a side lies along the viewport's border, where the clipping cut the polygon
+static bool onBorder(const struct ClipVertex* a, const struct ClipVertex* b) {
+	float const x0 = w.viewportX, x1 = x0 + w.viewportWidth, y0 = w.viewportY, y1 = y0 + w.viewportHeight;
+#define ALONG(m, at) (fabsf(a->m - (at)) < 0.01f && fabsf(b->m - (at)) < 0.01f)
+	return ALONG(x, x0) || ALONG(x, x1) || ALONG(y, y0) || ALONG(y, y1);
+#undef ALONG
 }
 
 static int clipAll(struct ClipVertex* v, int n) {
@@ -1390,6 +1407,9 @@ static void drawModel(uint32_t addr) {
 			w.ordered |= t->order != 0;
 			t->clear = alpha;
 			t->half = (uint8_t) (header[6] >> 17 & 1);
+			t->sided = 0;
+			t->edges = (uint8_t) ((i == 2 && !onBorder(&clip[0], &clip[1]) ? 1 : 0) |
+				(!onBorder(&clip[i - 1], &clip[i]) ? 2 : 0) | (i == n - 1 && !onBorder(&clip[i], &clip[0]) ? 4 : 0));
 			t->shine = shine;
 			t->shineK = shineK;
 			t->transparency = transparency;
@@ -1700,6 +1720,7 @@ struct TriData {
 	const struct Tex* micro;  // its detail texture (NULL: none), its scale and blend as shifts, and its level
 	int microShift, microMin;
 	float microK;
+	uint16_t id;  // which it is, for its edges (triOf)
 };
 
 // The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
@@ -1838,6 +1859,64 @@ static bool anyFog(const struct Tri* tri) {
 static struct {
 	int16_t first, last;
 } mixed[FB_H];
+
+// The smoothing of polygons' edges (Supermodel's reading; MAME has none). A pixel's edge is its polygon's nearest
+// side, if under a pixel from its centre: along x to a steep side, along y to a shallow one. In the code's top two
+// bits which neighbour is that way (left, right, above, below), under them 1 plus how far, in 62nds; 0 is none. The
+// spans leave which triangle each pixel is (1 plus its place in tris; 0 none), and the codes are found from it once
+// all are drawn, only where a neighbour is another's: a side under a pixel off lies between the two.
+#define EDGE_ONE 62
+static uint16_t triOf[FB_W * FB_H];
+static struct Sides sidesFor[TRI_BUFFER];
+static bool smoothing;  // off: no ids kept, no edges found
+
+void model3Real3dSmooth(bool on) {
+	if (on != smoothing) {
+		model3Real3dWait();
+		smoothing = on;
+	}
+}
+
+static void sidesOf(struct Sides* to, const struct Tri* tri) {
+	to->steep = 0;
+	for (int i = 0; i < 3; i++) {
+		const struct ClipVertex *const a = &tri->v[i], *const b = &tri->v[(i + 1) % 3];
+		float const ex = b->x - a->x, ey = b->y - a->y;
+		if (!(tri->edges >> i & 1) || fabsf(ex) + fabsf(ey) < 0.0001f) {
+			to->at[i] = 1000000.0f;
+			to->perX[i] = to->perY[i] = 0.0f;
+		} else if (fabsf(ey) >= fabsf(ex)) {
+			to->steep |= (uint8_t) (1 << i);
+			to->perX[i] = -1.0f;
+			to->perY[i] = ex / ey;
+			to->at[i] = a->x - (a->y * to->perY[i]);
+		} else {
+			to->perY[i] = -1.0f;
+			to->perX[i] = ey / ex;
+			to->at[i] = a->y - (a->x * to->perX[i]);
+		}
+	}
+}
+
+static inline float sideFrom(const struct Sides* s, int i, float x, float y) {
+	return s->at[i] + (x * s->perX[i]) + (y * s->perY[i]);
+}
+
+static inline uint8_t edgeAt(const struct Sides* s, int x, int y) {
+	float const px = (float) x + 0.5f, py = (float) y + 0.5f;
+	float const o0 = sideFrom(s, 0, px, py), o1 = sideFrom(s, 1, px, py), o2 = sideFrom(s, 2, px, py);
+	float off = o0;
+	int side = 0;
+	if (fabsf(o1) < fabsf(off)) {
+		off = o1, side = 1;
+	}
+	if (fabsf(o2) < fabsf(off)) {
+		off = o2, side = 2;
+	}
+	float const far = fabsf(off);
+	return far < 1.0f ? (uint8_t) ((s->steep >> side & 1 ? 0 : 0x80) | (off < 0.0f ? 0 : 0x40) |
+		(1 + (int) ((far * EDGE_ONE) + 0.5f))) : 0;
+}
 
 typedef void (*SpanFn)(uint32_t* fb, int y, int x0, int x1, const float* start, const float* dpdx, const struct TriData* d);
 
@@ -2019,11 +2098,15 @@ static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float
 static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	uint32_t* const row = fb + y * FB_W;
 	float* const zrow = zb + y * FB_W;
+	uint16_t* const ids = smoothing ? triOf + y * FB_W : NULL;
 	float z = s[0], in = s[1], ooz = s[2];
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
 			row[x] = 0xff000000 | (shaded(td->color, td, in, x, y, ooz) & 0xffffff);
 			zrow[x] = z;
+			if (ids) {
+				ids[x] = td->id;
+			}
 		}
 		in += d[1];
 		ooz += d[2];
@@ -2049,6 +2132,7 @@ static inline void mixes(int y, int x0, int x1) {
 static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	uint32_t* const row = fb + y * FB_W;
 	float* const zrow = zb + y * FB_W;
+	uint16_t* const ids = smoothing ? triOf + y * FB_W : NULL;
 	float z = s[0], in = s[1], ooz = s[2];
 	int const trans = (td->transparency << 3) | (td->transparency >> 2);
 	mixes(y, x0, x1);
@@ -2058,6 +2142,9 @@ static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			if (onHalf(fa, td, x, y)) {
 				row[x] = (shaded(td->color, td, in, x, y, ooz) & 0xffffff) | fa << 24;
 				zrow[x] = z;
+				if (ids) {
+					ids[x] = td->id;
+				}
 			}
 		}
 		in += d[1];
@@ -2073,6 +2160,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 		int kind) {
 	uint32_t* const row = fb + y * FB_W;
 	float* const zrow = zb + y * FB_W;
+	uint16_t* const ids = smoothing ? triOf + y * FB_W : NULL;
 	const struct Tex* const t = td->texture;
 	float z = s[0], ooz = s[1], uoz = s[2], voz = s[3], in = s[4];
 	uint32_t const umask = (((td->param & TP_MIRROR_U) ? 64u : 32u) << t->width) - 1;
@@ -2084,16 +2172,25 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			case TEX_PLAIN:
 				row[x] = 0xff000000 | (shaded(tx, td, in, x, y, ooz) & 0xffffff);
 				zrow[x] = z;
+				if (ids) {
+					ids[x] = td->id;
+				}
 				break;
 			case TEX_COLORMOD:
 				row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
 				zrow[x] = z;
+				if (ids) {
+					ids[x] = td->id;
+				}
 				break;
 			case TEX_CONTOUR: {
 				// (drawn solid from an eighth of cover on: Supermodel's reading; MAME takes 248 of 255)
 				if (tx >> 24 >= 32) {
 					row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
 					zrow[x] = z;
+					if (ids) {
+						ids[x] = td->id;
+					}
 				}
 				break;
 			}
@@ -2111,6 +2208,9 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 						uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
 						row[x] = (c & 0xffffff) | fa << 24;
 						zrow[x] = z;
+						if (ids) {
+							ids[x] = td->id;
+						}
 					}
 				}
 				break;
@@ -2205,7 +2305,7 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, const struct Rows* rows
 		// (the spotlight's light only on a lit polygon, its fog only with fog)
 		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL,
 		tri->lodK, tri->half, tri->shine, tri->shineK, 0.0f, 0.0f, 0.0f, tri->microTex,
-		1 << ((tri->micro >> 4) & 3), (int) ((tri->micro >> 4) & 3), tri->microK};
+		1 << ((tri->micro >> 4) & 3), (int) ((tri->micro >> 4) & 3), tri->microK, (uint16_t) (tri - tris) + 1};
 	if (tri->shine && tri->shine < 5) {
 		const struct ClipVertex *const a = &tri->v[0], *const b = &tri->v[1], *const c = &tri->v[2];
 		float const bx = b->x - a->x, by = b->y - a->y, cx = c->x - a->x, cy = c->y - a->y;
@@ -2273,6 +2373,9 @@ static void addCorners(const struct Tri* tri) {
 		((tri->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? 1u << M3_TEX_ALPHA : 0);
 	// (the spotlight as drawTri takes it)
 	const struct Port* const p = tri->port >= 0 && w.ports[tri->port].spot ? &w.ports[tri->port] : NULL;
+	struct Sides sides;
+	sidesOf(&sides, tri);
+	uint32_t const steep = (uint32_t) sides.steep << M3_KIND_STEEP;
 	uint32_t spot = 0;
 	if (p) {
 		if (p->spotColor && p->spotExtent > 0.0f && (tri->param & TP_LIT)) {
@@ -2284,10 +2387,15 @@ static void addCorners(const struct Tri* tri) {
 	}
 	for (int i = 0; i < 3; i++) {
 		const struct ClipVertex* const v = &tri->v[i];
+		float side[3];
+		for (int k = 0; k < 3; k++) {
+			side[k] = sideFrom(&sides, k, v->x, v->y);
+		}
 		struct Model3Corner* const c = &next.corners[next.cornerCount++];
-		*c = (struct Model3Corner) {v->x, v->y, v->w * tri->depth, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
+		*c = (struct Model3Corner) {v->x, v->y, side[0], side[1], v->w * tri->depth, 1.0f / v->w, v->p[0], v->p[1],
+			v->p[2], v->p[3], tri->shineK, side[2],
 			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE | tri->micro << M3_KIND_MICRO |
-				(uint32_t) tri->half << M3_KIND_HALF | ((tri->param & TP_ALPHA_TEST) ? 1u << M3_KIND_CUT : 0) |
+				steep | (uint32_t) tri->half << M3_KIND_HALF | ((tri->param & TP_ALPHA_TEST) ? 1u << M3_KIND_CUT : 0) |
 				((tri->param & TP_CLAMP_U) ? 1u << M3_KIND_CLAMP_U : 0) | ((tri->param & TP_CLAMP_V) ? 1u << M3_KIND_CLAMP_V : 0),
 				 tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
 			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK, tri->microK};
@@ -2339,6 +2447,7 @@ void model3Real3dField(struct Model3Scene* s) {
 		s->corners = next.corners, s->cornerSpace = next.cornerSpace, s->cornerCount = next.cornerCount;
 		next.corners = corners, next.cornerSpace = space, next.cornerCount = 0;
 		memcpy(s->start, next.start, sizeof(s->start));
+		s->smoothing = next.smoothing;
 		s->fill = next.fill;
 		s->fillX = next.fillX, s->fillY = next.fillY, s->fillW = next.fillW, s->fillH = next.fillH;
 		for (uint64_t bands = next.textureDirty; bands; bands &= bands - 1) {
@@ -2601,7 +2710,7 @@ static const uint32_t* mixRow(uint32_t* fb, int y, const uint32_t* up, const int
 	}
 	first = first > 0 ? first : 0;
 	last = last < FB_W ? last : FB_W - 1;
-	if (!fill && first > last) {
+	if (!smoothing && !fill && first > last) {
 		return to;
 	}
 	uint32_t* const row = saved[y & 1];
@@ -2667,10 +2776,117 @@ static const uint32_t* mixRow(uint32_t* fb, int y, const uint32_t* up, const int
 	return row;
 }
 
+// a with n 62nds of b in it, of all four channels: the colors are times their alpha (nothing is 0), as mixRow
+// leaves them for the layers behind, so an edge against nothing lets those through
+static inline uint32_t blendEdge(uint32_t a, uint32_t b, uint32_t n) {
+	uint32_t const w = ((n * 1057) + 128) >> 8, j = 256 - w;  // (n 62nds in 256ths, to the nearest)
+	uint32_t const rb = ((((a & 0xff00ff) * j) + ((b & 0xff00ff) * w) + 0x800080) >> 8) & 0xff00ff;
+	uint32_t const ag = (((a >> 8 & 0xff00ff) * j) + ((b >> 8 & 0xff00ff) * w) + 0x800080) & 0xff00ff00;
+	return rb | ag;
+}
+
+// A row's codes
+static void edgesOf(uint8_t* to, int y) {
+	const uint16_t* const id = triOf + y * FB_W;
+	const uint16_t *const up = y > 0 ? id - FB_W : id, *const down = y + 1 < FB_H ? id + FB_W : id;
+	uint8_t differs[FB_W + 8] = {0};
+	for (int x = 1; x < FB_W - 1; x++) {
+		differs[x] = (uint8_t) ((id[x] != id[x - 1]) | (id[x] != id[x + 1]) | (id[x] != up[x]) | (id[x] != down[x]));
+	}
+	differs[0] = differs[FB_W - 1] = 1;
+	memset(to, 0, FB_W);
+	for (int x = 0; x < FB_W; x += 8) {
+		uint64_t any;
+		memcpy(&any, differs + x, 8);
+		for (int k = x; any && k < x + 8 && k < FB_W; k++) {
+			if (differs[k] && id[k]) {
+				struct Tri* const t = &tris[id[k] - 1];
+				struct Sides* const sides = &sidesFor[id[k] - 1];
+				if (!t->sided) {
+					sidesOf(sides, t);
+					t->sided = 1;
+				}
+				to[k] = edgeAt(sides, k, y);
+			}
+		}
+	}
+}
+
+// The edges in a row, once it is mixed; up, row and the one below as they were drawn. A pixel whose edge is under
+// half a pixel off is only partly its polygon's, the rest its neighbour's that way; one half a pixel or more off
+// is the neighbour's, partly. None beside a translucent pixel, in any of the eight (Supermodel's reading).
+static void smoothRow(uint32_t* fb, int y, const uint32_t* up, const uint32_t* row, const int* rect, uint32_t fill) {
+	static uint8_t codes[3][FB_W];
+	if (y == 0) {
+		edgesOf(codes[0], 0);
+	}
+	if (y + 1 < FB_H) {
+		edgesOf(codes[(y + 1) % 3], y + 1);
+	}
+	static uint32_t const none[FB_W];
+	static uint8_t const noEdge[FB_W];
+	uint32_t* const to = fb + y * FB_W;
+	const uint32_t* const down = y + 1 < FB_H ? to + FB_W : none;
+	const uint8_t* const e = codes[y % 3];
+	const uint8_t *const eu = y > 0 ? codes[(y + 2) % 3] : noEdge, *const ed = y + 1 < FB_H ? codes[(y + 1) % 3] : noEdge;
+	up = up ? up : none;
+#define CLEAR(c) ((c) >> 24 != 0 && (c) >> 24 != 255)
+#define SOLID(c, px, py) ((c) >> 24 ? (c) : fill && (px) >= rect[0] && (px) < rect[0] + rect[2] && (py) >= rect[1] && \
+	(py) < rect[1] + rect[3] ? fill : 0)
+	for (int x = 0; x < FB_W; x++) {
+		if (!(x & 7) && x + 8 <= FB_W) {
+			uint64_t a, b, c;
+			memcpy(&a, e + x, 8);
+			memcpy(&b, eu + x, 8);
+			memcpy(&c, ed + x, 8);
+			if (!(a | b | c) && !(x > 0 && e[x - 1]) && !(x + 8 < FB_W && e[x + 8])) {
+				x += 7;
+				continue;
+			}
+		}
+		uint8_t const el = x > 0 ? e[x - 1] : 0, er = x + 1 < FB_W ? e[x + 1] : 0;
+		// (the ones whose edge is this way, half a pixel or more off)
+#define TOWARD(c, way) ((c) >> 6 == (way) && ((c) & 63) > 1 + EDGE_ONE / 2)
+		bool const own = e[x] && (e[x] & 63) < 1 + EDGE_ONE / 2;
+		bool const l = TOWARD(el, 1), r = TOWARD(er, 0), u = TOWARD(eu[x], 3), d = TOWARD(ed[x], 2);
+		if (!own && !l && !r && !u && !d) {
+			continue;
+		}
+		bool beside = false;
+		for (int k = x > 0 ? x - 1 : 0; k <= x + 1 && k < FB_W; k++) {
+			beside |= CLEAR(up[k]) || CLEAR(row[k]) || CLEAR(down[k]);
+		}
+		if (beside) {
+			continue;
+		}
+		uint32_t o = to[x];
+		if (own) {
+			int const way = e[x] >> 6, nx = x + (way == 0 ? -1 : way == 1 ? 1 : 0), ny = y + (way == 2 ? -1 : way == 3 ? 1 : 0);
+			if (nx >= 0 && nx < FB_W && ny >= 0 && ny < FB_H) {
+				uint32_t const n = way < 2 ? row[nx] : way == 2 ? up[x] : down[x];
+				o = blendEdge(o, SOLID(n, nx, ny), (uint32_t) (1 + EDGE_ONE / 2 - (e[x] & 63)));
+			}
+		}
+#define PART(c) ((uint32_t) ((c) & 63) - 1 - EDGE_ONE / 2)
+		o = l ? blendEdge(o, row[x - 1], PART(el)) : o;
+		o = r ? blendEdge(o, row[x + 1], PART(er)) : o;
+		o = u ? blendEdge(o, up[x], PART(eu[x])) : o;
+		o = d ? blendEdge(o, down[x], PART(ed[x])) : o;
+		to[x] = o;
+#undef PART
+#undef TOWARD
+	}
+#undef SOLID
+#undef CLEAR
+}
+
 // The display list walked and drawn: into the frame buffer, or into the scene for the GPU
 static void traverse(struct M3Real3D* r) {
 	if (!scene) {
 		memset(r->fb, 0, sizeof(r->fb));
+		if (smoothing) {
+			memset(triOf, 0, sizeof(triOf));
+		}
 		for (int y = 0; y < FB_H; y++) {
 			mixed[y].first = FB_W, mixed[y].last = -1;
 		}
@@ -2698,6 +2914,7 @@ static void traverse(struct M3Real3D* r) {
 	int rect[4] = {0, 0, 0, 0};
 	uint32_t const layer = fillFor(rect);
 	if (scene) {
+		next.smoothing = smoothing;
 		next.fill = layer;
 		next.fillX = rect[0], next.fillY = rect[1], next.fillW = rect[2], next.fillH = rect[3];
 		toScene(r);
@@ -2726,7 +2943,11 @@ static void traverse(struct M3Real3D* r) {
 	}
 	const uint32_t* up = NULL;
 	for (int y = 0; y < FB_H; y++) {
-		up = mixRow(r->fb, y, up, rect, layer);
+		const uint32_t* const row = mixRow(r->fb, y, up, rect, layer);
+		if (smoothing) {
+			smoothRow(r->fb, y, up, row, rect, layer);
+		}
+		up = row;
 	}
 }
 
