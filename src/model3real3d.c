@@ -1572,7 +1572,9 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 	w.light[0] = u2f(node[5]);
 	w.light[1] = u2f(node[6]);
 	w.light[2] = -u2f(node[4]);
-	w.lightIntensity = u2f(node[7]);
+	// (its strength, held to 0 to 1: Supermodel's reading; a not-a-number is 0)
+	float const sun = u2f(node[7]);
+	w.lightIntensity = sun > 0.0f ? (sun < 1.0f ? sun : 1.0f) : 0.0f;
 	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
 	// Fog, as Supermodel reads it: the color (node 34), the density (35, its size), the start
 	// (37's low half, signed, over 255) and the fog ambient (37's bits 16-23, over 255) the color is
