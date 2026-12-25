@@ -54,7 +54,8 @@ uint pal5(uint v) {
 uvec4 texel(uint t, uint format) {
 	// as a, r, g, b
 	if (format == 0u) return uvec4((t & 0x8000u) != 0u ? 0u : 255u, pal5(t >> 10), pal5(t >> 5), pal5(t));
-	if (format == 1u || format == 2u) return uvec4(pal4(t >> 4), uvec3(pal4(t)));
+	if (format == 1u) return uvec4(pal4(t >> 4), uvec3(pal4(t)));
+	if (format == 2u) return uvec4(pal4(t), uvec3(pal4(t >> 4)));
 	if (format == 3u) return uvec4(pal4(t >> 12), uvec3(pal4(t >> 8)));
 	if (format == 4u) return uvec4(pal4(t >> 8), uvec3(pal4(t >> 12)));
 	if (format == 5u) return uvec4(255u, uvec3(t & 255u));

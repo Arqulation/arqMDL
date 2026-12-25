@@ -574,7 +574,8 @@ void model3Real3dLoaded(void) {
 static uint32_t texel(uint32_t t, int format) {
 	switch (format) {
 	case 0: return argb(pal1(~t >> 15), pal5(t >> 10), pal5(t >> 5), pal5(t));    // 1-5-5-5
-	case 1: case 2: return argb(pal4(t >> 4), pal4(t), pal4(t), pal4(t));           // A4L4, low byte
+	case 1: return argb(pal4(t >> 4), pal4(t), pal4(t), pal4(t));                   // A4L4, low byte
+	case 2: return argb(pal4(t), pal4(t >> 4), pal4(t >> 4), pal4(t >> 4));         // L4A4, low byte (MAME: A4L4?)
 	case 3: return argb(pal4(t >> 12), pal4(t >> 8), pal4(t >> 8), pal4(t >> 8));   // A4L4, high byte
 	case 4: return argb(pal4(t >> 8), pal4(t >> 12), pal4(t >> 12), pal4(t >> 12)); // L4A4, high byte
 	case 5: return argb(0xff, t & 0xff, t & 0xff, t & 0xff);                         // L8, low byte
