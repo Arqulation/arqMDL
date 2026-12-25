@@ -54,7 +54,7 @@ uint pal5(uint v) {
 	return (v << 3) | (v >> 2);
 }
 
-uvec4 texel(uint t, uint format) {
+uvec4 plainTexel(uint t, uint format) {
 	// as a, r, g, b
 	if (format == 0u) return uvec4((t & 0x8000u) != 0u ? 0u : 255u, pal5(t >> 10), pal5(t >> 5), pal5(t));
 	if (format == 1u) return uvec4(pal4(t >> 4), uvec3(pal4(t)));
@@ -72,6 +72,12 @@ uvec4 texel(uint t, uint format) {
 
 uint field(uint w, uint at, uint bits) {
 	return (w >> at) & ((1u << bits) - 1u);
+}
+
+// (with its colors turned over if the polygon says so)
+uvec4 texel(uint t, uint format) {
+	uvec4 c = plainTexel(t, format);
+	return field(vA.x, 25u, 1u) != 0u ? uvec4(c.x, uvec3(255u) - c.yzw) : c;
 }
 
 // A texel of the texture with its mirrored halves, as model3real3d.c's fetch: the sheet's texels in a

@@ -546,7 +546,12 @@ void model3Real3dLoaded(void) {
 	}
 }
 
+// (format 0 to 7, or 8 to 11 as below; 16 more: its colors turned over, header word 6's bits 24-30 being 2,
+// Supermodel's reading)
 static uint32_t texel(uint32_t t, int format) {
+	if (format & 16) {
+		return texel(t, format & 15) ^ 0xffffff;
+	}
 	switch (format) {
 	case 0: return argb(pal1(~t >> 15), pal5(t >> 10), pal5(t >> 5), pal5(t));    // 1-5-5-5
 	case 1: return argb(pal4(t >> 4), pal4(t), pal4(t), pal4(t));                   // A4L4, low byte
@@ -1365,7 +1370,8 @@ static void drawModel(uint32_t addr) {
 			// (decoded as it is drawn, after this display list's uploads, as MAME's are before its walk)
 			texture = (uint32_t) texX << M3_TEX_X | (uint32_t) texY << M3_TEX_Y | (uint32_t) texW << M3_TEX_WIDTH |
 				(uint32_t) texH << M3_TEX_HEIGHT | (uint32_t) format << M3_TEX_FORMAT | (texPage ? 1u << M3_TEX_PAGE : 0) |
-				((header[6] & 0x80000000) && format >= 1 && format <= 4 ? 1u << M3_TEX_CONTOUR : 0);
+				((header[6] & 0x80000000) && format >= 1 && format <= 4 ? 1u << M3_TEX_CONTOUR : 0) |
+				(((header[6] >> 24) & 0x7f) == 2 ? 1u << M3_TEX_INVERT : 0);
 		}
 		for (int i = 2; i < n; i++) {
 			struct Tri* const t = pushTri();
@@ -2169,7 +2175,7 @@ static void texturesFor(struct Tri* t, int count) {
 			int const k = lod > 0.0f ? (lod < 16.0f ? (int) lod + 2 : 16) : 0;
 			t->tex = getTexture(w.r, (x >> M3_TEX_PAGE) & 1, (x >> M3_TEX_X) & 63, (x >> M3_TEX_Y) & 31,
 				(x >> M3_TEX_WIDTH) & 7, (x >> M3_TEX_HEIGHT) & 7,
-				(int) (((x >> M3_TEX_FORMAT) & 7) + ((x >> M3_TEX_CONTOUR) & 1) * 7), k);
+				(int) (((x >> M3_TEX_FORMAT) & 7) + ((x >> M3_TEX_CONTOUR) & 1) * 7 + ((x >> M3_TEX_INVERT) & 1) * 16), k);
 			if (!t->tex) {
 				continue;
 			}
@@ -2177,7 +2183,7 @@ static void texturesFor(struct Tri* t, int count) {
 				// (one of eight in the top left of the other sheet, in the texture's own format)
 				uint32_t const id = t->micro & 7;
 				t->microTex = getTexture(w.r, ((x >> M3_TEX_PAGE) & 1) ^ 1, (id & 2) * 2, ((id & 1) * 4) + ((id & 4) * 2), 2, 2,
-					(int) (((x >> M3_TEX_FORMAT) & 7) + ((x >> M3_TEX_CONTOUR) & 1) * 7), 0);
+					(int) (((x >> M3_TEX_FORMAT) & 7) + ((x >> M3_TEX_CONTOUR) & 1) * 7 + ((x >> M3_TEX_INVERT) & 1) * 16), 0);
 			}
 		}
 		model3Real3dTriangles++;
