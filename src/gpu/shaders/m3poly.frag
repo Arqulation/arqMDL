@@ -246,6 +246,6 @@ void main() {
 		if (fa == 0u) {
 			discard;
 		}
-		o = shade(tx, in8, float(fa) / 256.0);
+		o = shade((vA.z & 0xffffffu) != 0xffffffu ? scaleBy(tx, color) : tx, in8, float(fa) / 256.0);
 	}
 }

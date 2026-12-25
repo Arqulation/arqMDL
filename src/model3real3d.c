@@ -1251,9 +1251,10 @@ static void drawModel(uint32_t addr) {
 			bool const texPage = ((header[4] & 0x40) != 0) != (w.texPage != 0);
 			int const texW = (int) ((header[3] >> 3) & 7), texH = (int) (header[3] & 7);
 			int const format = (int) ((header[6] >> 7) & 7);
-			if (format != 7) {
-				colormod = (header[3] >> 7) & 1;  // colour modulation, unless a colour texture
-			}
+			// The texture is multiplied by the polygon's colour, whatever its format and translucent or not
+			// (Supermodel's reading; MAME does so only with header[3] bit 7, never for a 4-4-4-4 texture or a
+			// translucent polygon, which drew brown dust white). White leaves it as it is.
+			colormod = color != 0xffffff;
 			if (texW >= 6 || texH >= 6) {
 				return;
 			}
@@ -1874,7 +1875,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				uint32_t const ta = (td->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? tx >> 24 : 0xff;
 				uint32_t const fa = (ta * (uint32_t) td->transparency) >> 5;
 				if (fa != 0) {
-					uint32_t const c = shaded(tx, td, in, x, y, ooz);
+					uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
 					row[x] = blend(c | 0xff000000, row[x], (uint8_t) fa);
 				}
 				break;
