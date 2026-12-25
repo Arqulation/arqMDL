@@ -715,7 +715,13 @@ ported from its devices. Where it differs, or stops short:
 - **The sound board** is Model 2A-CRX's (`src/model2snd.c`) with the second SCSP and its RAM at
   0x200000 and 0x300000, as MAME's `model3_snd` map has them; the second SCSP's sound is added to the
   first's at 1, as MAME mixes them, and its interrupt and MIDI port go nowhere, as in MAME. The PowerPC's
-  sound interrupt is still MAME's stand-in, a 1 ms tick while the 8251's control word has bit 5 set.
+  sound interrupt, while the 8251's control word has bit 5 set, comes a byte's time (320 us) after the
+  last byte was written, as the link's transmitter would ask for the next. MAME's stand-in, a 1 ms tick,
+  is a third of that: 08f41827 sent commands faster at the start of a run, filled its queue of 32 and
+  waited for room with its interrupts off, stopped at the gate.
+  2b805325's opening logo is silent with it: the game asks for a tune, stops it about a second later and
+  fades it out by 6.9 seconds. With the 1 ms tick the tune played on to second 11; at a dozen other
+  paces and offsets it never starts (open: whether a board plays that first second).
 - **The serial link's timing:** its 500 kHz clock gives 41 edges a line (it was 82 before the sound board
   came, twice the rate). The PowerPC runs a whole line, then the sound boards run up to each of that
   line's edges in turn, so what the PowerPC reads of the 8251 is up to a line (41 us) late. MAME syncs

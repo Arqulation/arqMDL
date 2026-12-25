@@ -105,8 +105,8 @@ static struct M3 {
 	struct Eeprom93c46 eeprom;
 	struct Rtc72421 rtc;
 
-	// The serial link to the sound board, and MAME's stand-in for its interrupt (1 ms ticks while the
-	// control register's bit 5 is set).
+	// The serial link to the sound board, and when its interrupt next comes (while the control register's
+	// bit 5 is set).
 	struct I8251 uart;
 	bool soundIrqEnable;
 	uint64_t soundAt;
@@ -1359,7 +1359,16 @@ static void sysWrite(unsigned offset, uint64_t data, uint64_t mask) {
 	}
 }
 
-// ---- The sound board's serial link (its 8251) and MAME's stand-in for the sound board's interrupt
+// ---- The sound board's serial link (its 8251) and its interrupt
+//
+// The interrupt asks for the next byte: the games keep a queue of commands and send a byte at each. It
+// comes a byte's time after the last one was written (ten bits at 31,250 baud, 320 us), or a bit's time
+// after it's switched on with the link idle; a game's handler waits for it to clear after writing, so it
+// can't come back at once. MAME has a 1 ms tick in its place, a third of the link's rate: a set that
+// sends more than that at the start of a run fills its queue and waits for room with its interrupts off.
+static uint64_t soundByteCycles(void) {
+	return (uint64_t) cpuHz * 320 / 1000000;
+}
 
 static void uartTxd(int state) {
 	model2sndRxd(state);
@@ -1381,13 +1390,16 @@ static void soundWrite(unsigned offset, uint8_t data) {
 	case 0:
 		setIrq(0x40, false);
 		i8251Write(&m3.uart, 0, data);
+		m3.soundAt = now() + soundByteCycles();
 		model3Counts.uartBytes++;
 		break;
 	case 4:
 		i8251Write(&m3.uart, 1, data);
 		if (data & 0x20) {
 			m3.soundIrqEnable = true;
-			m3.soundAt = now() + cpuHz / 1000;
+			if (m3.soundAt <= now()) {
+				m3.soundAt = now() + soundByteCycles() / 10;
+			}
 		} else {
 			m3.soundIrqEnable = false;
 			setIrq(0x40, false);
@@ -1817,7 +1829,7 @@ static void ioWrite64(uint32_t a, uint64_t data, uint64_t mask) {
 // ---- Running
 
 // The PowerPC run up to a cycle, stopping at the board's own events on the way: the sound board's
-// interrupt (MAME's 1 ms timer) and the end of a Real3D DMA's busy time.
+// interrupt and the end of a Real3D DMA's busy time.
 static void runTo(uint64_t target) {
 	while (ppc.cycles < target && !ppc.halted) {
 		uint64_t stop = target;
@@ -1842,7 +1854,7 @@ static void runTo(uint64_t target) {
 		}
 		if (m3.soundIrqEnable && ppc.cycles >= m3.soundAt) {
 			setIrq(0x40, true);
-			m3.soundAt += cpuHz / 1000;
+			m3.soundAt += soundByteCycles();
 		}
 		if (m3.dmaBusy && ppc.cycles >= m3.dmaBusyUntil) {
 			m3.dmaBusy = 0;
