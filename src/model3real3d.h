@@ -80,11 +80,11 @@ enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIN
 	// and from these bits: its highlight's shape (3 bits), its detail texture (6 bits; both struct Tri's in
 	// model3real3d.c) and a texture that doesn't blend across its edges
 	M3_KIND_SHINE = 8, M3_KIND_MICRO = 11, M3_KIND_CLAMP_U = 17, M3_KIND_CLAMP_V = 18,
-	M3_KIND_CUT = 19 };  // (cut out: a clear texel takes a neighbour's colour before the filter)
+	M3_KIND_CUT = 19,  // (cut out: a clear texel takes a neighbour's colour before the filter)
+	M3_KIND_HALF = 20 };  // (which half of the checkerboard a translucent one is drawn on)
 // A field as the GPU draws it: the tile layers under the 3D (back) and over it (front, 0xff000000 where
 // none is drawn), both XRGB8888; the 3D's triangles (corners, three a triangle), by priority: priority
-// p's from start[p] to start[p + 1], with a cleared depth buffer, those that write depth first, in
-// order, then from alpha[p] those that don't; and the texture RAM as it was when they were made, with
+// p's from start[p] to start[p + 1], in order, with a cleared depth buffer; and the texture RAM as it was when they were made, with
 // the 32-row bands of it changed since the GPU last read it (bit page * 32 + band). polys is what to
 // draw: none, the last display list's again, or these.
 enum { MODEL3_PASSES = 8 };  // each priority twice: its polygons, then those over all of them
@@ -94,7 +94,7 @@ struct Model3Scene {
 	int polys;
 	struct Model3Corner* corners;
 	uint32_t cornerCount, cornerSpace;
-	uint32_t start[MODEL3_PASSES + 1], alpha[MODEL3_PASSES];
+	uint32_t start[MODEL3_PASSES + 1];
 	// The fog layer under the triangles (model3Real3dFill): its rectangle and premultiplied color, with
 	// its cover in the top byte (0: none)
 	int fillX, fillY, fillW, fillH;

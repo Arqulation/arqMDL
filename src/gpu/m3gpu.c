@@ -11,6 +11,7 @@
 
 #include "m2layer.frag.h"
 #include "m2layer.vert.h"
+#include "m3mix.frag.h"
 #include "m3poly.frag.h"
 #include "m3poly.vert.h"
 
@@ -23,6 +24,7 @@ struct M3Gpu {
 	GfxDevice* device;
 	int scale;
 	GfxProgram* poly;
+	GfxProgram* mix;
 	GfxProgram* layer;
 	GfxTexture* sheets;  // the texture RAM, 16-bit texels, sheet 1 below sheet 0
 	GfxTexture* back;
@@ -31,6 +33,7 @@ struct M3Gpu {
 	// premultiplied, its alpha what it leaves of the layers behind (1 where nothing is drawn), as
 	// model3real3d.c keeps its frame buffer's cover.
 	GfxTexture* polys;
+	GfxTexture* drawn;  // its pixels as drawn, before m3mix.frag
 	GfxTexture* depth;
 };
 
@@ -39,7 +42,7 @@ void m3gpuDestroy(struct M3Gpu* G) {
 		return;
 	}
 	GfxDevice* const D = G->device;
-	GfxTexture* textures[] = { G->sheets, G->back, G->front, G->polys, G->depth };
+	GfxTexture* textures[] = { G->sheets, G->back, G->front, G->polys, G->drawn, G->depth };
 	for (size_t i = 0; i < sizeof(textures) / sizeof(textures[0]); i++) {
 		if (textures[i]) {
 			gfxDestroyTexture(D, textures[i]);
@@ -47,6 +50,9 @@ void m3gpuDestroy(struct M3Gpu* G) {
 	}
 	if (G->poly) {
 		gfxDestroyProgram(D, G->poly);
+	}
+	if (G->mix) {
+		gfxDestroyProgram(D, G->mix);
 	}
 	if (G->layer) {
 		gfxDestroyProgram(D, G->layer);
@@ -69,6 +75,8 @@ struct M3Gpu* m3gpuCreate(GfxDevice* device, int scale, char* error, size_t erro
 	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
 	G->poly = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m3poly_vert), .fragment = GFX_CODE(m3poly_frag),
 		.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 4 * sizeof(float), .name = "arqMDL Real3D" });
+	G->mix = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m2layer_vert), .fragment = GFX_CODE(m3mix_frag),
+		.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 8 * sizeof(float), .name = "arqMDL Real3D mix" });
 	G->layer = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m2layer_vert), .fragment = GFX_CODE(m2layer_frag),
 		.bindings = { GFX_BIND_TEXTURE }, .constantBytes = sizeof(uint32_t), .name = "arqMDL Model 3 layers" });
 	int const w = WIDTH * G->scale, h = HEIGHT * G->scale;
@@ -76,8 +84,9 @@ struct M3Gpu* m3gpuCreate(GfxDevice* device, int scale, char* error, size_t erro
 	G->back = makeTexture(G, WIDTH, HEIGHT, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->front = makeTexture(G, WIDTH, HEIGHT, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->polys = makeTexture(G, w, h, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+	G->drawn = makeTexture(G, w, h, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 	G->depth = makeTexture(G, w, h, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
-	if (!G->poly || !G->layer || !G->sheets || !G->back || !G->front || !G->polys || !G->depth) {
+	if (!G->poly || !G->layer || !G->sheets || !G->back || !G->front || !G->polys || !G->drawn || !G->mix || !G->depth) {
 		snprintf(error, errorSize, "%s", gfxError(device));
 		m3gpuDestroy(G);
 		return NULL;
@@ -94,8 +103,8 @@ static void sendTextures(struct M3Gpu* G, struct Model3Scene* S) {
 	S->textureDirty = 0;
 }
 
-// The triangles into the 3D's picture, a priority at a time, each with its depth cleared: those that
-// write depth in order, then the translucent ones (already back to front)
+// The triangles into the 3D's picture, a priority at a time, each with its depth cleared, in order, then
+// mixed (m3mix.frag)
 static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 	GfxDevice* const D = G->device;
 	GfxRef corners = { 0 };
@@ -108,22 +117,10 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 	}
 	int const w = WIDTH * G->scale, h = HEIGHT * G->scale;
 	gfxBeginPass(D, &(struct GfxPass) {
-		.colors = { { G->polys, GFX_CLEAR, false, { 0, 0, 0, 1 } } },
+		.colors = { { G->drawn, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
 		.depth = { G->depth, GFX_CLEAR, true, { 1, 0, 0, 0 } },
 		.area = { 0, 0, w, h },
 	});
-	if (S->fill) {
-		// the fog layer under the triangles (model3real3d.c's fillFor), the rectangle held to the picture
-		int const s = G->scale;
-		int const x0 = S->fillX > 0 ? S->fillX : 0, y0 = S->fillY > 0 ? S->fillY : 0;
-		int const x1 = S->fillX + S->fillW < WIDTH ? S->fillX + S->fillW : WIDTH;
-		int const y1 = S->fillY + S->fillH < HEIGHT ? S->fillY + S->fillH : HEIGHT;
-		if (x1 > x0 && y1 > y0) {
-			uint32_t const c = S->fill;
-			gfxClearRect(D, 0, x0 * s, y0 * s, (x1 - x0) * s, (y1 - y0) * s, (float[4]) { (float) ((c >> 16) & 255) / 255.0f,
-				(float) ((c >> 8) & 255) / 255.0f, (float) (c & 255) / 255.0f, (float) (255 - (c >> 24)) / 255.0f });
-		}
-	}
 	if (S->cornerCount) {
 		gfxViewport(D, 0, 0, (float) w, (float) h);
 		struct GfxState state = {
@@ -131,10 +128,6 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 			.depthTest = true,
 			.depthWrite = true,
 			.depthCompare = GFX_LESS_EQUAL,
-			// the color blended by the pixel's own factor, and what it leaves of the layers behind by 1 less it
-			.blend = true,
-			.colorSrc = GFX_SRC_ALPHA, .colorDst = GFX_ONE_MINUS_SRC_ALPHA, .colorOp = GFX_ADD,
-			.alphaSrc = GFX_ZERO, .alphaDst = GFX_ONE_MINUS_SRC_ALPHA, .alphaOp = GFX_ADD,
 			.stride = sizeof(struct Model3Corner),
 			.attributes = {
 				{ GFX_FLOAT2, 0, offsetof(struct Model3Corner, x) },
@@ -147,28 +140,36 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 				{ GFX_FLOAT4, 7, offsetof(struct Model3Corner, spotStart) },  // (and the levels of detail)
 			},
 		};
-		struct GfxState translucent = state;
-		translucent.depthWrite = false;
 		float const k[4] = { 2.0f / WIDTH, 2.0f / HEIGHT, 0, 0 };
 		for (int pri = 0; pri < MODEL3_PASSES; pri++) {
-			uint32_t const first = S->start[pri], alpha = S->alpha[pri], end = S->start[pri + 1];
-			if (first == end) {
+			uint32_t const from = S->start[pri], to = S->start[pri + 1];
+			if (from == to) {
 				continue;
 			}
 			gfxClearRect(D, -1, 0, 0, w, h, (float[4]) { 1, 0, 0, 0 });
-			for (int pass = 0; pass < 2; pass++) {
-				uint32_t const from = pass ? alpha : first, to = pass ? end : alpha;
-				if (from == to) {
-					continue;
-				}
-				gfxUse(D, G->poly, pass ? &translucent : &state);
-				gfxConstants(D, k, sizeof(k));
-				gfxBindTexture(D, 0, G->sheets, (struct GfxSampler) { 0 });
-				gfxBindVertices(D, corners);
-				gfxDraw(D, (int) (to - from), (int) from);
-			}
+			gfxUse(D, G->poly, &state);
+			gfxConstants(D, k, sizeof(k));
+			gfxBindTexture(D, 0, G->sheets, (struct GfxSampler) { 0 });
+			gfxBindVertices(D, corners);
+			gfxDraw(D, (int) (to - from), (int) from);
 		}
 	}
+	gfxEndPass(D);
+	// the fog layer under the triangles (model3real3d.c's fillFor), and its rectangle
+	uint32_t const c = S->fill;
+	float const s = (float) G->scale;
+	float const mix[8] = { (float) ((c >> 16) & 255) / 255.0f, (float) ((c >> 8) & 255) / 255.0f, (float) (c & 255) / 255.0f,
+		(float) (c >> 24) / 255.0f, (float) S->fillX * s, (float) S->fillY * s, (float) (S->fillX + S->fillW) * s,
+		(float) (S->fillY + S->fillH) * s };
+	gfxBeginPass(D, &(struct GfxPass) {
+		.colors = { { G->polys, GFX_DISCARD, false, { 0, 0, 0, 0 } } },
+		.area = { 0, 0, w, h },
+	});
+	gfxViewport(D, 0, 0, (float) w, (float) h);
+	gfxUse(D, G->mix, &(struct GfxState) { .topology = GFX_TRIANGLES });
+	gfxConstants(D, mix, sizeof(mix));
+	gfxBindTexture(D, 0, G->drawn, (struct GfxSampler) { 0 });
+	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 	return true;
 }

@@ -1,8 +1,8 @@
 #version 450
 // A Real3D pixel, as model3real3d.c's spans make it (MAME's model3_renderer): the depth MAME's z buffer
 // holds, the texel from 1/w, u/w and v/w, bilinear from the decoded texture with its mirrored halves, and
-// the color's integer arithmetic. Blending with what is drawn is the GPU's (src alpha); the kinds that
-// write no depth are drawn with depth writes off.
+// the color's integer arithmetic. A translucent pixel is drawn on half of a checkerboard with its alpha, and
+// m3mix.frag blends it with its neighbours.
 layout(location = 0) in vec4 vP;
 layout(location = 1) in float vIn;
 layout(location = 2) flat in uvec4 vA;
@@ -295,6 +295,17 @@ vec4 shade(uvec4 c, int in8, float alpha) {
 	return vec4(vec3((o.yzw * j + fch * k) >> 8) / 255.0, alpha);
 }
 
+// A translucent polygon's alpha, 0 to 255, as model3real3d.c's onHalf
+float onHalf(uint fa) {
+	if (fa >= 255u) {
+		return 1.0;
+	}
+	if (fa < 8u || ((uint(gl_FragCoord.x) + uint(gl_FragCoord.y) + 1u) & 1u) != field(vA.y, 20u, 1u)) {
+		discard;
+	}
+	return float(fa) / 255.0;
+}
+
 void main() {
 	// w times 2^-34: exact, so every w keeps its order, and below the cleared 1.0 as MAME's are below its
 	// cleared 1e10
@@ -309,7 +320,7 @@ void main() {
 	if (kind == SOLID_TRANS) {
 		uint t = vA.w;
 		uint trans = ((t << 3) | (t >> 2)) & 255u;
-		o = shade(color, in8, trans == 255u ? 1.0 : float(max(trans, shineAt())) / 256.0);
+		o = shade(color, in8, onHalf(trans == 255u ? 255u : max(trans, shineAt())));
 		return;
 	}
 	uvec4 tx = texFetch();
@@ -325,12 +336,12 @@ void main() {
 	} else {
 		// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
 		uint fa = ((field(vA.x, OWN_ALPHA, 1u) != 0u ? tx.x : 255u) * vA.w) >> 5;
-		if (fa == 0u) {
+		if (fa < 8u) {
 			discard;
 		}
-		if (vA.w < 32u || (field(vA.x, OWN_ALPHA, 1u) != 0u && tx.x < 255u)) {
+		if (fa < 255u) {
 			fa = max(fa, shineAt());
 		}
-		o = shade((vA.z & 0xffffffu) != 0xffffffu ? scaleBy(tx, color) : tx, in8, float(fa) / 256.0);
+		o = shade((vA.z & 0xffffffu) != 0xffffffu ? scaleBy(tx, color) : tx, in8, onHalf(fa));
 	}
 }

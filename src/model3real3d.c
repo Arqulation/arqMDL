@@ -31,8 +31,7 @@ enum {
 	FB_W = 496,
 	FB_H = 384,
 	SHEET = 2048 * 1024,     // a texture sheet's texels
-	TRI_BUFFER = 50000,      // MAME's TRI_BUFFER_SIZE and TRI_ALPHA_BUFFER_SIZE
-	TRI_ALPHA_BUFFER = 15000,
+	TRI_BUFFER = 65000,      // MAME's TRI_BUFFER_SIZE and TRI_ALPHA_BUFFER_SIZE together
 	MATRIX_STACK = 256,
 	NODE_BUDGET = 1 << 20,   // culling nodes walked in a frame at most (MAME has no limit: a loop would hang it)
 	VIEWPORT_DEPTH = 64,     // viewports linked before this one, at most (likewise)
@@ -119,31 +118,6 @@ static inline uint32_t scaleBy(uint32_t c, uint32_t by) {
 	uint32_t o = 0;
 	for (int s = 0; s < 32; s += 8) {
 		o |= ((((c >> s) & 0xff) * ((by >> s) & 0xff)) >> 8) << s;
-	}
-	return o;
-#endif
-}
-
-// rgbaint_t's blend: factor 256ths of c, the rest of other.
-static inline uint32_t blend(uint32_t c, uint32_t other, uint8_t factor) {
-#if defined(__SSE2__)
-	__m128i const z = _mm_setzero_si128();
-	__m128i const p = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int) c), z),
-		_mm_set1_epi16(factor)), _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int) other), z),
-		_mm_set1_epi16((short) (256 - factor))));
-	__m128i const r = _mm_srli_epi16(p, 8);
-	return (uint32_t) _mm_cvtsi128_si32(_mm_packus_epi16(r, r));
-#elif defined(__ARM_NEON)
-	uint8x8_t const a = vreinterpret_u8_u32(vdup_n_u32(c)), b = vreinterpret_u8_u32(vdup_n_u32(other));
-	uint8x8_t const f = vdup_n_u8(factor);
-	// b times 256 - f, plus a times f
-	uint16x8_t const p = vmlal_u8(vmlsl_u8(vshll_n_u8(b, 8), b, f), a, f);
-	return vget_lane_u32(vreinterpret_u32_u8(vshrn_n_u16(p, 8)), 0);
-#else
-	uint32_t const f1 = factor, f2 = 256 - f1;
-	uint32_t o = 0;
-	for (int s = 0; s < 32; s += 8) {
-		o |= ((((c >> s) & 0xff) * f1 + ((other >> s) & 0xff) * f2) >> 8) << s;
 	}
 	return o;
 #endif
@@ -716,6 +690,8 @@ struct Tri {
 	// is taken times for its depth (a layered one's, a little nearer)
 	int order;
 	float depth;
+	bool clear;  // translucent: drawn on half of a checkerboard, and which
+	uint8_t half;
 	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
@@ -747,9 +723,9 @@ static struct {
 	float perScale;  // 1 over the size of modelScale (1 for a scale of 0 or not a number)
 	bool noCulling;
 	int port;  // the viewport's, in ports
-	int triCount, alphaCount;
+	int triCount;
 	// where each pass's start, and after them the ends: a priority's own, then its over-all ones (order bit 1)
-	int triIndex[MODEL3_PASSES + 1], alphaIndex[MODEL3_PASSES + 1];
+	int triIndex[MODEL3_PASSES + 1];
 	bool ordered;  // some triangle of the priority has an order
 	// Every viewport drawn this frame, for the fog layer (fillFor)
 	struct Port {
@@ -769,7 +745,7 @@ static struct {
 	int portCount;
 } w;
 
-static struct Tri tris[TRI_BUFFER], alphaTris[TRI_ALPHA_BUFFER];
+static struct Tri tris[TRI_BUFFER];
 static float zb[FB_W * FB_H];
 
 // MAME's get_memory_pointer, word by word: the display list's RAM (from 0x800000) or the culling RAM.
@@ -941,16 +917,14 @@ struct Vertex {
 
 static bool sunBelow;  // the sun's light can go below 0 (model3Real3dRender)
 
-static struct Tri* pushTri(bool alpha) {
-	if (!alpha) {
-		return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
-	}
-	return w.alphaCount < TRI_ALPHA_BUFFER ? &alphaTris[w.alphaCount++] : NULL;
+static struct Tri* pushTri(void) {
+	return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
 }
 
-// Puts count triangles in the order of the four orders given (struct Tri's), as they came within each, or
-// the layered ones last first; how many come before the over-all ones. Without memory they stay as they are.
-static int inOrder(struct Tri* t, int count, const int* orders, bool layeredBack) {
+// Puts count triangles in their order (struct Tri's), as they came within each but the layered ones last
+// first, as the first of several on a pixel stays; how many come before the over-all ones. Without memory
+// they stay as they are.
+static int inOrder(struct Tri* t, int count) {
 	struct Tri* const from = count > 0 ? malloc(sizeof(*from) * (size_t) count) : NULL;
 	if (!from) {
 		return count;
@@ -959,10 +933,10 @@ static int inOrder(struct Tri* t, int count, const int* orders, bool layeredBack
 	int at = 0, over = 0;
 	for (int k = 0; k < 4; k++) {
 		over = k == 2 ? at : over;
-		bool const back = layeredBack && (orders[k] & 1);
+		bool const back = (k & 1) != 0;
 		for (int i = 0; i < count; i++) {
 			const struct Tri* const f = &from[back ? count - 1 - i : i];
-			if (f->order == orders[k]) {
+			if (f->order == k) {
 				t[at++] = *f;
 			}
 		}
@@ -1297,7 +1271,7 @@ static void drawModel(uint32_t addr) {
 		// cut out: a 4-4-4-4 texture isn't, its 16 steps of alpha being used or not as its modes say
 		// (Supermodel's reading)
 		bool const cut = (header[6] & 0x80000000) && !(textured && ((header[6] >> 7) & 7) == 7);
-		// translucent, or any transparency: drawn after, back to front. A texture's own alpha is used
+		// translucent, or any transparency (mixRow). A texture's own alpha is used
 		// when any of the three translucency mode bits is set (Supermodel's reading; MAME takes bit 0
 		// only, which drew a mode 2 or 4 texture's clear texels as solid squares).
 		// So is a cut out texture's edge with header[1] bit 7: translucent as filtered, not cut.
@@ -1394,7 +1368,7 @@ static void drawModel(uint32_t addr) {
 				((header[6] & 0x80000000) && format >= 1 && format <= 4 ? 1u << M3_TEX_CONTOUR : 0);
 		}
 		for (int i = 2; i < n; i++) {
-			struct Tri* const t = pushTri(alpha);
+			struct Tri* const t = pushTri();
 			if (!t) {
 				return;
 			}
@@ -1408,6 +1382,8 @@ static void drawModel(uint32_t addr) {
 			t->order = ((header[6] & 0x8) ? 1 : 0) | ((header[6] & 0x10) ? 2 : 0);
 			t->depth = (header[6] & 0x8) ? 512.0f / 513.0f : 1.0f;
 			w.ordered |= t->order != 0;
+			t->clear = alpha;
+			t->half = (uint8_t) (header[6] >> 17 & 1);
 			t->shine = shine;
 			t->shineK = shineK;
 			t->transparency = transparency;
@@ -1712,6 +1688,7 @@ struct TriData {
 	uint32_t fogRB, fogG;  // the fog color's red and blue, and its green
 	const struct Port* spot;  // its viewport's spotlight (NULL: none)
 	float lodK;  // its texture's level of detail (struct Tri's)
+	uint8_t half;  // a translucent one's half of the checkerboard
 	int shine;  // its highlight: struct Tri's, and the cosine across the picture, from its corners
 	float shineK, shine0, shineX, shineY;
 	const struct Tex* micro;  // its detail texture (NULL: none), its scale and blend as shifts, and its level
@@ -1848,6 +1825,13 @@ static bool anyFog(const struct Tri* tri) {
 	float const f = tri->fogStart + (far * 1.01f * tri->fogDensity);
 	return !(f * tri->fogI * 256.0f < 0.25f);
 }
+
+// A pixel as drawn, before the rows are mixed (mixRow), is the color, and in the top byte 0 for nothing, 255 for
+// solid or a translucent pixel's alpha. Each row's part that a translucent polygon crosses, first to last (none:
+// the last is under the first; each written by the band that draws the row):
+static struct {
+	int16_t first, last;
+} mixed[FB_H];
 
 typedef void (*SpanFn)(uint32_t* fb, int y, int x0, int x1, const float* start, const float* dpdx, const struct TriData* d);
 
@@ -2041,18 +2025,34 @@ static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const
 	}
 }
 
+// Whether a translucent polygon draws a pixel of alpha fa (0 to 255): one that isn't solid only on its half
+// of a checkerboard, and none under a 32nd (mixRow)
+static inline bool onHalf(uint32_t fa, const struct TriData* td, int x, int y) {
+	if (fa >= 0xff) {
+		return true;
+	}
+	return fa >= 8 && ((x + y + 1) & 1) == td->half;
+}
+
+// A translucent polygon's span, of pixels x0 to before x1
+static inline void mixes(int y, int x0, int x1) {
+	mixed[y].first = (int16_t) (x0 < mixed[y].first ? x0 : mixed[y].first);
+	mixed[y].last = (int16_t) (x1 > mixed[y].last + 1 ? x1 - 1 : mixed[y].last);
+}
+
 static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	uint32_t* const row = fb + y * FB_W;
 	float* const zrow = zb + y * FB_W;
 	float z = s[0], in = s[1], ooz = s[2];
 	int const trans = (td->transparency << 3) | (td->transparency >> 2);
+	mixes(y, x0, x1);
 	for (int x = x0; x < x1; x++) {
 		if (z <= zrow[x]) {
-			uint32_t c = shaded(td->color, td, in, x, y, ooz) | 0xff000000;
-			if (trans != 0xff) {
-				c = blend(c, row[x], (uint8_t) shineAlpha(td, (uint32_t) trans, x, y));  // (and the pixel's cover, in the top byte)
+			uint32_t const fa = trans != 0xff ? shineAlpha(td, (uint32_t) trans, x, y) : 0xff;
+			if (onHalf(fa, td, x, y)) {
+				row[x] = (shaded(td->color, td, in, x, y, ooz) & 0xffffff) | fa << 24;
+				zrow[x] = z;
 			}
-			row[x] = c;
 		}
 		in += d[1];
 		ooz += d[2];
@@ -2098,10 +2098,14 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				// translucent by its transparency alone had its texture's clear texels drawn as holes: a
 				// floor of tiles became a grid of dots)
 				uint32_t const ta = (td->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? tx >> 24 : 0xff;
-				uint32_t const fa = (ta * (uint32_t) td->transparency) >> 5;
-				if (fa != 0) {
-					uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
-					row[x] = blend(c | 0xff000000, row[x], (uint8_t) (td->transparency < 32 || ta < 0xff ? shineAlpha(td, fa, x, y) : fa));
+				uint32_t fa = (ta * (uint32_t) td->transparency) >> 5;
+				if (fa >= 8) {
+					fa = fa < 0xff ? shineAlpha(td, fa, x, y) : fa;
+					if (onHalf(fa, td, x, y)) {
+						uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
+						row[x] = (c & 0xffffff) | fa << 24;
+						zrow[x] = z;
+					}
 				}
 				break;
 			}
@@ -2128,6 +2132,7 @@ static void spanTexContour(uint32_t* fb, int y, int x0, int x1, const float* s, 
 }
 
 static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	mixes(y, x0, x1);
 	spanTex(fb, y, x0, x1, s, d, td, TEX_ALPHA);
 }
 
@@ -2179,7 +2184,8 @@ static void texturesFor(struct Tri* t, int count) {
 	}
 }
 
-static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struct Rows* rows) {
+static void drawTri(uint32_t* fb, const struct Tri* tri, const struct Rows* rows) {
+	bool const alpha = tri->clear;
 	struct RVtx v[3];
 	const struct Tex* const texture = tri->tex;
 	if ((tri->param & TP_TEXTURE) && !texture) {
@@ -2192,7 +2198,7 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 		tri->fogColor & 0xff00,
 		// (the spotlight's light only on a lit polygon, its fog only with fog)
 		port && ((port->spotColor && port->spotExtent > 0.0f && (tri->param & TP_LIT)) || (port->spotFog && fog)) ? port : NULL,
-		tri->lodK, tri->shine, tri->shineK, 0.0f, 0.0f, 0.0f, tri->microTex,
+		tri->lodK, tri->half, tri->shine, tri->shineK, 0.0f, 0.0f, 0.0f, tri->microTex,
 		1 << ((tri->micro >> 4) & 3), (int) ((tri->micro >> 4) & 3), tri->microK};
 	if (tri->shine && tri->shine < 5) {
 		const struct ClipVertex *const a = &tri->v[0], *const b = &tri->v[1], *const c = &tri->v[2];
@@ -2235,7 +2241,8 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 static struct Model3Scene* scene;
 static bool listNew, anyList;  // a display list made since the last field, and since power-on
 
-static void addCorners(const struct Tri* tri, bool alpha) {
+static void addCorners(const struct Tri* tri) {
+	bool const alpha = tri->clear;
 	if (scene->cornerCount + 3 > scene->cornerSpace) {
 		uint32_t const space = scene->cornerSpace ? scene->cornerSpace * 2 : 3 * 4096;
 		struct Model3Corner* const more = realloc(scene->corners, sizeof(*more) * space);
@@ -2271,7 +2278,7 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
 		*c = (struct Model3Corner) {v->x, v->y, v->w * tri->depth, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
 			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE | tri->micro << M3_KIND_MICRO |
-				((tri->param & TP_ALPHA_TEST) ? 1u << M3_KIND_CUT : 0) |
+				(uint32_t) tri->half << M3_KIND_HALF | ((tri->param & TP_ALPHA_TEST) ? 1u << M3_KIND_CUT : 0) |
 				((tri->param & TP_CLAMP_U) ? 1u << M3_KIND_CLAMP_U : 0) | ((tri->param & TP_CLAMP_V) ? 1u << M3_KIND_CLAMP_V : 0),
 				 tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
 			tri->fogDensity, tri->fogI, tri->fogColor, spot, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, tri->lodK, tri->microK};
@@ -2294,15 +2301,9 @@ static void toScene(const struct M3Real3D* r) {
 	texDirty = 0;
 	scene->cornerCount = 0;
 	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
-		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
-		int const count = w.triIndex[pri + 1] - ti, alphaCount = w.alphaIndex[pri + 1] - tia;
 		scene->start[pri] = scene->cornerCount;
-		for (int t = 0; t < count; t++) {
-			addCorners(&tris[ti + t], false);
-		}
-		scene->alpha[pri] = scene->cornerCount;
-		for (int t = alphaCount - 1; t >= 0; t--) {
-			addCorners(&alphaTris[tia + t], true);
+		for (int t = w.triIndex[pri]; t < w.triIndex[pri + 1]; t++) {
+			addCorners(&tris[t]);
 		}
 	}
 	scene->start[MODEL3_PASSES] = scene->cornerCount;
@@ -2318,7 +2319,6 @@ void model3Real3dScene(struct Model3Scene* s) {
 		s->textureDirty = ~0ull;
 		s->cornerCount = 0;
 		memset(s->start, 0, sizeof(s->start));
-		memset(s->alpha, 0, sizeof(s->alpha));
 	}
 }
 
@@ -2517,25 +2517,141 @@ static uint32_t fillFor(int* rect) {
 	return 0;
 }
 
-// The fog layer into the frame buffer, the rectangle held to it
-static void fill(uint32_t* fb, const int* rect, uint32_t c) {
-	int const x0 = rect[0] > 0 ? rect[0] : 0, y0 = rect[1] > 0 ? rect[1] : 0;
-	int const x1 = rect[0] + rect[2] < FB_W ? rect[0] + rect[2] : FB_W;
-	int const y1 = rect[1] + rect[3] < FB_H ? rect[1] + rect[3] : FB_H;
-	for (int y = y0; y < y1; y++) {
-		for (int x = x0; x < x1; x++) {
-			fb[y * FB_W + x] = c;
-		}
+// The Real3D draws a translucent polygon on half of a checkerboard (header word 6's bit 17 says which), and its
+// output filter blends each pixel with its neighbours, which hold what is behind it (Supermodel's reading; MAME
+// sorts them back to front and blends each over the frame buffer). So a row of the frame buffer from the
+// pixels drawn (premultiplied, its cover in the top byte):
+// - a translucent pixel goes over the average of its four neighbours;
+// - or, with a translucent one among those (a polygon on the other half), the two are mixed, solid;
+// - any other with two or more translucent neighbours is behind them, and goes under their average.
+// Under it all is the fog layer (fill, in rect), where nothing is drawn.
+struct Mix {
+	uint32_t c[4];  // blue, green, red and the cover (or a translucent pixel's alpha), summed
+	uint32_t n;
+};
+
+static inline void addMix(struct Mix* m, uint32_t c) {
+	for (int k = 0; k < 4; k++) {
+		m->c[k] += (c >> (k * 8)) & 0xff;
 	}
+	m->n++;
+}
+
+static uint32_t mixOver(const struct Mix* over, const struct Mix* under) {
+	uint32_t const on = over->n, un = under->n ? under->n : 1, a = (over->c[3] + (on >> 1)) / on;
+	uint32_t o = 0;
+	for (int k = 0; k < 4; k++) {
+		uint32_t const f = k < 3 ? (over->c[k] + (on >> 1)) / on : 255, b = (under->c[k] + (un >> 1)) / un;
+		o |= ((f * a + b * (255 - a) + 127) / 255) << (k * 8);
+	}
+	return o;
+}
+
+// The average of four colors, and one over another by a (0 to 255), as mixOver's: two channels at a time, none
+// reaching 2^16. (x + 1 + (x >> 8)) >> 8 is x / 255 for every x below 65535.
+static inline uint32_t average4(const uint32_t* c) {
+	uint32_t const rb = (c[0] & 0xff00ff) + (c[1] & 0xff00ff) + (c[2] & 0xff00ff) + (c[3] & 0xff00ff) + 0x20002;
+	uint32_t const ag = (c[0] >> 8 & 0xff00ff) + (c[1] >> 8 & 0xff00ff) + (c[2] >> 8 & 0xff00ff) +
+		(c[3] >> 8 & 0xff00ff) + 0x20002;
+	return (rb >> 2 & 0xff00ff) | (ag >> 2 & 0xff00ff) << 8;
+}
+
+static inline uint32_t overSolid(uint32_t f, uint32_t b) {
+	uint32_t const a = f >> 24, j = 255 - a;
+	uint32_t const rb = ((f & 0xff00ff) * a) + ((b & 0xff00ff) * j) + 0x7f007f;
+	uint32_t const g = ((f >> 8 & 0xff) * a) + ((b >> 8 & 0xff) * j) + 0x7f;
+	return 0xff000000 | (((rb + 0x10001 + (rb >> 8 & 0xff00ff)) >> 8) & 0xff00ff) | (((g + 1 + (g >> 8)) >> 8) << 8);
+}
+
+// In place: up is the row above as it was drawn, and what it returns is this one's
+static const uint32_t* mixRow(uint32_t* fb, int y, const uint32_t* up, const int* rect, uint32_t fill) {
+	static uint32_t saved[2][FB_W];
+	uint32_t* const to = fb + y * FB_W;
+	const uint32_t* const down = to + FB_W;
+	// (the part with a translucent pixel on it or beside it)
+	int first = mixed[y].first - 1, last = mixed[y].last + 1;
+	for (int ny = y > 0 ? y - 1 : 1; ny < FB_H && ny <= y + 1; ny += 2) {
+		first = mixed[ny].first < first ? mixed[ny].first : first;
+		last = mixed[ny].last > last ? mixed[ny].last : last;
+	}
+	first = first > 0 ? first : 0;
+	last = last < FB_W ? last : FB_W - 1;
+	if (!fill && first > last) {
+		return to;
+	}
+	uint32_t* const row = saved[y & 1];
+	memcpy(row, to, sizeof(*to) * FB_W);
+	for (int x = fill ? 0 : first; x < (fill ? FB_W : last + 1); x++) {
+#define SOLID(c, px, py) ((c) >> 24 ? (c) : (px) >= rect[0] && (px) < rect[0] + rect[2] && (py) >= rect[1] && \
+	(py) < rect[1] + rect[3] ? fill : 0)
+#define CLEAR(c) ((c) >> 24 != 0 && (c) >> 24 != 255)
+		uint32_t const c = row[x];
+		if (x < first || x > last) {
+			to[x] = SOLID(c, x, y);
+			continue;
+		}
+		uint32_t const next[4] = {x > 0 ? row[x - 1] : 0, x + 1 < FB_W ? row[x + 1] : 0, y > 0 ? up[x] : 0,
+			y + 1 < FB_H ? down[x] : 0};
+		bool const clear = CLEAR(c);
+		// (nearly every pixel: its neighbours all solid, or it solid and they all translucent)
+		if ((next[0] & next[1] & next[2] & next[3]) >> 24 == 255) {
+			to[x] = clear ? overSolid(c, average4(next)) : SOLID(c, x, y);
+			continue;
+		}
+		if (c >> 24 == 255 && CLEAR(next[0]) && CLEAR(next[1]) && CLEAR(next[2]) && CLEAR(next[3])) {
+			to[x] = overSolid(average4(next), c);
+			continue;
+		}
+		int const clears = CLEAR(next[0]) + CLEAR(next[1]) + CLEAR(next[2]) + CLEAR(next[3]);
+		if (!clear && clears < 2) {
+			to[x] = SOLID(c, x, y);
+			continue;
+		}
+		struct Mix over = {{0}, 0}, under = {{0}, 0};
+		for (int k = 0; k < 4; k++) {
+			int const nx = x + (k == 0 ? -1 : k == 1 ? 1 : 0), ny = y + (k == 2 ? -1 : k == 3 ? 1 : 0);
+			if (nx < 0 || nx >= FB_W || ny < 0 || ny >= FB_H) {
+				continue;
+			}
+			if (CLEAR(next[k])) {
+				addMix(&over, next[k]);
+			} else if (clear && !clears) {
+				addMix(&under, SOLID(next[k], nx, ny));
+			}
+		}
+		if (!clear) {
+			addMix(&under, SOLID(c, x, y));
+			to[x] = mixOver(&over, &under);
+		} else if (!clears) {
+			addMix(&over, c);
+			to[x] = mixOver(&over, &under);
+		} else {
+			// (each by its alpha and what the other leaves, in 510ths)
+			uint32_t const n = over.n, na = over.c[3] / n, ca = c >> 24;
+			bool const first = ((x + y + 1) & 1) == 0;
+			uint32_t const wn = first ? na + 255 - ca : 510 - (ca + 255 - na);
+			uint32_t o = 0xff000000;
+			for (int k = 0; k < 3; k++) {
+				o |= ((((c >> (k * 8)) & 0xff) * (510 - wn) + over.c[k] / n * wn + 255) / 510) << (k * 8);
+			}
+			to[x] = o;
+		}
+#undef SOLID
+#undef CLEAR
+	}
+	return row;
 }
 
 // The display list walked and drawn: into the frame buffer, or into the scene for the GPU
 static void traverse(struct M3Real3D* r) {
 	if (!scene) {
 		memset(r->fb, 0, sizeof(r->fb));
+		for (int y = 0; y < FB_H; y++) {
+			mixed[y].first = FB_W, mixed[y].last = -1;
+		}
 	}
 	w.r = r;
-	w.triCount = w.alphaCount = 0;
+	w.triCount = 0;
 	memset(w.stack[0], 0, sizeof(Matrix));
 	for (int k = 0; k < 4; k++) {
 		w.stack[0][k][k] = 1.0f;
@@ -2545,20 +2661,15 @@ static void traverse(struct M3Real3D* r) {
 	w.nodes = 0;
 	w.portCount = 0;
 	for (int pri = 0; pri < 4; pri++) {
-		int const ti = w.triIndex[pri * 2] = w.triCount, tia = w.alphaIndex[pri * 2] = w.alphaCount;
+		int const ti = w.triIndex[pri * 2] = w.triCount;
 		w.ordered = false;
 		drawViewport(pri, 0x800000, 0);
 		w.triIndex[(pri * 2) + 1] = w.triCount;
-		w.alphaIndex[(pri * 2) + 1] = w.alphaCount;
 		if (w.ordered) {
-			// Those that write depth: layered ones after the rest, last first, as the first of several on a
-			// pixel stays; the others are drawn from their last, so layered ones go before the rest.
-			w.triIndex[(pri * 2) + 1] = ti + inOrder(&tris[ti], w.triCount - ti, (const int[4]) {0, 1, 2, 3}, true);
-			w.alphaIndex[(pri * 2) + 1] = tia + inOrder(&alphaTris[tia], w.alphaCount - tia, (const int[4]) {1, 0, 3, 2}, false);
+			w.triIndex[(pri * 2) + 1] = ti + inOrder(&tris[ti], w.triCount - ti);
 		}
 	}
 	w.triIndex[MODEL3_PASSES] = w.triCount;
-	w.alphaIndex[MODEL3_PASSES] = w.alphaCount;
 	int rect[4] = {0, 0, 0, 0};
 	uint32_t const layer = fillFor(rect);
 	if (scene) {
@@ -2567,11 +2678,7 @@ static void traverse(struct M3Real3D* r) {
 		toScene(r);
 		return;
 	}
-	if (layer) {
-		fill(r->fb, rect, layer);
-	}
 	texturesFor(tris, w.triCount);
-	texturesFor(alphaTris, w.alphaCount);
 	drawn = r;
 	if (twoBands) {
 		atomic_store(&bandNext, 0);
@@ -2592,14 +2699,17 @@ static void traverse(struct M3Real3D* r) {
 	} else {
 		drawRows(r, &(struct Rows) {0, FB_H});
 	}
+	const uint32_t* up = NULL;
+	for (int y = 0; y < FB_H; y++) {
+		up = mixRow(r->fb, y, up, rect, layer);
+	}
 }
 
 // The triangles by priority, on a band's rows (each priority on a cleared z buffer).
 static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
-		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
-		int const count = w.triIndex[pri + 1] - ti, alphaCount = w.alphaIndex[pri + 1] - tia;
-		if (count > 0 || alphaCount > 0) {
+		int const ti = w.triIndex[pri], count = w.triIndex[pri + 1] - ti;
+		if (count > 0) {
 			for (int32_t y = rows->top; y < rows->bottom; y++) {
 				for (int k = 0; k < FB_W; k++) {
 					zb[y * FB_W + k] = 10000000000.0f;
@@ -2609,13 +2719,7 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 			for (int t = 0; t < count; t++) {
 				const struct Tri* const tri = &tris[ti + t];
 				if (tri->top < rows->bottom && tri->bottom > rows->top) {
-					drawTri(r->fb, tri, false, rows);
-				}
-			}
-			for (int t = alphaCount - 1; t >= 0; t--) {
-				const struct Tri* const tri = &alphaTris[tia + t];
-				if (tri->top < rows->bottom && tri->bottom > rows->top) {
-					drawTri(r->fb, tri, true, rows);
+					drawTri(r->fb, tri, rows);
 				}
 			}
 		}

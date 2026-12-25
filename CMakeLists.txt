@@ -217,7 +217,8 @@ if(ARQ_MDL_GPU)
 	target_compile_options(arq_mdl_gpu PRIVATE -O2)
 	target_compile_definitions(arq_mdl_gpu PUBLIC ARQ_MDL_GPU)
 	arqulators_spirv(arq_mdl_gpu src/gpu/shaders/m2poly.vert src/gpu/shaders/m2poly.frag src/gpu/shaders/m2layer.vert
-		src/gpu/shaders/m2layer.frag src/gpu/shaders/m3poly.vert src/gpu/shaders/m3poly.frag)
+		src/gpu/shaders/m2layer.frag src/gpu/shaders/m3poly.vert src/gpu/shaders/m3poly.frag
+		src/gpu/shaders/m3mix.frag)
 	set(ARQ_MDL_LINKER_LANGUAGE CXX)
 endif()
 
