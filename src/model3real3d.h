@@ -85,13 +85,14 @@ enum { M3_KIND_SOLID, M3_KIND_SOLID_TRANS, M3_KIND_TEX, M3_KIND_COLORMOD, M3_KIN
 // order, then from alpha[p] those that don't; and the texture RAM as it was when they were made, with
 // the 32-row bands of it changed since the GPU last read it (bit page * 32 + band). polys is what to
 // draw: none, the last display list's again, or these.
+enum { MODEL3_PASSES = 8 };  // each priority twice: its polygons, then those over all of them
 enum { M3_POLYS_NONE, M3_POLYS_AGAIN, M3_POLYS_NEW };
 struct Model3Scene {
 	uint32_t back[496 * 384], front[496 * 384];
 	int polys;
 	struct Model3Corner* corners;
 	uint32_t cornerCount, cornerSpace;
-	uint32_t start[5], alpha[4];
+	uint32_t start[MODEL3_PASSES + 1], alpha[MODEL3_PASSES];
 	// The fog layer under the triangles (model3Real3dFill): its rectangle and premultiplied color, with
 	// its cover in the top byte (0: none)
 	int fillX, fillY, fillW, fillH;

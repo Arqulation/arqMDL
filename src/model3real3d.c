@@ -711,6 +711,11 @@ struct Tri {
 	uint32_t micro;
 	float microK;
 	const struct Tex* microTex;
+	// its order among its viewport priority's (Supermodel's reading; MAME has neither): bit 1, over all the
+	// others, whatever their depth; bit 0, layered: on the surface it lies on, after the rest; and what its w
+	// is taken times for its depth (a layered one's, a little nearer)
+	int order;
+	float depth;
 	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
@@ -742,7 +747,9 @@ static struct {
 	bool noCulling;
 	int port;  // the viewport's, in ports
 	int triCount, alphaCount;
-	int triIndex[4], alphaIndex[4];
+	// where each pass's start, and after them the ends: a priority's own, then its over-all ones (order bit 1)
+	int triIndex[MODEL3_PASSES + 1], alphaIndex[MODEL3_PASSES + 1];
+	bool ordered;  // some triangle of the priority has an order
 	// Every viewport drawn this frame, for the fog layer (fillFor)
 	struct Port {
 		int pri, x, y, width, height;
@@ -936,6 +943,29 @@ static struct Tri* pushTri(bool alpha) {
 		return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
 	}
 	return w.alphaCount < TRI_ALPHA_BUFFER ? &alphaTris[w.alphaCount++] : NULL;
+}
+
+// Puts count triangles in the order of the four orders given (struct Tri's), as they came within each, or
+// the layered ones last first; how many come before the over-all ones. Without memory they stay as they are.
+static int inOrder(struct Tri* t, int count, const int* orders, bool layeredBack) {
+	struct Tri* const from = count > 0 ? malloc(sizeof(*from) * (size_t) count) : NULL;
+	if (!from) {
+		return count;
+	}
+	memcpy(from, t, sizeof(*from) * (size_t) count);
+	int at = 0, over = 0;
+	for (int k = 0; k < 4; k++) {
+		over = k == 2 ? at : over;
+		bool const back = layeredBack && (orders[k] & 1);
+		for (int i = 0; i < count; i++) {
+			const struct Tri* const f = &from[back ? count - 1 - i : i];
+			if (f->order == orders[k]) {
+				t[at++] = *f;
+			}
+		}
+	}
+	free(from);
+	return over;
 }
 
 // The light's term for a normal: the normal through the model's transform (a row times it, as the
@@ -1216,6 +1246,10 @@ static void drawModel(uint32_t addr) {
 			transparency = (int) (a + 0.5f);
 		}
 
+		if ((header[0] & 0x300) == 0x200) {
+			transparency /= 2;  // (drawn at half, Supermodel's reading)
+		}
+
 		for (int i = 0; i < n; i++) {
 			float const vect[4] = {vertex[i].x, vertex[i].y, vertex[i].z, 1.0f};
 			float p[4];
@@ -1294,9 +1328,13 @@ static void drawModel(uint32_t addr) {
 				clip[i].p[3] = shine ? dot : 0.0f;
 				dot = dot > 0.0f ? dot : 0.0f;  // (MAME's std::max(dot, 0.0f): a NaN stays)
 				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
-				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f ? 255.0f : intensity;
+				// (past full only on Step 1.5 and later: Supermodel's reading; MAME holds every one to it)
+				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f && step < 0x15 ? 255.0f : intensity;
 			} else {
-				intensity = 255.0f;
+				// Step 1.5's luminous polygons are brighter than their color: by half, or a fixed-shaded one
+				// by its own light and the ambient's (Supermodel's reading)
+				intensity = step != 0x15 ? 255.0f : (fixedShade ? 1.0f + vertex[i].shade + w.ambient : 1.5f) * 255.0f;
+				intensity = intensity > 0.0f ? intensity : 0.0f;
 			}
 			clip[i].p[2] = intensity;
 		}
@@ -1338,7 +1376,9 @@ static void drawModel(uint32_t addr) {
 			// translucent, or any transparency: drawn after, back to front. A texture's own alpha is used
 			// when any of the three translucency mode bits is set (Supermodel's reading; MAME takes bit 0
 			// only, which drew a mode 2 or 4 texture's clear texels as solid squares).
-			bool const alpha = (header[6] & 0x1) || ((header[6] & 0x800000) == 0) ||
+			// So is a cut out texture's edge with header[1] bit 7: translucent as filtered, not cut.
+			bool const alpha = (header[6] & 0x1) || transparency < 32 ||
+				((header[6] & 0x80000400) == 0x80000400 && (header[1] & 0x80)) ||
 				((header[6] & 0x6) && (header[6] & 0x400));
 			struct Tri* const t = pushTri(alpha);
 			if (!t) {
@@ -1351,6 +1391,9 @@ static void drawModel(uint32_t addr) {
 			t->lodK = lodK;
 			t->micro = micro;
 			t->microK = microK;
+			t->order = ((header[6] & 0x8) ? 1 : 0) | ((header[6] & 0x10) ? 2 : 0);
+			t->depth = (header[6] & 0x8) ? 512.0f / 513.0f : 1.0f;
+			w.ordered |= t->order != 0;
 			t->shine = shine;
 			t->shineK = shineK;
 			t->transparency = transparency;
@@ -2130,7 +2173,7 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
 			v[i].y = tri->v[i].y;
-			v[i].p[0] = tri->v[i].w;
+			v[i].p[0] = tri->v[i].w * tri->depth;
 			v[i].p[1] = 1.0f / tri->v[i].w;
 			v[i].p[2] = tri->v[i].p[0];
 			v[i].p[3] = tri->v[i].p[1];
@@ -2143,7 +2186,7 @@ static void drawTri(uint32_t* fb, const struct Tri* tri, bool alpha, const struc
 		for (int i = 0; i < 3; i++) {
 			v[i].x = tri->v[i].x;
 			v[i].y = tri->v[i].y;
-			v[i].p[0] = tri->v[i].w;
+			v[i].p[0] = tri->v[i].w * tri->depth;
 			v[i].p[1] = tri->v[i].p[2];
 			v[i].p[2] = 1.0f / tri->v[i].w;
 		}
@@ -2191,7 +2234,7 @@ static void addCorners(const struct Tri* tri, bool alpha) {
 	for (int i = 0; i < 3; i++) {
 		const struct ClipVertex* const v = &tri->v[i];
 		struct Model3Corner* const c = &scene->corners[scene->cornerCount++];
-		*c = (struct Model3Corner) {v->x, v->y, v->w, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
+		*c = (struct Model3Corner) {v->x, v->y, v->w * tri->depth, 1.0f / v->w, v->p[0], v->p[1], v->p[2], v->p[3], tri->shineK,
 			{tex, kind | (uint32_t) tri->shine << M3_KIND_SHINE | tri->micro << M3_KIND_MICRO |
 				((tri->param & TP_CLAMP_U) ? 1u << M3_KIND_CLAMP_U : 0) | ((tri->param & TP_CLAMP_V) ? 1u << M3_KIND_CLAMP_V : 0),
 				 tri->color & 0xffffff, (uint32_t) tri->transparency}, tri->fogStart,
@@ -2214,10 +2257,9 @@ static void toScene(const struct M3Real3D* r) {
 	scene->textureDirty |= texDirty;
 	texDirty = 0;
 	scene->cornerCount = 0;
-	for (int pri = 0; pri < 4; pri++) {
+	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
-		int const count = (pri < 3 ? w.triIndex[pri + 1] : w.triCount) - ti;
-		int const alphaCount = (pri < 3 ? w.alphaIndex[pri + 1] : w.alphaCount) - tia;
+		int const count = w.triIndex[pri + 1] - ti, alphaCount = w.alphaIndex[pri + 1] - tia;
 		scene->start[pri] = scene->cornerCount;
 		for (int t = 0; t < count; t++) {
 			addCorners(&tris[ti + t], false);
@@ -2227,7 +2269,7 @@ static void toScene(const struct M3Real3D* r) {
 			addCorners(&alphaTris[tia + t], true);
 		}
 	}
-	scene->start[4] = scene->cornerCount;
+	scene->start[MODEL3_PASSES] = scene->cornerCount;
 	listNew = anyList = true;
 }
 
@@ -2466,10 +2508,20 @@ static void traverse(struct M3Real3D* r) {
 	w.nodes = 0;
 	w.portCount = 0;
 	for (int pri = 0; pri < 4; pri++) {
-		w.triIndex[pri] = w.triCount;
-		w.alphaIndex[pri] = w.alphaCount;
+		int const ti = w.triIndex[pri * 2] = w.triCount, tia = w.alphaIndex[pri * 2] = w.alphaCount;
+		w.ordered = false;
 		drawViewport(pri, 0x800000, 0);
+		w.triIndex[(pri * 2) + 1] = w.triCount;
+		w.alphaIndex[(pri * 2) + 1] = w.alphaCount;
+		if (w.ordered) {
+			// Those that write depth: layered ones after the rest, last first, as the first of several on a
+			// pixel stays; the others are drawn from their last, so layered ones go before the rest.
+			w.triIndex[(pri * 2) + 1] = ti + inOrder(&tris[ti], w.triCount - ti, (const int[4]) {0, 1, 2, 3}, true);
+			w.alphaIndex[(pri * 2) + 1] = tia + inOrder(&alphaTris[tia], w.alphaCount - tia, (const int[4]) {1, 0, 3, 2}, false);
+		}
 	}
+	w.triIndex[MODEL3_PASSES] = w.triCount;
+	w.alphaIndex[MODEL3_PASSES] = w.alphaCount;
 	int rect[4] = {0, 0, 0, 0};
 	uint32_t const layer = fillFor(rect);
 	if (scene) {
@@ -2507,10 +2559,9 @@ static void traverse(struct M3Real3D* r) {
 
 // The triangles by priority, on a band's rows (each priority on a cleared z buffer).
 static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
-	for (int pri = 0; pri < 4; pri++) {
+	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 		int const ti = w.triIndex[pri], tia = w.alphaIndex[pri];
-		int const count = (pri < 3 ? w.triIndex[pri + 1] : w.triCount) - ti;
-		int const alphaCount = (pri < 3 ? w.alphaIndex[pri + 1] : w.alphaCount) - tia;
+		int const count = w.triIndex[pri + 1] - ti, alphaCount = w.alphaIndex[pri + 1] - tia;
 		if (count > 0 || alphaCount > 0) {
 			for (int32_t y = rows->top; y < rows->bottom; y++) {
 				for (int k = 0; k < FB_W; k++) {

@@ -150,7 +150,7 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 		struct GfxState translucent = state;
 		translucent.depthWrite = false;
 		float const k[4] = { 2.0f / WIDTH, 2.0f / HEIGHT, 0, 0 };
-		for (int pri = 0; pri < 4; pri++) {
+		for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 			uint32_t const first = S->start[pri], alpha = S->alpha[pri], end = S->start[pri + 1];
 			if (first == end) {
 				continue;
