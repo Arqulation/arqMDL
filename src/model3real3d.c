@@ -2880,7 +2880,7 @@ static void drawBands(void);
 // (MDL_THREAD_DRAW2) and by the board when it waits for the drawing. rowsOpen: the bands can be taken;
 // drawEnded: the drawing thread's job is over (both under bandLock, with bandCond).
 static bool twoBands;
-enum { BANDS = 12 };   // (FB_H / BANDS rows each: small enough to share out evenly)
+enum { BANDS = 24 };   // (FB_H / BANDS rows each: small enough that none waits long for a slow core's last)
 static atomic_int bandNext;
 static pthread_mutex_t bandLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t bandCond = PTHREAD_COND_INITIALIZER;
