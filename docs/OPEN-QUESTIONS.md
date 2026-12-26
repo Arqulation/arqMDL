@@ -753,6 +753,17 @@ ported from its devices. Where it differs, or stops short:
   carries the sun's term itself in its vertices' x bytes, signed (a render setting through the
   JTAG port, not followed, makes it 0 to 1). The change is a slight shift on some polygons (5 of
   19 parents at frame 2400).
+- **A texel's middle** (open): MAME puts it on the texel's corner, Supermodel half a texel in, and
+  neither says from what. This core does as MAME. Built the other way as a test, most pictures barely
+  change, but one set's logo does: its letters' faces sit on the first edge, white, of a repeating
+  texture that runs from white to black, and go from the white to an even mix of the two. Counted over
+  sixteen sets' first 2400 frames, whole textures that aren't to blend with their other end (header
+  word 3, bits 6 and 7) run from 0 to their size 315589 times and from 0 to their last texel 3660
+  times, which fits half a texel in, but a modelling tool would write that for either. Polygons that
+  take a single line of a repeating texture, away from its ends and between two very different texels
+  (seventeen sets), take it on a whole number 57 times and on a half 12 times, which fits the corner;
+  but 40 of the 57 are one set's, and the rest three others'. A picture of that logo on a real board
+  would settle it.
 - **Fog** is drawn as Supermodel reads it; MAME has none. A viewport gives a color (node word 34), a
   density (35, its size; not a number turns fog off), a start (37's low half, signed, over 255)
   and a fog ambient (37's bits 16 to 23, over 255) the color is taken by; a polygon gives its fog
