@@ -159,6 +159,97 @@ static inline uint32_t bilinear(uint32_t c00, uint32_t c01, uint32_t c10, uint32
 #endif
 }
 
+// A pixel on its way through a textured span: its four channels in a vector register (16 bits each, never past
+// 255) from the texels to the frame buffer, as moving it to a general register and back at every step costs more
+// than the steps. Each step gives just what its uint32_t twin above or below gives.
+#if defined(__SSE2__)
+typedef __m128i Pixel;
+static inline Pixel pixelOf(uint32_t c) {
+	return _mm_unpacklo_epi8(_mm_cvtsi32_si128((int) c), _mm_setzero_si128());
+}
+static inline uint32_t pixelPack(Pixel p) {
+	return (uint32_t) _mm_cvtsi128_si32(_mm_packus_epi16(p, p));
+}
+static inline uint32_t pixelAlpha(Pixel p) {
+	return (uint32_t) _mm_extract_epi16(p, 3);
+}
+// bilinear, of two texels side by side and the two below them
+static inline Pixel pixelBilinear(const uint32_t* top, const uint32_t* below, uint32_t u, uint32_t v) {
+	__m128i const z = _mm_setzero_si128();
+	__m128i const t = _mm_loadl_epi64((const __m128i*) top), b = _mm_loadl_epi64((const __m128i*) below);
+	__m128i const both = _mm_unpacklo_epi32(t, b);  // 00, 10, 01, 11
+	__m128i const rows = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(both, z),
+		_mm_set1_epi16((short) (256 - u))), _mm_mullo_epi16(_mm_unpackhi_epi8(both, z), _mm_set1_epi16((short) u))), 1);
+	__m128i const tb = _mm_unpacklo_epi16(rows, _mm_srli_si128(rows, 8));
+	__m128i const r = _mm_srli_epi32(_mm_madd_epi16(tb, _mm_set1_epi32((int) (v << 16 | (256u - v)))), 15);
+	return _mm_packs_epi32(r, r);
+}
+// (a * (256 - k) + b * k) / 256
+static inline Pixel pixelMix(Pixel a, Pixel b, uint32_t k) {
+	return _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a, _mm_set1_epi16((short) (256 - k))),
+		_mm_mullo_epi16(b, _mm_set1_epi16((short) k))), 8);
+}
+static inline Pixel pixelScaleBy(Pixel a, Pixel by) {
+	return _mm_srli_epi16(_mm_mullo_epi16(a, by), 8);
+}
+static inline Pixel pixelScaleImm(Pixel a, int32_t scale) {
+	__m128i const kk = _mm_set1_epi16((short) (uint16_t) (scale < 0 ? 0 : scale > 65535 ? 65535 : scale));
+	__m128i const over = _mm_andnot_si128(_mm_cmpeq_epi16(_mm_mulhi_epu16(a, kk), _mm_setzero_si128()), _mm_set1_epi16(0xff));
+	return _mm_or_si128(_mm_srli_epi16(_mm_mullo_epi16(a, kk), 8), over);
+}
+#elif defined(__ARM_NEON)
+typedef uint16x4_t Pixel;
+static inline Pixel pixelOf(uint32_t c) {
+	return vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(c))));
+}
+static inline uint32_t pixelPack(Pixel p) {
+	return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(p, p))), 0);
+}
+static inline uint32_t pixelAlpha(Pixel p) {
+	return vget_lane_u16(p, 3);
+}
+static inline Pixel pixelBilinear(const uint32_t* top, const uint32_t* below, uint32_t u, uint32_t v) {
+	uint32x2x2_t const both = vtrn_u32(vld1_u32(top), vld1_u32(below));  // 00, 10 and 01, 11
+	uint8x8_t const a = vreinterpret_u8_u32(both.val[0]), b = vreinterpret_u8_u32(both.val[1]), uu = vdup_n_u8((uint8_t) u);
+	uint16x8_t const rows = vshrq_n_u16(vmlal_u8(vmlsl_u8(vshll_n_u8(a, 8), a, uu), b, uu), 1);
+	return vshrn_n_u32(vmlal_n_u16(vmull_n_u16(vget_low_u16(rows), (uint16_t) (256 - v)), vget_high_u16(rows), (uint16_t) v), 15);
+}
+static inline Pixel pixelMix(Pixel a, Pixel b, uint32_t k) {
+	return vshr_n_u16(vmla_n_u16(vmul_n_u16(a, (uint16_t) (256 - k)), b, (uint16_t) k), 8);
+}
+static inline Pixel pixelScaleBy(Pixel a, Pixel by) {
+	return vshr_n_u16(vmul_u16(a, by), 8);
+}
+static inline Pixel pixelScaleImm(Pixel a, int32_t scale) {
+	uint16_t const k = (uint16_t) (scale < 0 ? 0 : scale > 65535 ? 65535 : scale);
+	return vmin_u16(vqshrn_n_u32(vmull_n_u16(a, k), 8), vdup_n_u16(255));
+}
+#else
+typedef uint32_t Pixel;
+static inline Pixel pixelOf(uint32_t c) {
+	return c;
+}
+static inline uint32_t pixelPack(Pixel p) {
+	return p;
+}
+static inline uint32_t pixelAlpha(Pixel p) {
+	return p >> 24;
+}
+static inline Pixel pixelBilinear(const uint32_t* top, const uint32_t* below, uint32_t u, uint32_t v) {
+	return bilinear(top[0], top[1], below[0], below[1], (uint8_t) u, (uint8_t) v);
+}
+static inline Pixel pixelMix(Pixel a, Pixel b, uint32_t k) {
+	return (((((a & 0xff00ff) * (256 - k)) + ((b & 0xff00ff) * k)) >> 8) & 0xff00ff) |
+		(((((a >> 8) & 0xff00ff) * (256 - k)) + (((b >> 8) & 0xff00ff) * k)) & 0xff00ff00);
+}
+static inline Pixel pixelScaleBy(Pixel a, Pixel by) {
+	return scaleBy(a, by);
+}
+static inline Pixel pixelScaleImm(Pixel a, int32_t scale) {
+	return scaleImm(a, scale);
+}
+#endif
+
 static inline uint32_t pal1(uint32_t v) {
 	return (v & 1) ? 0xff : 0;
 }
@@ -1726,17 +1817,21 @@ struct TriData {
 	uint16_t id;  // which it is, for its edges (triOf)
 };
 
+// How much of a pixel is fog, in 256ths, at its own w (as Supermodel's; MAME's z buffer has it in straight lines)
+static inline uint32_t fogAt(const struct TriData* td, float z) {
+	float f = td->fogStart + (z * td->fogDensity);
+	f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
+	uint32_t const k = (uint32_t) ((f * td->fogScale) + 0.5f);
+	return k < 256 ? k : 256;  // an intensity past 1 is all fog
+}
+
 // The pixel's color c with the triangle's fog at its w, z: each channel (c's times 256 - k plus the
 // fog's times k) over 256, two channels at a time (neither sum reaches 2^16, so none carries over).
 static inline uint32_t fogged(uint32_t c, const struct TriData* td, float ooz) {
 	if (!td->fog) {
 		return c;
 	}
-	float const z = 1.0f / ooz;  // (the pixel's own w, as Supermodel's; MAME's z buffer has it in straight lines)
-	float f = td->fogStart + (z * td->fogDensity);
-	f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
-	uint32_t k = (uint32_t) ((f * td->fogScale) + 0.5f);
-	k = k < 256 ? k : 256;  // an intensity past 1 is all fog
+	uint32_t const k = fogAt(td, 1.0f / ooz);
 	uint32_t const j = 256 - k;
 	uint32_t const rb = ((((c & 0xff00ff) * j) + td->fogRB * k) >> 8) & 0xff00ff;
 	uint32_t const g = ((((c & 0xff00) * j) + td->fogG * k) >> 8) & 0xff00;
@@ -2048,12 +2143,28 @@ static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t
 	return bilinear(c00, c01, c10, c11, (uint8_t) u, (uint8_t) v);
 }
 
+// texLevel as a Pixel: its four texels are nearly always side by side (not across the texture's end or its
+// mirrored half's), and read as two pairs.
+static inline Pixel texPixel(const struct Tex* t, int k, uint32_t u, uint32_t v, uint32_t umask, uint32_t vmask,
+		uint32_t param) {
+	uint32_t const uk = (u >> k) - 128, vk = (v >> k) - 128;
+	uint32_t const u1 = (uk >> 8) & (umask >> k), v1 = (vk >> 8) & (vmask >> k);
+	uint32_t const pw = (32u << t->width) >> k, ph = (32u << t->height) >> k;
+	if (__builtin_expect(u1 + 1 < pw && v1 + 1 < ph, 1)) {
+		const uint32_t* const top = t->level[k] + (v1 * pw) + u1;
+		const uint32_t* const below = top + pw;
+		if (!(param & TP_ALPHA_TEST) || !(((top[0] ^ top[1]) | (top[0] ^ below[0]) | (top[0] ^ below[1])) >> 24)) {
+			return pixelBilinear(top, below, uk & 255, vk & 255);
+		}
+	}
+	return pixelOf(texLevel(t, k, u, v, umask, vmask, param));
+}
+
 // The texel at a pixel past level 0 (texFetch): from the two levels either side of its level of detail
 // (lodFor), up to the last decoded. Supermodel blends the two by the level's fraction; here only the
 // middle half of it blends (twice as steeply), the quarters either side taking the nearer level alone,
-// which saves the second level's texels at half the pixels and looks the same. (Kept out of the spans,
-// which stay as small as they were for the texels up close.)
-static __attribute__((noinline)) uint32_t texMip(const struct Tex* t, uint32_t u, uint32_t v, uint32_t umask,
+// which saves the second level's texels at half the pixels and looks the same.
+static inline Pixel texMip(const struct Tex* t, uint32_t u, uint32_t v, uint32_t umask,
 		uint32_t vmask, float lod, uint32_t param) {
 	int k = t->decoded;
 	int g = 0;
@@ -2065,18 +2176,13 @@ static __attribute__((noinline)) uint32_t texMip(const struct Tex* t, uint32_t u
 			g = 0;
 		}
 	}
-	uint32_t const a = texLevel(t, k, u, v, umask, vmask, param);
-	if (g <= 0) {
-		return a;
-	}
-	uint32_t const f = (uint32_t) g, b = texLevel(t, k + 1, u, v, umask, vmask, param);
-	return (((((a & 0xff00ff) * (256 - f)) + ((b & 0xff00ff) * f)) >> 8) & 0xff00ff) |
-		(((((a >> 8) & 0xff00ff) * (256 - f)) + (((b >> 8) & 0xff00ff) * f)) & 0xff00ff00);
+	Pixel const a = texPixel(t, k, u, v, umask, vmask, param);
+	return g <= 0 ? a : pixelMix(a, texPixel(t, k + 1, u, v, umask, vmask, param), (uint32_t) g);
 }
 
 // The texel c with its polygon's detail texture (128 by 128, repeating 2, 4, 16 or 256 times as fast as
 // the texture's own texels), blended in as the level of detail goes below 0, up to a half.
-static __attribute__((noinline)) uint32_t texMicro(uint32_t c, const struct TriData* td, uint32_t u, uint32_t v,
+static __attribute__((noinline)) Pixel texMicro(Pixel c, const struct TriData* td, uint32_t u, uint32_t v,
 		uint32_t bits) {
 	float const f = ((float) bits * (1.0f / 4194304.0f)) - td->microK;  // (the level, below 0)
 	if (!(f > 0.0f)) {
@@ -2084,24 +2190,36 @@ static __attribute__((noinline)) uint32_t texMicro(uint32_t c, const struct TriD
 	}
 	float const g = f * 128.0f / (float) (1 << td->microMin);
 	uint32_t const k = g < 128.0f ? (uint32_t) g : 128;  // (in 256ths)
-	uint32_t const b = texLevel(td->micro, 0, u << td->microShift, v << td->microShift, 127, 127, td->param & TP_ALPHA_TEST);
-	return (((((c & 0xff00ff) * (256 - k)) + ((b & 0xff00ff) * k)) >> 8) & 0xff00ff) |
-		(((((c >> 8) & 0xff00ff) * (256 - k)) + (((b >> 8) & 0xff00ff) * k)) & 0xff00ff00);
+	return pixelMix(c, texPixel(td->micro, 0, u << td->microShift, v << td->microShift, 127, 127,
+		td->param & TP_ALPHA_TEST), k);
 }
 
-// The texel at the pixel: from the texture itself up close (a level of detail of 0 or less), else texMip
-static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float voz, uint32_t umask, uint32_t vmask,
+// The texel at the pixel, of w intz (1 over ooz): from the texture itself up close (a level of detail of 0 or
+// less), else texMip
+static inline Pixel texFetch(const struct Tex* t, float ooz, float intz, float uoz, float voz, uint32_t umask, uint32_t vmask,
 		const struct TriData* td) {
-	float const intz = 1.0f / ooz;
 	uint32_t const u = toU32(uoz * intz), v = toU32(voz * intz);
 	uint32_t bits;
 	memcpy(&bits, &ooz, sizeof(bits));
 	float const lod = td->lodK - ((float) bits * (1.0f / 4194304.0f));
 	if (!(lod > 0.0f)) {
-		uint32_t const c = texLevel(t, 0, u, v, umask, vmask, td->param);
+		Pixel const c = texPixel(t, 0, u, v, umask, vmask, td->param);
 		return __builtin_expect(td->micro != NULL, 0) ? texMicro(c, td, u, v, bits) : c;
 	}
 	return texMip(t, u, v, umask, vmask, lod, td->param);
+}
+
+// shaded, for a textured pixel, of w intz; only the colour of what it gives counts
+static inline uint32_t shadedPixel(Pixel c, const struct TriData* td, Pixel fog, float in, int x, int y, float ooz, float intz) {
+	if (__builtin_expect(td->spot != NULL || td->shine, 0)) {
+		return shaded(pixelPack(c), td, in, x, y, ooz);
+	}
+	c = pixelScaleImm(c, toInt(in));
+	if (td->fog) {
+		uint32_t const k = fogAt(td, intz);
+		c = pixelMix(c, fog, k);
+	}
+	return pixelPack(c);
 }
 
 // A solid polygon's span, by its depth alone: where it is the nearest so far, it is noted as that
@@ -2192,26 +2310,28 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	float z = s[0], ooz = s[1], uoz = s[2], voz = s[3], in = s[4];
 	uint32_t const umask = (((td->param & TP_MIRROR_U) ? 64u : 32u) << t->width) - 1;
 	uint32_t const vmask = (((td->param & TP_MIRROR_V) ? 64u : 32u) << t->height) - 1;
+	Pixel const color = pixelOf(td->color), fog = pixelOf(td->fogRB | td->fogG);
 	for (int x = x0; x < x1; x++) {
 		if (waited ? who[x] == td->id : z <= zrow[x]) {
-			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask, td);
+			float const intz = 1.0f / ooz;
+			Pixel const tx = texFetch(t, ooz, intz, uoz, voz, umask, vmask, td);
 			switch (kind) {
 			case TEX_PLAIN:
-				row[x] = 0xff000000 | (shaded(tx, td, in, x, y, ooz) & 0xffffff);
+				row[x] = 0xff000000 | (shadedPixel(tx, td, fog, in, x, y, ooz, intz) & 0xffffff);
 				if (ids) {
 					ids[x] = td->id;
 				}
 				break;
 			case TEX_COLORMOD:
-				row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
+				row[x] = 0xff000000 | (shadedPixel(pixelScaleBy(tx, color), td, fog, in, x, y, ooz, intz) & 0xffffff);
 				if (ids) {
 					ids[x] = td->id;
 				}
 				break;
 			case TEX_CONTOUR: {
 				// (drawn solid from an eighth of cover on: Supermodel's reading; MAME takes 248 of 255)
-				if (tx >> 24 >= 32) {
-					row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
+				if (pixelAlpha(tx) >= 32) {
+					row[x] = 0xff000000 | (shadedPixel(pixelScaleBy(tx, color), td, fog, in, x, y, ooz, intz) & 0xffffff);
 					zrow[x] = z;
 					who[x] = 0;
 					if (ids) {
@@ -2226,12 +2346,12 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				// translucency mode bit or contour (Supermodel's; MAME's takes it always, and a polygon
 				// translucent by its transparency alone had its texture's clear texels drawn as holes: a
 				// floor of tiles became a grid of dots)
-				uint32_t const ta = (td->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? tx >> 24 : 0xff;
+				uint32_t const ta = (td->param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) ? pixelAlpha(tx) : 0xff;
 				uint32_t fa = (ta * (uint32_t) td->transparency) >> 5;
 				if (fa >= 8) {
 					fa = fa < 0xff ? shineAlpha(td, fa, x, y) : fa;
 					if (onHalf(fa, td, x, y)) {
-						uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
+						uint32_t const c = shadedPixel((td->param & TP_COLOR_MOD) ? pixelScaleBy(tx, color) : tx, td, fog, in, x, y, ooz, intz);
 						row[x] = (c & 0xffffff) | fa << 24;
 						zrow[x] = z;
 						who[x] = 0;
