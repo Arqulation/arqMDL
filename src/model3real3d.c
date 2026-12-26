@@ -749,10 +749,11 @@ static void multiply(const Matrix a, const Matrix b, Matrix out) {
 	memcpy(out, tmp, sizeof(tmp));
 }
 
-static void multiplyVector(const Matrix m, const float* v, float* p) {
-	for (int j = 0; j < 4; j++) {
-		p[j] = (v[0] * m[0][j]) + (v[1] * m[1][j]) + (v[2] * m[2][j]) + (v[3] * m[3][j]);
-	}
+typedef float Four __attribute__((vector_size(16)));
+
+// A place (its fourth coordinate 1) through a matrix's rows
+static inline Four placeThrough(const Four m[4], float x, float y, float z) {
+	return (x * m[0]) + (y * m[1]) + (z * m[2]) + m[3];
 }
 
 // ---- The walk's state (none of it kept between frames)
@@ -1006,6 +1007,18 @@ static bool surelyClipped(const struct ClipVertex* v, int n) {
 	return false;
 }
 
+// Whether clipAll would leave a polygon as it is: every corner inside every plane, as it compares them (a NaN
+// is not)
+static bool wholeInside(const struct ClipVertex* v, int n) {
+	bool in = true;
+	for (int i = 0; i < n; i++) {
+		float const w = v[i].w;
+		in &= (w >= 0.000001f) & (v[i].x <= w) & (-v[i].x <= w) & (v[i].y <= w) & (-v[i].y <= w) & (v[i].z <= w) &
+			(-v[i].z <= w);
+	}
+	return in;
+}
+
 // Whether a side lies along the viewport's border, where the clipping cut the polygon
 static bool onBorder(const struct ClipVertex* a, const struct ClipVertex* b) {
 	float const x0 = w.viewportX, x1 = x0 + w.viewportWidth, y0 = w.viewportY, y1 = y0 + w.viewportHeight;
@@ -1165,7 +1178,7 @@ static const struct ModelBounds* boundsOf(uint32_t addr) {
 	return NULL;
 }
 
-// Whether every vertex in the box, through vp as multiplyVector has it, is sure to pass surelyClipped:
+// Whether every vertex in the box, through vp as placeThrough has it, is sure to pass surelyClipped:
 // each corner's terms worked out in double, with each of its clip coordinates given room for a float
 // transform's rounding (1/100000 of the sum of its terms' sizes, many times the most a vertex's can be off),
 // and surelyClipped's margin taken a little wider. (A corner far enough out for a float to overflow is no.)
@@ -1279,6 +1292,8 @@ static void drawModel(uint32_t addr) {
 		}
 	}
 	memset(prev, 0, sizeof(prev));
+	Four rows[4];
+	memcpy(rows, vp, sizeof(rows));
 
 	while (!last) {
 		uint32_t header[7];
@@ -1359,13 +1374,8 @@ static void drawModel(uint32_t addr) {
 		}
 
 		for (int i = 0; i < n; i++) {
-			float const vect[4] = {vertex[i].x, vertex[i].y, vertex[i].z, 1.0f};
-			float p[4];
-			multiplyVector(vp, vect, p);
-			clip[i].x = p[0];
-			clip[i].y = p[1];
-			clip[i].z = p[2];
-			clip[i].w = p[3];
+			Four const p = placeThrough(rows, vertex[i].x, vertex[i].y, vertex[i].z);
+			memcpy(&clip[i].x, &p, sizeof(p));  // (x, y, z and w)
 		}
 		// A polygon the clipping would leave nothing of draws nothing: its lighting and the rest are skipped
 		// (after the one check below that ends the model)
@@ -1460,7 +1470,9 @@ static void drawModel(uint32_t addr) {
 			clip[i].p[2] = intensity;
 		}
 
-		n = clipAll(clip, n);
+		if (!wholeInside(clip, n)) {
+			n = clipAll(clip, n);
+		}
 		for (int i = 0; i < n; i++) {
 			float const oow = 1.0f / clip[i].w;
 			clip[i].x *= oow;
