@@ -2997,7 +2997,7 @@ void model3Real3dRender(struct M3Real3D* r, bool below) {
 	}
 	r->textureFifoPos = 0;
 	drawnAsIs = true;
-	if (threaded && !scene) {
+	if (threaded) {
 		copyDirty(copy.displayList, r->displayList, &dirty[0], sizeof(copy.displayList) / 4);
 		copyDirty(copy.culling, r->culling, &dirty[1], sizeof(copy.culling) / 4);
 		copyDirty(copy.polygon, r->polygon, &dirty[2], sizeof(copy.polygon) / 4);

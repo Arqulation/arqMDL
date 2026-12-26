@@ -1947,6 +1947,7 @@ static void scanTick(uint32_t line) {
 static struct Model3Scene* scene;
 
 void model3SetScene(struct Model3Scene* s) {
+	composeNow();
 	scene = s;
 	model3Real3dScene(s);
 }
@@ -1964,8 +1965,8 @@ void model3SetFastFp(bool on) {
 
 // With the drawing thread (model3SetDrawing): frames end at frameEnd, M3_DRAW_LINES after the vertical
 // blank, where the field's tile layers were drawn into back and front (composePending) to have the 3D
-// laid between them once it is drawn: at the frame's end, or before the next display list draws. Not
-// state: frames end with it done.
+// laid between them once it is drawn: at the frame's end, or before the next display list draws. For a GPU
+// renderer the thread makes the scene's triangles, taken then too. Not state: frames end with it done.
 static bool drawThreaded;
 static uint32_t frameEnd;
 static bool composePending;
@@ -1977,6 +1978,10 @@ static void composeNow(void) {
 	}
 	composePending = false;
 	model3Real3dWait();
+	if (scene) {
+		model3Real3dField(scene);
+		return;
+	}
 	const uint32_t* const fb = m3.real3d.fb;
 	for (int i = 0; i < 496 * 384; i++) {
 		uint32_t const f = composeFront[i];
@@ -2002,9 +2007,12 @@ void model3RunFrame(void) {
 	do {
 		if (m3.line == M3_VBLANK_LINE) {
 			if (scene) {
-				model3Real3dWait();
+				composeNow();
 				model3VideoLayers(&m3.tilegen, scene->back, scene->front);
-				model3Real3dField(scene);
+				composePending = true;
+				if (!drawThreaded) {
+					composeNow();
+				}
 			} else if (drawThreaded) {
 				composeNow();
 				model3VideoLayers(&m3.tilegen, composeBack, composeFront);
