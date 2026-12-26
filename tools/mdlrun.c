@@ -26,7 +26,7 @@
 // again from it: the state saved again straight after the load, the picture and the sound from that
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't); with
 // -gpu, so must the GPU's first picture from the state and its last.
-// -picturelog writes each frame's picture's CRC to a file, a line a frame.
+// -picturelog writes each frame's picture's CRC to a file, a line a frame (with -gpu, the GPU's picture's).
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
@@ -477,7 +477,11 @@ int main(int argc, char** argv) {
 			everyPicture = crc32(everyPicture, mdlVideo, sizeof(mdlVideo));
 		}
 		if (pictureLog) {
+#ifdef ARQ_MDL_GPU
+			fprintf(pictureLog, "%08x\n", gpu ? gpuCrc() : crc32(0, mdlVideo, sizeof(mdlVideo)));
+#else
 			fprintf(pictureLog, "%08x\n", crc32(0, mdlVideo, sizeof(mdlVideo)));
+#endif
 		}
 		// ARQMDL_SHOTS=<every>[,<first>]: a picture every so many frames, shot-<frame>.png
 		{
