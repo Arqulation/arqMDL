@@ -761,6 +761,9 @@ static struct {
 
 static struct Tri tris[TRI_BUFFER];
 static float zb[FB_W * FB_H];
+// Which triangle is nearest at each pixel, of those that wait to be drawn until all are known (drawRows): 1 plus
+// its place in tris, 0 for a pixel already drawn or empty
+static uint16_t nearest[FB_W * FB_H];
 
 // MAME's get_memory_pointer, word by word: the display list's RAM (from 0x800000) or the culling RAM.
 // (Past either: 0, where MAME stops with an error or reads past them.)
@@ -2101,22 +2104,37 @@ static inline uint32_t texFetch(const struct Tex* t, float ooz, float uoz, float
 	return texMip(t, u, v, umask, vmask, lod, td->param);
 }
 
+// A solid polygon's span, by its depth alone: where it is the nearest so far, it is noted as that
+static void spanDepth(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
+	(void) fb;
+	float* const zrow = zb + y * FB_W;
+	uint16_t* const who = nearest + y * FB_W;
+	uint16_t const id = td->id;
+	float z = s[0];
+	float const dz = d[0];
+	for (int x = x0; x < x1; x++) {
+		bool const near = z <= zrow[x];
+		zrow[x] = near ? z : zrow[x];
+		who[x] = near ? id : who[x];
+		z += dz;
+	}
+}
+
+// ...and the pixels it kept, once every triangle's depth is in
 static void spanSolid(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	uint32_t* const row = fb + y * FB_W;
-	float* const zrow = zb + y * FB_W;
+	const uint16_t* const who = nearest + y * FB_W;
 	uint16_t* const ids = smoothing ? triOf + y * FB_W : NULL;
-	float z = s[0], in = s[1], ooz = s[2];
+	float in = s[1], ooz = s[2];
 	for (int x = x0; x < x1; x++) {
-		if (z <= zrow[x]) {
+		if (who[x] == td->id) {
 			row[x] = 0xff000000 | (shaded(td->color, td, in, x, y, ooz) & 0xffffff);
-			zrow[x] = z;
 			if (ids) {
 				ids[x] = td->id;
 			}
 		}
 		in += d[1];
 		ooz += d[2];
-		z += d[0];
 	}
 }
 
@@ -2148,6 +2166,7 @@ static void spanSolidTrans(uint32_t* fb, int y, int x0, int x1, const float* s, 
 			if (onHalf(fa, td, x, y)) {
 				row[x] = (shaded(td->color, td, in, x, y, ooz) & 0xffffff) | fa << 24;
 				zrow[x] = z;
+				nearest[y * FB_W + x] = 0;
 				if (ids) {
 					ids[x] = td->id;
 				}
@@ -2168,23 +2187,23 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	float* const zrow = zb + y * FB_W;
 	uint16_t* const ids = smoothing ? triOf + y * FB_W : NULL;
 	const struct Tex* const t = td->texture;
+	uint16_t* const who = nearest + y * FB_W;
+	bool const waited = kind == TEX_PLAIN || kind == TEX_COLORMOD;  // (its depth is in: spanDepth)
 	float z = s[0], ooz = s[1], uoz = s[2], voz = s[3], in = s[4];
 	uint32_t const umask = (((td->param & TP_MIRROR_U) ? 64u : 32u) << t->width) - 1;
 	uint32_t const vmask = (((td->param & TP_MIRROR_V) ? 64u : 32u) << t->height) - 1;
 	for (int x = x0; x < x1; x++) {
-		if (z <= zrow[x]) {
+		if (waited ? who[x] == td->id : z <= zrow[x]) {
 			uint32_t const tx = texFetch(t, ooz, uoz, voz, umask, vmask, td);
 			switch (kind) {
 			case TEX_PLAIN:
 				row[x] = 0xff000000 | (shaded(tx, td, in, x, y, ooz) & 0xffffff);
-				zrow[x] = z;
 				if (ids) {
 					ids[x] = td->id;
 				}
 				break;
 			case TEX_COLORMOD:
 				row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
-				zrow[x] = z;
 				if (ids) {
 					ids[x] = td->id;
 				}
@@ -2194,6 +2213,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 				if (tx >> 24 >= 32) {
 					row[x] = 0xff000000 | (shaded(scaleBy(tx, td->color), td, in, x, y, ooz) & 0xffffff);
 					zrow[x] = z;
+					who[x] = 0;
 					if (ids) {
 						ids[x] = td->id;
 					}
@@ -2214,6 +2234,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 						uint32_t const c = shaded((td->param & TP_COLOR_MOD) ? scaleBy(tx, td->color) : tx, td, in, x, y, ooz);
 						row[x] = (c & 0xffffff) | fa << 24;
 						zrow[x] = z;
+						who[x] = 0;
 						if (ids) {
 							ids[x] = td->id;
 						}
@@ -2294,6 +2315,27 @@ static void texturesFor(struct Tri* t, int count) {
 		}
 		model3Real3dTriangles++;
 	}
+}
+
+// Whether a triangle waits to be drawn until every one's depth is in: a solid one, whose pixels don't depend
+// on its texture
+static inline bool waits(const struct Tri* tri) {
+	return !tri->clear && !((tri->param & TP_TEXTURE) && (tri->param & TP_ALPHA_TEST));
+}
+
+// A waiting triangle's depth
+static void depthTri(const struct Tri* tri, const struct Rows* rows) {
+	if ((tri->param & TP_TEXTURE) && !tri->tex) {
+		return;
+	}
+	struct TriData const d = {.id = (uint16_t) (tri - tris) + 1};
+	struct RVtx v[3];
+	for (int i = 0; i < 3; i++) {
+		v[i].x = tri->v[i].x;
+		v[i].y = tri->v[i].y;
+		v[i].p[0] = tri->v[i].w * tri->depth;
+	}
+	renderTriangle(NULL, 1, &v[0], &v[1], &v[2], spanDepth, &d, rows);
 }
 
 static void drawTri(uint32_t* fb, const struct Tri* tri, const struct Rows* rows) {
@@ -2957,7 +2999,10 @@ static void traverse(struct M3Real3D* r) {
 	}
 }
 
-// The triangles by priority, on a band's rows (each priority on a cleared z buffer).
+// The triangles by priority, on a band's rows (each priority on a cleared z buffer). The solid ones first only
+// leave their depth, and which is nearest at each pixel; then those are drawn, each pixel once, however many
+// were behind it. The rest are drawn in their turn, as whether they cover a pixel is up to their texture. The
+// picture is the same as with each drawn in its turn.
 static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 		int const ti = w.triIndex[pri], count = w.triIndex[pri + 1] - ti;
@@ -2966,12 +3011,36 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 				for (int k = 0; k < FB_W; k++) {
 					zb[y * FB_W + k] = 10000000000.0f;
 				}
+				memset(nearest + y * FB_W, 0, sizeof(uint16_t) * FB_W);
 			}
 			// (a triangle wholly above or below the band draws nothing in it)
 			for (int t = 0; t < count; t++) {
 				const struct Tri* const tri = &tris[ti + t];
 				if (tri->top < rows->bottom && tri->bottom > rows->top) {
-					drawTri(r->fb, tri, rows);
+					if (waits(tri)) {
+						depthTri(tri, rows);
+					} else {
+						drawTri(r->fb, tri, rows);
+					}
+				}
+			}
+			// (the triangles with a pixel left)
+			uint64_t left[(TRI_BUFFER / 64) + 1];
+			memset(left, 0, sizeof(uint64_t) * ((size_t) (count >> 6) + 1));
+			for (int32_t y = rows->top; y < rows->bottom; y++) {
+				uint32_t last = 0;
+				for (int k = 0; k < FB_W; k++) {
+					uint32_t const id = nearest[y * FB_W + k];
+					if (id != last && id) {
+						uint32_t const t = id - 1 - (uint32_t) ti;
+						left[t >> 6] |= 1ull << (t & 63);
+					}
+					last = id;
+				}
+			}
+			for (int i = 0; i <= count >> 6; i++) {
+				for (uint64_t bits = left[i]; bits; bits &= bits - 1) {
+					drawTri(r->fb, &tris[ti + (i * 64) + __builtin_ctzll(bits)], rows);
 				}
 			}
 		}
