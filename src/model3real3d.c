@@ -2372,16 +2372,234 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	}
 }
 
+// A solid textured span's own pixels (those spanDepth left it), or a cut-out one's in front of what's drawn
+// (a span's pixels are apart, so none hides another), worked out in three passes over up to BATCH of them: which they are, with their interpolated values; then, four at a time, all that comes of
+// those alone (Work); then their texels and colours. Pixel by pixel each is one long chain, from a
+// division to the frame buffer, of which a processor has room for little more than one at once.
+// What each pixel gets is just what spanTex gives it.
+enum { BATCH = 64 };
+
+struct Batch {
+	float ooz[BATCH], uoz[BATCH], voz[BATCH], in[BATCH];
+	uint32_t u[BATCH], v[BATCH];  // the place in the texture (texLevel's)
+	int32_t level[BATCH], blend[BATCH];  // the level of detail's, and how much of the next is mixed in (texMip)
+	int32_t light[BATCH];  // (shaded's scale)
+	uint32_t fog[BATCH];  // (fogAt)
+	float z[BATCH];  // (a cut-out's)
+	uint16_t x[BATCH];
+};
+
+// One pixel's work, as texFetch, texMip and shadedPixel have it
+static void workOne(struct Batch* b, int i, const struct TriData* td, int decoded) {
+	float const intz = 1.0f / b->ooz[i];
+	uint32_t bits;
+	memcpy(&bits, &b->ooz[i], sizeof(bits));
+	float const lod = td->lodK - ((float) bits * (1.0f / 4194304.0f));
+	int k = 0, g = 0;
+	if (lod > 0.0f) {
+		k = decoded;
+		if (lod < (float) k) {
+			k = (int) lod;
+			g = (int) ((lod - (float) k) * 512.0f) - 128;
+			if (g >= 256) {
+				k++;
+				g = 0;
+			}
+		}
+	}
+	b->u[i] = toU32(b->uoz[i] * intz);
+	b->v[i] = toU32(b->voz[i] * intz);
+	b->level[i] = k;
+	b->blend[i] = g;
+	b->light[i] = toInt(b->in[i]);
+	b->fog[i] = td->fog ? fogAt(td, intz) : 0;
+}
+
+#if defined(__SSE2__)
+static inline __m128i pick(__m128i mask, __m128i a, __m128i b) {
+	return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+}
+
+// Four pixels' work; false where one's values are past what the vector conversions take (workOne's then)
+static inline bool workFour(struct Batch* b, int i, const struct TriData* td, int decoded) {
+	__m128 const one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps(), far = _mm_set1_ps(2147483648.0f);
+	__m128 const ooz = _mm_loadu_ps(b->ooz + i), intz = _mm_div_ps(one, ooz);
+	__m128 const u = _mm_mul_ps(_mm_loadu_ps(b->uoz + i), intz), v = _mm_mul_ps(_mm_loadu_ps(b->voz + i), intz);
+	__m128 const sign = _mm_set1_ps(-0.0f);
+	__m128 const good = _mm_and_ps(_mm_cmpgt_ps(ooz, zero), _mm_and_ps(_mm_cmplt_ps(_mm_andnot_ps(sign, u), far),
+		_mm_cmplt_ps(_mm_andnot_ps(sign, v), far)));
+	if (_mm_movemask_ps(good) != 15) {
+		return false;
+	}
+	_mm_storeu_si128((__m128i*) (b->u + i), _mm_cvttps_epi32(u));
+	_mm_storeu_si128((__m128i*) (b->v + i), _mm_cvttps_epi32(v));
+	__m128 const lod = _mm_sub_ps(_mm_set1_ps(td->lodK),
+		_mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(ooz)), _mm_set1_ps(1.0f / 4194304.0f)));
+	__m128i const last = _mm_set1_epi32(decoded);
+	__m128i const some = _mm_castps_si128(_mm_cmpgt_ps(lod, zero));
+	__m128i const within = _mm_castps_si128(_mm_cmplt_ps(lod, _mm_cvtepi32_ps(last)));
+	__m128i const whole = _mm_cvttps_epi32(lod);
+	__m128i const part = _mm_sub_epi32(_mm_cvttps_epi32(_mm_mul_ps(_mm_sub_ps(lod, _mm_cvtepi32_ps(whole)),
+		_mm_set1_ps(512.0f))), _mm_set1_epi32(128));
+	__m128i const next = _mm_cmpgt_epi32(part, _mm_set1_epi32(255));
+	_mm_storeu_si128((__m128i*) (b->level + i), _mm_and_si128(some, pick(within, _mm_sub_epi32(whole, next), last)));
+	_mm_storeu_si128((__m128i*) (b->blend + i), _mm_and_si128(_mm_and_si128(some, within), _mm_andnot_si128(next, part)));
+	_mm_storeu_si128((__m128i*) (b->light + i), _mm_cvttps_epi32(_mm_loadu_ps(b->in + i)));
+	if (td->fog) {
+		__m128 f = _mm_add_ps(_mm_set1_ps(td->fogStart), _mm_mul_ps(intz, _mm_set1_ps(td->fogDensity)));
+		f = _mm_min_ps(_mm_max_ps(f, zero), one);  // (a NaN is 0)
+		__m128 const k = _mm_add_ps(_mm_mul_ps(f, _mm_set1_ps(td->fogScale)), _mm_set1_ps(0.5f));
+		_mm_storeu_si128((__m128i*) (b->fog + i), _mm_cvttps_epi32(_mm_min_ps(k, _mm_set1_ps(256.0f))));
+	}
+	return true;
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+static inline bool workFour(struct Batch* b, int i, const struct TriData* td, int decoded) {
+	float32x4_t const one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f), far = vdupq_n_f32(2147483648.0f);
+	float32x4_t const ooz = vld1q_f32(b->ooz + i), intz = vdivq_f32(one, ooz);
+	float32x4_t const u = vmulq_f32(vld1q_f32(b->uoz + i), intz), v = vmulq_f32(vld1q_f32(b->voz + i), intz);
+	uint32x4_t const good = vandq_u32(vcgtq_f32(ooz, zero), vandq_u32(vcaltq_f32(u, far), vcaltq_f32(v, far)));
+	if (vminvq_u32(good) == 0) {
+		return false;
+	}
+	vst1q_u32(b->u + i, vreinterpretq_u32_s32(vcvtq_s32_f32(u)));
+	vst1q_u32(b->v + i, vreinterpretq_u32_s32(vcvtq_s32_f32(v)));
+	float32x4_t const lod = vsubq_f32(vdupq_n_f32(td->lodK),
+		vmulq_f32(vcvtq_f32_u32(vreinterpretq_u32_f32(ooz)), vdupq_n_f32(1.0f / 4194304.0f)));
+	int32x4_t const last = vdupq_n_s32(decoded);
+	uint32x4_t const some = vcgtq_f32(lod, zero), within = vcltq_f32(lod, vcvtq_f32_s32(last));
+	int32x4_t const whole = vcvtq_s32_f32(lod);
+	int32x4_t const part = vsubq_s32(vcvtq_s32_f32(vmulq_f32(vsubq_f32(lod, vcvtq_f32_s32(whole)), vdupq_n_f32(512.0f))),
+		vdupq_n_s32(128));
+	uint32x4_t const next = vcgtq_s32(part, vdupq_n_s32(255));
+	int32x4_t const some1 = vreinterpretq_s32_u32(some);
+	vst1q_s32(b->level + i, vandq_s32(some1, vbslq_s32(within, vsubq_s32(whole, vreinterpretq_s32_u32(next)), last)));
+	vst1q_s32(b->blend + i, vandq_s32(vandq_s32(some1, vreinterpretq_s32_u32(within)), vbicq_s32(part, vreinterpretq_s32_u32(next))));
+	// (toInt's INT32_MIN for what is out of range)
+	float32x4_t const in = vld1q_f32(b->in + i);
+	vst1q_s32(b->light + i, vbslq_s32(vcltq_f32(in, far), vcvtq_s32_f32(in), vdupq_n_s32(INT32_MIN)));
+	if (td->fog) {
+		float32x4_t f = vaddq_f32(vdupq_n_f32(td->fogStart), vmulq_f32(intz, vdupq_n_f32(td->fogDensity)));
+		f = vminnmq_f32(vmaxnmq_f32(f, zero), one);  // (a NaN is 0)
+		float32x4_t const k = vaddq_f32(vmulq_f32(f, vdupq_n_f32(td->fogScale)), vdupq_n_f32(0.5f));
+		vst1q_u32(b->fog + i, vcvtq_u32_f32(vminnmq_f32(k, vdupq_n_f32(256.0f))));
+	}
+	return true;
+}
+#else
+static inline bool workFour(struct Batch* b, int i, const struct TriData* td, int decoded) {
+	(void) b, (void) i, (void) td, (void) decoded;
+	return false;
+}
+#endif
+
+static inline void spanBatch(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td,
+		int kind) {
+	uint32_t* const row = fb + y * FB_W;
+	uint16_t* const ids = smoothing ? triOf + y * FB_W : NULL;
+	uint16_t* const who = nearest + y * FB_W;
+	float* const zrow = zb + y * FB_W;
+	const struct Tex* const t = td->texture;
+	uint32_t const umask = (((td->param & TP_MIRROR_U) ? 64u : 32u) << t->width) - 1;
+	uint32_t const vmask = (((td->param & TP_MIRROR_V) ? 64u : 32u) << t->height) - 1;
+	uint32_t const param = td->param;
+	uint16_t const id = td->id;
+	bool const fogged = td->fog;
+	int const decoded = t->decoded;
+	Pixel const color = pixelOf(td->color), fog = pixelOf(td->fogRB | td->fogG);
+	float z = s[0], ooz = s[1], uoz = s[2], voz = s[3], in = s[4];
+	struct Batch b;
+	for (int x = x0; x < x1;) {
+		int n = 0;
+		for (; x < x1 && n < BATCH; x++) {
+			// (written every time, kept where the pixel is its own: no branch to guess)
+			b.ooz[n] = ooz;
+			b.uoz[n] = uoz;
+			b.voz[n] = voz;
+			b.in[n] = in;
+			b.x[n] = (uint16_t) x;
+			if (kind == TEX_CONTOUR) {
+				b.z[n] = z;
+				n += z <= zrow[x];
+				z += d[0];
+			} else {
+				n += who[x] == id;
+			}
+			ooz += d[1];
+			uoz += d[2];
+			voz += d[3];
+			in += d[4];
+		}
+		int i = 0;
+		for (; i + 4 <= n; i += 4) {
+			if (__builtin_expect(!workFour(&b, i, td, decoded), 0)) {
+				for (int j = i; j < i + 4; j++) {
+					workOne(&b, j, td, decoded);
+				}
+			}
+		}
+		for (; i < n; i++) {
+			workOne(&b, i, td, decoded);
+		}
+		for (i = 0; i < n; i++) {
+			Pixel c = texPixel(t, b.level[i], b.u[i], b.v[i], umask, vmask, param);
+			if (b.blend[i] > 0) {
+				c = pixelMix(c, texPixel(t, b.level[i] + 1, b.u[i], b.v[i], umask, vmask, param), (uint32_t) b.blend[i]);
+			}
+			if (kind == TEX_CONTOUR) {
+				if (pixelAlpha(c) < 32) {
+					continue;  // (spanTex's, before the colour)
+				}
+				zrow[b.x[i]] = b.z[i];
+				who[b.x[i]] = 0;
+				if (ids) {
+					ids[b.x[i]] = id;
+				}
+			}
+			if (kind != TEX_PLAIN) {
+				c = pixelScaleBy(c, color);
+			}
+			c = pixelScaleImm(c, b.light[i]);
+			if (fogged) {
+				c = pixelMix(c, fog, b.fog[i]);
+			}
+			row[b.x[i]] = 0xff000000 | pixelPack(c);
+		}
+		if (ids && kind != TEX_CONTOUR) {
+			for (i = 0; i < n; i++) {
+				ids[b.x[i]] = id;
+			}
+		}
+	}
+}
+
+// Whether a triangle's pixels take nothing spanBatch leaves out: a spotlight, a highlight or a detail texture
+static inline bool batches(const struct TriData* td) {
+	return !td->spot && !td->shine && !td->micro;
+}
+
 static void spanTexPlain(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
-	spanTex(fb, y, x0, x1, s, d, td, TEX_PLAIN);
+	if (batches(td)) {
+		spanBatch(fb, y, x0, x1, s, d, td, TEX_PLAIN);
+	} else {
+		spanTex(fb, y, x0, x1, s, d, td, TEX_PLAIN);
+	}
 }
 
 static void spanTexColormod(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
-	spanTex(fb, y, x0, x1, s, d, td, TEX_COLORMOD);
+	if (batches(td)) {
+		spanBatch(fb, y, x0, x1, s, d, td, TEX_COLORMOD);
+	} else {
+		spanTex(fb, y, x0, x1, s, d, td, TEX_COLORMOD);
+	}
 }
 
 static void spanTexContour(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
-	spanTex(fb, y, x0, x1, s, d, td, TEX_CONTOUR);
+	if (batches(td)) {
+		spanBatch(fb, y, x0, x1, s, d, td, TEX_CONTOUR);
+	} else {
+		spanTex(fb, y, x0, x1, s, d, td, TEX_CONTOUR);
+	}
 }
 
 static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
