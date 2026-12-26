@@ -1011,8 +1011,14 @@ static void dmaWrite(unsigned offset, uint64_t data, uint64_t mask) {
 		if (lanes(mask, 63, 32)) {
 			int const length = (int) (__builtin_bswap32((uint32_t) (data >> 32)) * 4);
 			real3dDma(m3.dmaSource, m3.dmaDest, length, (m3.dmaEndian & 0x80) ? 0 : 1);
-			m3.dmaIrq |= 0x01;
-			scsiIrqLine(1);
+			// Its interrupt, if the configuration's low bit has it on (as Supermodel has it; MAME raises it
+			// always). The games' library writes 0x80 there and waits on the busy bit: raised all the same,
+			// with nothing to acknowledge it, it was taken over and over until the line's end, thousands of
+			// times a field.
+			if (m3.dmaEndian & 0x01) {
+				m3.dmaIrq |= 0x01;
+				scsiIrqLine(1);
+			}
 		} else if (lanes(mask, 23, 16)) {
 			if (data & 0x10000) {
 				m3.dmaIrq &= (uint8_t) ~0x01;
