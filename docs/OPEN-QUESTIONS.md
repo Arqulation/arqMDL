@@ -759,6 +759,14 @@ ported from its devices. Where it differs, or stops short:
   to 127 as lit), half a texel in an even mix of the two (56 to 63). In a video captured from a Model 3
   board (youtube.com/watch?v=kraFwQluDpY, at 25 and 30 seconds) they are 56 to 63, with the same bright
   bevels, and they are dark on a cabinet's screen filmed by someone else (PK2ZI6vjBEM, at 330 seconds).
+- **Real3D's own PRO-1000 Developer's Guide** (version 4.0e, archived from real3d.com/support/pro in
+  May 1998) describes its library, not the header bits, but bears out several readings taken from
+  Supermodel: translucency is holes in a polygon's pixels, in one of two patterns that are each other's
+  opposite; a contour texture has a one-bit mask with anti-aliased, translucent edges; a texture isn't
+  blended across its wrap unless asked; a polygon's translucency is its own times its texture's times its
+  culling nodes'; fog is an offset plus a density times the distance, held to its most; a luminous polygon
+  takes no light at all. Texture coordinates are "relative to the lower left corner of the texture map",
+  as with a texel's middle half a texel in. It has nothing on highlights (the PRO-1000's library has none).
 - **Fog** is drawn as Supermodel reads it; MAME has none. A viewport gives a color (node word 34), a
   density (35, its size; not a number turns fog off), a start (37's low half, signed, over 255)
   and a fog ambient (37's bits 16 to 23, over 255) the color is taken by; a polygon gives its fog
