@@ -486,7 +486,10 @@ static void writeLevels(uint16_t* sheet, int w, int h, int xpos, int ypos, bool 
 
 static void invalidate(int page);
 
+static bool drawnAsIs;  // nothing the last display list was drawn from has changed since (model3Real3dRender)
+
 static void upload(struct M3Real3D* r, uint32_t header, const struct TexSource* s) {
+	drawnAsIs = false;
 	int const width = 32 << ((header >> 14) & 7), height = 32 << ((header >> 17) & 7);
 	int const xpos = (int) (header & 0x3f) * 32, ypos = (int) ((header >> 7) & 0x1f) * 32;
 	int const page = (header >> 20) & 1;
@@ -544,6 +547,7 @@ static int vromQueued;
 static bool drawingNow(void);
 
 void model3Real3dVromTexture(struct M3Real3D* r, uint32_t address, uint32_t header) {
+	drawnAsIs = false;
 	if (drawingNow() && vromQueued < (int) (sizeof(vromQueue) / sizeof(vromQueue[0]))) {
 		vromQueue[vromQueued].r = r;
 		vromQueue[vromQueued].address = address;
@@ -625,6 +629,7 @@ static void invalidate(int page) {
 
 void model3Real3dLoaded(void) {
 	model3Real3dWait();
+	drawnAsIs = false;
 	texDirty = ~0ull;  // (a GPU renderer takes the whole texture RAM again)
 	for (int p = 0; p < 2; p++) {
 		for (int ty = 0; ty < 32; ty++) {
@@ -1032,6 +1037,11 @@ struct Vertex {
 };
 
 static bool sunBelow;  // the sun's light can go below 0 (model3Real3dRender)
+static atomic_bool givenUp;  // the list being drawn is to be dropped, another in its place (model3Real3dRender)
+
+static inline bool dropped(void) {
+	return atomic_load_explicit(&givenUp, memory_order_relaxed);
+}
 
 static struct Tri* pushTri(void) {
 	return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
@@ -1584,7 +1594,7 @@ static void processLink(uint32_t link) {
 }
 
 static void drawBlock(uint32_t address) {
-	if (++w.nodes > NODE_BUDGET) {
+	if (++w.nodes > NODE_BUDGET || dropped()) {
 		return;
 	}
 	int const offset = step < 0x15 ? 2 : 0;
@@ -1972,6 +1982,7 @@ void model3Real3dSmooth(bool on) {
 	if (on != smoothing) {
 		model3Real3dWait();
 		smoothing = on;
+		drawnAsIs = false;
 	}
 }
 
@@ -2815,6 +2826,7 @@ static void toScene(const struct M3Real3D* r) {
 
 void model3Real3dScene(struct Model3Scene* s) {
 	model3Real3dWait();
+	drawnAsIs = false;
 	scene = s;
 	texDirty = ~0ull;
 	listNew = anyList = false;
@@ -2882,6 +2894,7 @@ static uint64_t dirty[3] = {~0ull, ~0ull, ~0ull};   // displayList (16 pages), c
 
 void model3Real3dWritten(int ram, uint32_t word) {
 	dirty[ram] |= 1ull << (word >> 14 & 63);
+	drawnAsIs = false;
 }
 
 static bool drawingNow(void) {
@@ -2933,6 +2946,7 @@ bool model3Real3dThread(bool on) {
 		mdlThreadStop(MDL_THREAD_DRAW2);
 	}
 	dirty[0] = dirty[1] = dirty[2] = ~0ull;
+	drawnAsIs = false;
 	return threaded;
 }
 
@@ -2946,8 +2960,18 @@ static void copyDirty(uint32_t* to, const uint32_t* from, uint64_t* bits, size_t
 	}
 }
 
+// Some games end each display list twice, with nothing written between: the second would draw the same
+// again, and is left out. Others end another before the last was shown (nothing has waited for it): the
+// last is dropped where it is, as the new one is drawn from nothing in its place.
 void model3Real3dRender(struct M3Real3D* r, bool below) {
+	if (drawnAsIs && r->textureFifoPos == 0 && below == sunBelow) {
+		return;
+	}
+	if (drawing) {
+		atomic_store_explicit(&givenUp, true, memory_order_relaxed);
+	}
 	model3Real3dWait();
+	atomic_store_explicit(&givenUp, false, memory_order_relaxed);
 	sunBelow = below;
 	uint32_t i = 0;
 	while (i < r->textureFifoPos) {
@@ -2960,6 +2984,7 @@ void model3Real3dRender(struct M3Real3D* r, bool below) {
 		i += length;
 	}
 	r->textureFifoPos = 0;
+	drawnAsIs = true;
 	if (threaded && !scene) {
 		copyDirty(copy.displayList, r->displayList, &dirty[0], sizeof(copy.displayList) / 4);
 		copyDirty(copy.culling, r->culling, &dirty[1], sizeof(copy.culling) / 4);
@@ -3297,6 +3322,9 @@ static void traverse(struct M3Real3D* r) {
 		}
 	}
 	w.triIndex[MODEL3_PASSES] = w.triCount;
+	if (dropped()) {
+		return;
+	}
 	int rect[4] = {0, 0, 0, 0};
 	uint32_t const layer = fillFor(rect);
 	if (scene) {
@@ -3326,6 +3354,9 @@ static void traverse(struct M3Real3D* r) {
 		pthread_mutex_unlock(&bandLock);
 	} else {
 		drawRows(r, &(struct Rows) {0, FB_H});
+	}
+	if (dropped()) {
+		return;
 	}
 	const uint32_t* up = NULL;
 	for (int y = 0; y < FB_H; y++) {
@@ -3394,7 +3425,9 @@ static void drawBands(void) {
 		if (band >= BANDS) {
 			return;
 		}
-		drawRows(drawn, &(struct Rows) {band * (FB_H / BANDS), (band + 1) * (FB_H / BANDS)});
+		if (!dropped()) {
+			drawRows(drawn, &(struct Rows) {band * (FB_H / BANDS), (band + 1) * (FB_H / BANDS)});
+		}
 		pthread_mutex_lock(&bandLock);
 		++bandsDone;
 		pthread_cond_broadcast(&bandCond);
@@ -3406,6 +3439,7 @@ void model3Real3dRedraw(struct M3Real3D* r, bool below) {
 	model3Real3dWait();
 	sunBelow = below;
 	dirty[0] = dirty[1] = dirty[2] = ~0ull;
+	drawnAsIs = false;
 	if (scene) {
 		w.displayList = r->displayList;
 		w.culling = r->culling;
