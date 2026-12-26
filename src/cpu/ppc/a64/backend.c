@@ -16,8 +16,10 @@
 //   w24  an update form's address across its access
 //   x0-x7, x16, x17  scratch; memory routines take the effective address in w1 and a store's value in
 //   x2, and return a load's in x0
-// The guest's registers, CR and XER stay in the state, as the x86-64 backend keeps them. (Not yet as
-// arqGBA's: guest registers held in host registers, and tiny routines.)
+//   w8-w15, w25-w28  the guest registers, CR and XER that a block has read or written lately, as arqGBA's
+//   (holdGpr); each write goes to the state too, so an exit has nothing to write back
+// The floating-point registers stay in the state, as the x86-64 backend keeps them. (Not yet as arqGBA's:
+// tiny routines.)
 
 #define OFF(field) ((uint32_t) offsetof(struct PPC, field))
 #define JOFF(field) ((uint32_t) offsetof(struct Jit, field))
@@ -41,6 +43,22 @@ static void flushCode(void* start, void* end) {
 void backendPatchJump(uint8_t* site, const void* target) {
 	patchBranch(site, target);
 	flushCode(site, site + 4);
+}
+
+enum { HELD = 12, FRAME = 96 };
+static const uint8_t heldRegs[HELD] = {25, 26, 27, 28, 8, 9, 10, 11, 12, 13, 14, 15};
+
+// The held registers a call may change, into a frame of FRAME bytes (its first 32 the caller's) and back
+static void saveHeld(struct Emitter* e) {
+	for (int k = 0; k < 4; ++k) {
+		aStp(e, 8 + 2 * k, 9 + 2 * k, 32 + 16 * k);
+	}
+}
+
+static void restoreHeld(struct Emitter* e) {
+	for (int k = 0; k < 4; ++k) {
+		aLdp(e, 8 + 2 * k, 9 + 2 * k, 32 + 16 * k);
+	}
 }
 
 static void callAbs(struct Emitter* e, const void* fn) {
@@ -153,7 +171,9 @@ static void cmpImm(struct Emitter* e, int rn, uint32_t value, int tmp) {
 
 static uint8_t* syncRoutine;
 static uint8_t* reloadRoutine;
-static uint8_t* cr0Routine;
+static uint8_t* crSignedRoutine;
+static uint8_t* crUnsignedRoutine;
+static uint8_t* fpRoutine;
 
 // The cycle counter into the state's icount and cycles. Clobbers x16 and x17.
 static void emitSync(struct Emitter* e) {
@@ -179,20 +199,27 @@ static void emitReload(struct Emitter* e) {
 	aRet(e);
 }
 
-// CR0 from w0: LT, GT or EQ, and XER[SO] (ppc.inc's ppc_cr0). Clobbers x16 and x17.
-static void emitCr0(struct Emitter* e) {
-	aDpImm(e, A_SUBS_IMM, ZR, 0, 0);
+// A CR field in w0 from the host's flags after a comparison: LT, GT or EQ, and XER[SO] (ppc.inc's
+// ppc_cr0). Clobbers x16 and x17.
+static void emitCrField(struct Emitter* e, bool isSigned) {
 	aMovImm(e, 16, 2);
 	aMovImm(e, 17, 4);
-	aCsel(e, 16, 17, 16, C_GT);
+	aCsel(e, 16, 17, 16, isSigned ? C_GT : C_HI);
 	aMovImm(e, 17, 8);
-	aCsel(e, 16, 17, 16, C_LT);
+	aCsel(e, 16, 17, 16, isSigned ? C_LT : C_LO);
 	ldCpu(e, 17, OFF(xer), 4);
 	aLsrImm(e, 17, 17, 31);
-	aDp(e, A_ORR, 16, 16, 17, S_LSL, 0);
-	ldCpu(e, 17, OFF(cr), 4);
-	aBfi(e, 17, 16, 28, 4);
-	stCpu(e, 17, OFF(cr), 4);
+	aDp(e, A_ORR, 0, 16, 17, S_LSL, 0);
+	aRet(e);
+}
+
+// The board's floating-point operation (its word in w0), the held registers kept.
+static void emitFpCall(struct Jit* jit, struct Emitter* e) {
+	aPush(e, LR, ZR, FRAME);
+	saveHeld(e);
+	callAbs(e, jit->board.fpExecute);
+	restoreHeld(e);
+	aPop(e, LR, ZR, FRAME);
 	aRet(e);
 }
 
@@ -271,6 +298,67 @@ static void emitDispatchKey(struct Jit* jit, struct Emitter* e) {
 
 // A load or store of a byte, halfword, word or doubleword at the effective address in w1 (ppc.inc's
 // ppc_read32 and the rest; a store's value in x2, a load's returned in x0), as the x86-64 backend's.
+//
+// The state isn't up to date where it is called: the counts since the block last brought them up, and the
+// instruction's address and word, are in the access's record (struct AccessRecord), which only the slow
+// paths look for. After every call is a CBNZ of wzr, never taken, whose target is the record.
+struct AccessRecord {
+	uint32_t pc, op;
+	uint32_t cost, insn;  // not yet in the state, before the instruction
+	int32_t crBack;       // instructions back from it to the last CR write not yet in the state, or -1
+	int32_t leave;        // from the record to the exit for a run that ended in the access; 0: none (lmw, stmw)
+};
+
+// The record's part of the state, with its address kept in x3's slot of the slow path's frame. Clobbers
+// x3 to x7, x16 and x17.
+static void emitRecordIn(struct Emitter* e) {
+	aLdr(e, 3, LR, 0);                  // the CBNZ: its imm19, in words, at bits 5 to 23
+	emit32(e, 0x93400000 | 5 << 16 | 23 << 10 | 3 << 5 | 3);  // SBFX x3, x3, #5, #19
+	aDp(e, A_ADD | W64, 3, LR, 3, S_LSL, 2);
+	aStrX(e, 3, SP, 24);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, pc));
+	aLdr(e, 5, 3, offsetof(struct AccessRecord, op));
+	stCpu(e, 4, OFF(pc), 4);
+	stCpu(e, 5, OFF(op), 4);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, cost));
+	aDp(e, A_ADD, R_CYC, R_CYC, 4, S_LSL, 0);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, insn));
+	ldCpu(e, 5, OFF(insn), 4);
+	aDp(e, A_ADD, 5, 5, 4, S_LSL, 0);
+	stCpu(e, 5, OFF(insn), 4);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, crBack));
+	uint8_t* none = aTbnz(e, 4, 31, NULL);
+	aDp(e, A_SUB, 5, 5, 4, S_LSL, 0);
+	stCpu(e, 5, OFF(crInsn), 4);
+	patchHere(e, none);
+}
+
+// ...and out again once the access is made (the block will add it with the rest), but where the run ended
+// in the access, for which it leaves. Pops the frame and returns to the block, x0 kept.
+static void emitRecordOut(struct Emitter* e) {
+	aLdrX(e, 3, SP, 24);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, leave));
+	uint8_t* stays = aTbnz(e, R_CYC, 31, NULL);
+	uint8_t* multiple = aCbz(e, 4, NULL);
+	aAddImmX(e, SP, SP, FRAME);
+	aDp(e, A_ADD | W64, 3, 3, 4, S_LSL, 0);
+	aBr(e, 3);
+	patchHere(e, stays);
+	patchHere(e, multiple);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, cost));
+	aDp(e, A_SUB, R_CYC, R_CYC, 4, S_LSL, 0);
+	aLdr(e, 4, 3, offsetof(struct AccessRecord, insn));
+	ldCpu(e, 5, OFF(insn), 4);
+	aDp(e, A_SUB, 5, 5, 4, S_LSL, 0);
+	stCpu(e, 5, OFF(insn), 4);
+	restoreHeld(e);
+	aLdrX(e, 1, SP, 8);
+	aLdrX(e, 2, SP, 16);
+	aLdrX(e, LR, SP, 0);
+	aAddImmX(e, SP, SP, FRAME);
+	aRet(e);
+}
+
 static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	uint8_t* start = e->p;
 	bool const store = kind >= MEM_STORE32;
@@ -358,8 +446,10 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	// A device (the physical address in w0, neither RAM nor, for a load, ROM): the counts into the
 	// state, and the board's bus (jitDeviceAccess), the translation already made.
 	patchHere(e, notRom ? notRom : notRam);
-	aPush(e, LR, 1, 32);
+	aPush(e, LR, 1, FRAME);
 	aStp(e, 2, ZR, 16);
+	saveHeld(e);
+	emitRecordIn(e);
 	aBl(e, syncRoutine);
 	aMovX(e, 3, 2);
 	aMovX(e, 2, 0);
@@ -367,11 +457,7 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	aMovX(e, 0, R_JIT);
 	callAbs(e, jitDeviceAccess);
 	aBl(e, reloadRoutine);
-	aLdrX(e, 1, SP, 8);
-	aLdrX(e, 2, SP, 16);
-	aLdrX(e, LR, SP, 0);
-	aAddImmX(e, SP, SP, 32);
-	aRet(e);
+	emitRecordOut(e);
 	// The slow path: the counts into the state, and the exact CPU's access.
 	patchHere(e, le);
 	patchHere(e, noXlate);
@@ -381,8 +467,10 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	if (codeHere) {
 		patchHere(e, codeHere);
 	}
-	aPush(e, LR, 1, 32);
+	aPush(e, LR, 1, FRAME);
 	aStp(e, 2, ZR, 16);
+	saveHeld(e);
+	emitRecordIn(e);
 	aBl(e, syncRoutine);
 	aLdrX(e, 3, SP, 16);
 	aLdrX(e, 2, SP, 8);
@@ -394,11 +482,7 @@ static uint8_t* emitMemRoutine(struct Jit* jit, struct Emitter* e, int kind) {
 	aB(e, jit->exitExactRoutine);
 	patchHere(e, ok);
 	aBl(e, reloadRoutine);
-	aLdrX(e, 1, SP, 8);
-	aLdrX(e, 2, SP, 16);
-	aLdrX(e, LR, SP, 0);
-	aAddImmX(e, SP, SP, 32);
-	aRet(e);
+	emitRecordOut(e);
 	return start;
 }
 
@@ -414,9 +498,14 @@ bool backendInit(struct Jit* jit) {
 	reloadRoutine = e->p;
 	emitReload(e);
 	NAMED("ppc_jit_reload");
-	cr0Routine = e->p;
-	emitCr0(e);
-	NAMED("ppc_jit_cr0");
+	crSignedRoutine = e->p;
+	emitCrField(e, true);
+	crUnsignedRoutine = e->p;
+	emitCrField(e, false);
+	NAMED("ppc_jit_cr");
+	fpRoutine = e->p;
+	emitFpCall(jit, e);
+	NAMED("ppc_jit_fp");
 	jit->enter = (int (*)(struct PPC*, void*)) (void*) e->p;
 	emitEnter(jit, e);
 	NAMED("ppc_jit_enter");
@@ -468,6 +557,8 @@ struct Stub {
 	bool after;  // after the instruction (op set): an exit after an access; else a check before pc
 	bool step;   // (before pc) the exact CPU runs the instruction alone, then compiled code goes on
 	bool idle;   // (at the block's start) an idle loop's head, for the run loop to look at
+	bool access; // an access's (after): its record goes before it, and only the slow path comes here
+	struct AccessRecord record;
 };
 
 struct Ctx {
@@ -483,6 +574,14 @@ struct Ctx {
 	bool crDirty;
 	struct Stub stubs[MAX_STUBS];
 	int stubCount;
+	// The calls of lmw and stmw after their first, whose record is the first's stub's
+	struct { uint8_t* site; int stub; } also[31 * MAX_BLOCK_INSTS];
+	int alsoCount;
+	// The guest register each of heldRegs holds (-1: none), and when it was last wanted
+	int8_t held[HELD];
+	uint32_t wanted[HELD];
+	uint32_t wants;
+	bool fetchMoved;  // something in the block may have changed the page the exact CPU's fetch keeps
 };
 
 static void emitCrInsn(struct Emitter* e, int back) {
@@ -532,6 +631,23 @@ static void addStub(struct Ctx* c, uint8_t* site, uint32_t pc, bool after, uint3
 	s->crBack = c->crDirty ? c->idx - c->crIdx : -1;
 	s->step = false;
 	s->idle = false;
+	s->access = false;
+}
+
+// A call of a memory routine, for the instruction about to start, without the state brought up to date.
+// Its stub is where a run that ends in the access leaves, the instruction's own cost done.
+static void callMem(struct Ctx* c, const struct Inst* in, int kind, int cost) {
+	struct Emitter* e = &c->e;
+	aBl(e, c->jit->memRoutines[kind]);
+	struct AccessRecord const record = {in->address, in->opcode, (uint32_t) c->pendCost, (uint32_t) c->pendInsn,
+		c->crDirty ? c->idx - c->crIdx : -1, cost >= 0};
+	addStub(c, aCbnz(e, ZR, NULL), in->address + 4, true, in->opcode);
+	struct Stub* const s = &c->stubs[c->stubCount - 1];
+	s->access = true;
+	s->record = record;
+	s->cost = cost > 0 ? cost : 0;
+	s->insn = 1;
+	s->crBack = -1;
 }
 
 // An exit before the instruction when the condition holds, after which the exact CPU runs it and
@@ -598,103 +714,206 @@ static void done(struct Ctx* c, int i, int cost) {
 	++c->idx;
 }
 
-static void loadGpr(struct Emitter* e, int reg, int n) {
-	aLdr(e, reg, R_CPU, GPR(n));
+// CR and XER are held the same way, as if registers 32 and 33.
+enum { HELD_CR = 32, HELD_XER = 33 };
+
+static void dropOne(struct Ctx* c, int n) {
+	for (int k = 0; k < HELD; ++k) {
+		if (c->held[k] == n) {
+			c->held[k] = -1;
+		}
+	}
 }
 
-static void storeGpr(struct Emitter* e, int n, int reg) {
-	aStr(e, reg, R_CPU, GPR(n));
+static void dropHeld(struct Ctx* c) {
+	memset(c->held, -1, sizeof(c->held));
+}
+
+static int heldAt(const struct Ctx* c, int n) {
+	for (int k = 0; k < HELD; ++k) {
+		if (c->held[k] == n) {
+			return k;
+		}
+	}
+	return -1;
+}
+
+// The host register for guest register n, for the block to write (toGpr after it): n's own, or the one
+// longest unwanted. The last ones asked for are never taken, so an instruction's are all its own.
+static int holdGpr(struct Ctx* c, int n) {
+	int k = heldAt(c, n);
+	if (k < 0) {
+		k = 0;
+		for (int i = 0; i < HELD; ++i) {
+			if (c->held[i] < 0) {
+				k = i;
+				break;
+			}
+			if (c->wanted[i] < c->wanted[k]) {
+				k = i;
+			}
+		}
+		c->held[k] = (int8_t) n;
+	}
+	c->wanted[k] = ++c->wants;
+	return heldRegs[k];
+}
+
+// The host register that holds guest register n's value.
+static int gpr(struct Ctx* c, int n) {
+	bool const there = heldAt(c, n) >= 0;
+	int const reg = holdGpr(c, n);
+	if (!there) {
+		if (n < 32) {
+			aLdr(&c->e, reg, R_CPU, GPR(n));
+		} else {
+			ldCpu(&c->e, reg, n == HELD_CR ? OFF(cr) : OFF(xer), 4);
+		}
+	}
+	return reg;
+}
+
+// What the block computed in guest register n's host register, into the state.
+static void toGpr(struct Ctx* c, int n, int reg) {
+	aStr(&c->e, reg, R_CPU, GPR(n));
+}
+
+static void toCr(struct Ctx* c, int reg) {
+	stCpu(&c->e, reg, OFF(cr), 4);
+}
+
+static void toXer(struct Ctx* c, int reg) {
+	stCpu(&c->e, reg, OFF(xer), 4);
+}
+
+static void loadGpr(struct Ctx* c, int reg, int n) {
+	aMov(&c->e, reg, gpr(c, n));
+}
+
+static void storeGpr(struct Ctx* c, int n, int reg) {
+	aStr(&c->e, reg, R_CPU, GPR(n));
+	aMov(&c->e, holdGpr(c, n), reg);
 }
 
 // XER[CA] from the host's carry flag (C set: carry), or its complement.
-static void setCa(struct Emitter* e, int cond) {
+static void setCa(struct Ctx* c, int cond) {
+	struct Emitter* e = &c->e;
 	aCset(e, 1, cond);
-	ldCpu(e, 2, OFF(xer), 4);
-	aBfi(e, 2, 1, 29, 1);
-	stCpu(e, 2, OFF(xer), 4);
+	int const xer = gpr(c, HELD_XER);
+	aBfi(e, xer, 1, 29, 1);
+	toXer(c, xer);
 }
 
 // The host's carry flag from XER[CA].
-static void caToCarry(struct Emitter* e) {
-	ldCpu(e, 1, OFF(xer), 4);
-	aUbfx(e, 1, 1, 29, 1);
+static void caToCarry(struct Ctx* c) {
+	struct Emitter* e = &c->e;
+	aUbfx(e, 1, gpr(c, HELD_XER), 29, 1);
 	aDpImm(e, A_SUBS_IMM, ZR, 1, 1);   // C = (CA >= 1)
+}
+
+// A field of CR from the host's flags, after a comparison
+static void setCrField(struct Ctx* c, int field, bool isSigned) {
+	struct Emitter* e = &c->e;
+	aBl(e, isSigned ? crSignedRoutine : crUnsignedRoutine);
+	int const cr = gpr(c, HELD_CR);
+	aBfi(e, cr, 0, (unsigned) (28 - 4 * field), 4);
+	toCr(c, cr);
 }
 
 static void emitAlu(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	int dst = in->rd;
+	int out = 0;  // the register with the result: w0, or already the destination's own
 	switch (in->op) {
 	case ALU_ADDI:
 	case ALU_ADDIS:
 		if (in->ra) {
-			loadGpr(e, 0, in->ra);
-			aAddImm(e, 0, 0, (int32_t) in->imm, 16);
+			int const a = gpr(c, in->ra);
+			out = holdGpr(c, dst);
+			aAddImm(e, out, a, (int32_t) in->imm, 16);
 		} else {
-			aMovImm(e, 0, in->imm);
+			out = holdGpr(c, dst);
+			aMovImm(e, out, in->imm);
 		}
 		break;
 	case ALU_ORI: case ALU_ORIS:
-		loadGpr(e, 0, in->rd);
-		if (in->imm) {
-			logicImm(e, A_ORR_IMM, A_ORR, 0, 0, in->imm, 16);
-		}
 		dst = in->ra;
+		{
+			int const a = gpr(c, in->rd);
+			out = holdGpr(c, dst);
+			if (in->imm) {
+				logicImm(e, A_ORR_IMM, A_ORR, out, a, in->imm, 16);
+			} else {
+				aMov(e, out, a);
+			}
+		}
 		break;
 	case ALU_XORI: case ALU_XORIS:
-		loadGpr(e, 0, in->rd);
-		if (in->imm) {
-			logicImm(e, A_EOR_IMM, A_EOR, 0, 0, in->imm, 16);
-		}
 		dst = in->ra;
+		{
+			int const a = gpr(c, in->rd);
+			out = holdGpr(c, dst);
+			if (in->imm) {
+				logicImm(e, A_EOR_IMM, A_EOR, out, a, in->imm, 16);
+			} else {
+				aMov(e, out, a);
+			}
+		}
 		break;
 	case ALU_ANDI: case ALU_ANDIS:
-		loadGpr(e, 0, in->rd);
-		andImm(e, 0, 0, in->imm, 16);
 		dst = in->ra;
+		{
+			int const a = gpr(c, in->rd);
+			out = holdGpr(c, dst);
+			andImm(e, out, a, in->imm, 16);
+		}
 		break;
 	case ALU_MULLI:
-		loadGpr(e, 0, in->ra);
+		loadGpr(c, 0, in->ra);
 		aMovImm(e, 1, in->imm);
 		aMadd(e, 0, 0, 1, ZR);
 		break;
 	case ALU_SUBFIC:
 		aMovImm(e, 0, in->imm);
-		loadGpr(e, 1, in->ra);
+		loadGpr(c, 1, in->ra);
 		aDp(e, A_SUBS, 0, 0, 1, S_LSL, 0);
-		setCa(e, C_HS);
+		setCa(c, C_HS);
 		break;
 	case ALU_ADDIC:
-		loadGpr(e, 0, in->ra);
+		loadGpr(c, 0, in->ra);
 		aMovImm(e, 1, in->imm);
 		aDp(e, A_ADDS, 0, 0, 1, S_LSL, 0);
-		setCa(e, C_HS);
+		setCa(c, C_HS);
 		break;
 	case ALU_ADD:
-		loadGpr(e, 0, in->ra);
-		loadGpr(e, 1, in->rb);
-		aDp(e, A_ADD, 0, 0, 1, S_LSL, 0);
+		{
+			int const a = gpr(c, in->ra), b = gpr(c, in->rb);
+			out = holdGpr(c, dst);
+			aDp(e, A_ADD, out, a, b, S_LSL, 0);
+		}
 		break;
 	case ALU_SUBF:
-		loadGpr(e, 0, in->rb);
-		loadGpr(e, 1, in->ra);
-		aDp(e, A_SUB, 0, 0, 1, S_LSL, 0);
+		{
+			int const a = gpr(c, in->rb), b = gpr(c, in->ra);
+			out = holdGpr(c, dst);
+			aDp(e, A_SUB, out, a, b, S_LSL, 0);
+		}
 		break;
 	case ALU_NEG:
-		loadGpr(e, 0, in->ra);
+		loadGpr(c, 0, in->ra);
 		aDp(e, A_SUB, 0, ZR, 0, S_LSL, 0);
 		break;
 	case ALU_ADDC:
-		loadGpr(e, 0, in->ra);
-		loadGpr(e, 1, in->rb);
+		loadGpr(c, 0, in->ra);
+		loadGpr(c, 1, in->rb);
 		aDp(e, A_ADDS, 0, 0, 1, S_LSL, 0);
-		setCa(e, C_HS);
+		setCa(c, C_HS);
 		break;
 	case ALU_SUBFC:
-		loadGpr(e, 0, in->rb);
-		loadGpr(e, 1, in->ra);
+		loadGpr(c, 0, in->rb);
+		loadGpr(c, 1, in->ra);
 		aDp(e, A_SUBS, 0, 0, 1, S_LSL, 0);
-		setCa(e, C_HS);
+		setCa(c, C_HS);
 		break;
 	case ALU_ADDE:
 	case ALU_ADDZE:
@@ -703,29 +922,31 @@ static void emitAlu(struct Ctx* c, const struct Inst* in) {
 	case ALU_SUBFZE:
 	case ALU_SUBFME: {
 		bool const sub = in->op == ALU_SUBFE || in->op == ALU_SUBFZE || in->op == ALU_SUBFME;
-		caToCarry(e);
-		loadGpr(e, 0, in->ra);
+		caToCarry(c);
+		loadGpr(c, 0, in->ra);
 		if (sub) {
 			aMvn(e, 0, 0);
 		}
 		if (in->op == ALU_ADDE || in->op == ALU_SUBFE) {
-			loadGpr(e, 1, in->rb);
+			loadGpr(c, 1, in->rb);
 		} else {
 			aMovImm(e, 1, in->op == ALU_ADDME || in->op == ALU_SUBFME ? 0xffffffffu : 0);
 		}
 		aDp(e, A_ADCS, 0, 0, 1, S_LSL, 0);
-		setCa(e, C_HS);
+		setCa(c, C_HS);
 		break;
 	}
 	case ALU_MULLW:
-		loadGpr(e, 0, in->ra);
-		loadGpr(e, 1, in->rb);
-		aMadd(e, 0, 0, 1, ZR);
+		{
+			int const a = gpr(c, in->ra), b = gpr(c, in->rb);
+			out = holdGpr(c, dst);
+			aMadd(e, out, a, b, ZR);
+		}
 		break;
 	case ALU_MULHW:
 	case ALU_MULHWU:
-		loadGpr(e, 0, in->ra);
-		loadGpr(e, 1, in->rb);
+		loadGpr(c, 0, in->ra);
+		loadGpr(c, 1, in->rb);
 		if (in->op == ALU_MULHW) {
 			aSmull(e, 0, 0, 1);
 		} else {
@@ -734,8 +955,13 @@ static void emitAlu(struct Ctx* c, const struct Inst* in) {
 		aLsrImmX(e, 0, 0, 32);
 		break;
 	case ALU_AND: case ALU_ANDC: case ALU_OR: case ALU_ORC: case ALU_XOR: case ALU_NOR: case ALU_NAND: case ALU_EQV: {
-		loadGpr(e, 0, in->rd);
-		loadGpr(e, 1, in->rb);
+		dst = in->ra;
+		int const a = gpr(c, in->rd), b = gpr(c, in->rb);
+		out = holdGpr(c, dst);
+		if (in->op == ALU_OR && a == b) {
+			aMov(e, out, a);  // mr
+			break;
+		}
 		uint32_t op;
 		switch (in->op) {
 		case ALU_AND: case ALU_NAND: op = A_AND; break;
@@ -745,17 +971,16 @@ static void emitAlu(struct Ctx* c, const struct Inst* in) {
 		case ALU_EQV: op = A_EOR; break;
 		default: op = A_ORR; break;
 		}
-		aDp(e, op, 0, 0, 1, S_LSL, 0);
+		aDp(e, op, out, a, b, S_LSL, 0);
 		if (in->op == ALU_NOR || in->op == ALU_NAND || in->op == ALU_EQV) {
-			aMvn(e, 0, 0);
+			aMvn(e, out, out);
 		}
-		dst = in->ra;
 		break;
 	}
 	case ALU_SLW:
 	case ALU_SRW:
-		loadGpr(e, 0, in->rd);
-		loadGpr(e, 1, in->rb);
+		loadGpr(c, 0, in->rd);
+		loadGpr(c, 1, in->rb);
 		aDp(e, in->op == ALU_SLW ? A_LSLV : A_LSRV, 2, 0, 1, S_LSL, 0);
 		// (the host takes the amount's low 5 bits; 32 to 63 give 0)
 		tstImm(e, 1, 0x20, 16);
@@ -764,7 +989,7 @@ static void emitAlu(struct Ctx* c, const struct Inst* in) {
 		break;
 	case ALU_SRAWI: {
 		unsigned const n = in->rb;
-		loadGpr(e, 1, in->rd);
+		loadGpr(c, 1, in->rd);
 		if (n) {
 			aAsrImm(e, 0, 1, n);
 			// CA: negative, and a 1 shifted out
@@ -775,34 +1000,62 @@ static void emitAlu(struct Ctx* c, const struct Inst* in) {
 			aMov(e, 0, 1);
 			aMovImm(e, 2, 0);
 		}
-		ldCpu(e, 3, OFF(xer), 4);
-		aBfi(e, 3, 2, 29, 1);
-		stCpu(e, 3, OFF(xer), 4);
+		int const xer = gpr(c, HELD_XER);
+		aBfi(e, xer, 2, 29, 1);
+		toXer(c, xer);
 		dst = in->ra;
 		break;
 	}
 	case ALU_CNTLZW:
-		loadGpr(e, 0, in->rd);
-		aClz(e, 0, 0);
 		dst = in->ra;
+		{
+			int const a = gpr(c, in->rd);
+			out = holdGpr(c, dst);
+			aClz(e, out, a);
+		}
 		break;
 	case ALU_EXTSB:
-		loadGpr(e, 0, in->rd);
-		aSxtb(e, 0, 0);
 		dst = in->ra;
+		{
+			int const a = gpr(c, in->rd);
+			out = holdGpr(c, dst);
+			aSxtb(e, out, a);
+		}
 		break;
 	case ALU_EXTSH:
-		loadGpr(e, 0, in->rd);
-		aSxth(e, 0, 0);
 		dst = in->ra;
+		{
+			int const a = gpr(c, in->rd);
+			out = holdGpr(c, dst);
+			aSxth(e, out, a);
+		}
 		break;
-	case ALU_RLWINM:
+	case ALU_RLWINM: {
+		dst = in->ra;
+		int const a = gpr(c, in->rd);
+		out = holdGpr(c, dst);
+		unsigned const n = in->rb;
+		if (!n) {
+			andImm(e, out, a, in->mask, 16);
+		} else if (in->mask == 0xffffffffu << n) {
+			aLslImm(e, out, a, n);
+		} else if (in->mask == 0xffffffffu >> (32 - n)) {
+			aLsrImm(e, out, a, 32 - n);
+		} else if (!(in->mask & (in->mask + 1)) && in->mask <= 0xffffffffu >> (32 - n)) {
+			// a field taken down to bit 0
+			aUbfx(e, out, a, 32 - n, (unsigned) __builtin_popcount(in->mask));
+		} else {
+			aRorImm(e, out, a, 32 - n);
+			andImm(e, out, out, in->mask, 16);
+		}
+		break;
+	}
 	case ALU_RLWNM:
 	case ALU_RLWIMI:
-		loadGpr(e, 0, in->rd);
+		loadGpr(c, 0, in->rd);
 		if (in->op == ALU_RLWNM) {
 			// rotate left by n = rotate right by (32 - n) & 31
-			loadGpr(e, 1, in->rb);
+			loadGpr(c, 1, in->rb);
 			aDp(e, A_SUB, 1, ZR, 1, S_LSL, 0);
 			aDp(e, A_RORV, 0, 0, 1, S_LSL, 0);
 		} else if (in->rb) {
@@ -810,39 +1063,33 @@ static void emitAlu(struct Ctx* c, const struct Inst* in) {
 		}
 		andImm(e, 0, 0, in->mask, 16);
 		if (in->op == ALU_RLWIMI) {
-			loadGpr(e, 2, in->ra);
+			loadGpr(c, 2, in->ra);
 			andImm(e, 2, 2, ~in->mask, 16);
 			aDp(e, A_ORR, 0, 0, 2, S_LSL, 0);
 		}
 		dst = in->ra;
 		break;
 	}
-	storeGpr(e, dst, 0);
+	if (out) {
+		toGpr(c, dst, out);
+	} else {
+		storeGpr(c, dst, 0);
+	}
 	if (in->rc) {
-		aBl(e, cr0Routine);
+		aDpImm(e, A_SUBS_IMM, ZR, out, 0);
+		setCrField(c, 0, true);
 	}
 }
 
 static void emitCmp(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	loadGpr(e, 0, in->ra);
+	int const a = gpr(c, in->ra);
 	if (in->immCmp) {
-		cmpImm(e, 0, in->imm, 16);
+		cmpImm(e, a, in->imm, 16);
 	} else {
-		loadGpr(e, 1, in->rb);
-		aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
+		aDp(e, A_SUBS, ZR, a, gpr(c, in->rb), S_LSL, 0);
 	}
-	aMovImm(e, 1, 2);
-	aMovImm(e, 2, 4);
-	aCsel(e, 1, 2, 1, in->signedCmp ? C_GT : C_HI);
-	aMovImm(e, 2, 8);
-	aCsel(e, 1, 2, 1, in->signedCmp ? C_LT : C_LO);
-	ldCpu(e, 2, OFF(xer), 4);
-	aLsrImm(e, 2, 2, 31);
-	aDp(e, A_ORR, 1, 1, 2, S_LSL, 0);
-	ldCpu(e, 2, OFF(cr), 4);
-	aBfi(e, 2, 1, 28 - 4 * in->crf, 4);
-	stCpu(e, 2, OFF(cr), 4);
+	setCrField(c, in->crf, in->signedCmp);
 }
 
 static void emitCr(struct Ctx* c, const struct Inst* in) {
@@ -850,15 +1097,15 @@ static void emitCr(struct Ctx* c, const struct Inst* in) {
 	if (!in->op) {
 		// mcrf
 		int const from = 28 - 4 * (in->ra >> 2), to = 28 - 4 * (in->rd >> 2);
-		ldCpu(e, 0, OFF(cr), 4);
-		aUbfx(e, 1, 0, (unsigned) from, 4);
-		aBfi(e, 0, 1, (unsigned) to, 4);
-		stCpu(e, 0, OFF(cr), 4);
+		int const cr = gpr(c, HELD_CR);
+		aUbfx(e, 1, cr, (unsigned) from, 4);
+		aBfi(e, cr, 1, (unsigned) to, 4);
+		toCr(c, cr);
 		return;
 	}
-	ldCpu(e, 2, OFF(cr), 4);
-	aUbfx(e, 0, 2, 31 - in->ra, 1);
-	aUbfx(e, 1, 2, 31 - in->rb, 1);
+	int const cr = gpr(c, HELD_CR);
+	aUbfx(e, 0, cr, 31 - in->ra, 1);
+	aUbfx(e, 1, cr, 31 - in->rb, 1);
 	switch (in->op) {
 	case 1: aDp(e, A_ORR, 0, 0, 1, S_LSL, 0); logicImm(e, A_EOR_IMM, A_EOR, 0, 0, 1, 16); break;   // crnor
 	case 4: aDp(e, A_BIC, 0, 0, 1, S_LSL, 0); break;                                              // crandc
@@ -869,31 +1116,33 @@ static void emitCr(struct Ctx* c, const struct Inst* in) {
 	case 13: logicImm(e, A_EOR_IMM, A_EOR, 1, 1, 1, 16); aDp(e, A_ORR, 0, 0, 1, S_LSL, 0); break;  // crorc
 	default: aDp(e, A_ORR, 0, 0, 1, S_LSL, 0); break;                                             // cror
 	}
-	aBfi(e, 2, 0, 31 - in->rd, 1);
-	stCpu(e, 2, OFF(cr), 4);
+	aBfi(e, cr, 0, 31 - in->rd, 1);
+	toCr(c, cr);
 }
 
 static void emitSpr(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	switch (in->op) {
-	case SPR_MFLR: ldCpu(e, 0, OFF(lr), 4); storeGpr(e, in->rd, 0); break;
-	case SPR_MFCTR: ldCpu(e, 0, OFF(ctr), 4); storeGpr(e, in->rd, 0); break;
-	case SPR_MFXER: ldCpu(e, 0, OFF(xer), 4); storeGpr(e, in->rd, 0); break;
-	case SPR_MFCR: ldCpu(e, 0, OFF(cr), 4); storeGpr(e, in->rd, 0); break;
-	case SPR_MTLR: loadGpr(e, 0, in->rd); stCpu(e, 0, OFF(lr), 4); break;
-	case SPR_MTCTR: loadGpr(e, 0, in->rd); stCpu(e, 0, OFF(ctr), 4); break;
+	case SPR_MFLR: ldCpu(e, 0, OFF(lr), 4); storeGpr(c, in->rd, 0); break;
+	case SPR_MFCTR: ldCpu(e, 0, OFF(ctr), 4); storeGpr(c, in->rd, 0); break;
+	case SPR_MFXER: loadGpr(c, 0, HELD_XER); storeGpr(c, in->rd, 0); break;
+	case SPR_MFCR: loadGpr(c, 0, HELD_CR); storeGpr(c, in->rd, 0); break;
+	case SPR_MTLR: loadGpr(c, 0, in->rd); stCpu(e, 0, OFF(lr), 4); break;
+	case SPR_MTCTR: loadGpr(c, 0, in->rd); stCpu(e, 0, OFF(ctr), 4); break;
 	case SPR_MTXER:
-		loadGpr(e, 0, in->rd);
+		loadGpr(c, 0, in->rd);
 		andImm(e, 0, 0, 0xe000007f, 16);
 		stCpu(e, 0, OFF(xer), 4);
+		dropOne(c, HELD_XER);
 		break;
 	case SPR_MTCRF:
-		loadGpr(e, 0, in->rd);
+		loadGpr(c, 0, in->rd);
 		andImm(e, 0, 0, in->crm, 16);
 		ldCpu(e, 1, OFF(cr), 4);
 		andImm(e, 1, 1, ~in->crm, 16);
 		aDp(e, A_ORR, 1, 1, 0, S_LSL, 0);
 		stCpu(e, 1, OFF(cr), 4);
+		dropOne(c, HELD_CR);
 		break;
 	default:
 		// The privileged ones: the exact CPU's where MSR[PR] is set (it takes the exception).
@@ -901,12 +1150,12 @@ static void emitSpr(struct Ctx* c, const struct Inst* in) {
 		tstImm(e, 0, PPC_MSR_PR, 16);
 		stepIf(c, C_NE, in);
 		if (in->op == SPR_MFMSR) {
-			storeGpr(e, in->rd, 0);
+			storeGpr(c, in->rd, 0);
 		} else if (in->op == SPR_MFSPR) {
 			ldCpu(e, 0, (uint32_t) sprOffset(in->imm), 4);
-			storeGpr(e, in->rd, 0);
+			storeGpr(c, in->rd, 0);
 		} else {
-			loadGpr(e, 0, in->rd);
+			loadGpr(c, 0, in->rd);
 			stCpu(e, 0, (uint32_t) sprOffset(in->imm), 4);
 		}
 		break;
@@ -949,7 +1198,7 @@ static void emitTime(struct Ctx* c, const struct Inst* in) {
 			aLsrImmX(e, 0, 0, 32);
 		}
 	}
-	storeGpr(e, in->rd, 0);
+	storeGpr(c, in->rd, 0);
 }
 
 // tw and twi: the exact CPU's where the trap's condition holds (TO's bits: less, greater, equal, less
@@ -961,11 +1210,11 @@ static void emitTrap(struct Ctx* c, const struct Inst* in) {
 		return;
 	}
 	static const int conds[5] = { C_LT, C_GT, C_EQ, C_LO, C_HI };
-	loadGpr(e, 0, in->ra);
+	loadGpr(c, 0, in->ra);
 	if (in->opcode >> 26 == 3) {
 		aMovImm(e, 1, in->imm);
 	} else {
-		loadGpr(e, 1, in->rb);
+		loadGpr(c, 1, in->rb);
 	}
 	aMovImm(e, 2, 1);
 	aDp(e, A_SUBS, ZR, 0, 1, S_LSL, 0);
@@ -990,24 +1239,19 @@ static int memKind(const struct Inst* in) {
 static void emitEa(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	if (in->ra || in->update) {
-		loadGpr(e, 1, in->ra);
+		int const a = gpr(c, in->ra);
 		if (in->indexed) {
-			loadGpr(e, 2, in->rb);
-			aDp(e, A_ADD, 1, 1, 2, S_LSL, 0);
+			aDp(e, A_ADD, 1, a, gpr(c, in->rb), S_LSL, 0);
 		} else if (in->imm) {
-			aAddImm(e, 1, 1, (int32_t) in->imm, 16);
+			aAddImm(e, 1, a, (int32_t) in->imm, 16);
+		} else {
+			aMov(e, 1, a);
 		}
 	} else if (in->indexed) {
-		loadGpr(e, 1, in->rb);
+		loadGpr(c, 1, in->rb);
 	} else {
 		aMovImm(e, 1, in->imm);
 	}
-}
-
-static void storeAccessState(struct Ctx* c, const struct Inst* in) {
-	struct Emitter* e = &c->e;
-	stCpuImm(e, OFF(pc), in->address, 4);
-	stCpuImm(e, OFF(op), in->opcode, 4);
 }
 
 // lmw and stmw: the address in w24 across the accesses, each a word's through the memory routines
@@ -1016,7 +1260,6 @@ static void storeAccessState(struct Ctx* c, const struct Inst* in) {
 static void emitMulti(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	syncState(c);
-	storeAccessState(c, in);
 	emitEa(c, in);
 	tstImm(e, 1, 3, 16);
 	stepIf(c, C_NE, in);
@@ -1024,30 +1267,44 @@ static void emitMulti(struct Ctx* c, const struct Inst* in) {
 	tstImm(e, 0, PPC_MSR_LE, 16);
 	stepIf(c, C_NE, in);
 	aMov(e, R_UPD, 1);
+	int const kind = in->load ? MEM_LOAD32 : MEM_STORE32;
+	int const record = c->stubCount;
 	for (int r = in->rd; r < 32; ++r) {
 		if (r > in->rd) {
 			aDpImm(e, A_ADD_IMM, 1, R_UPD, (unsigned) (4 * (r - in->rd)));
 		}
-		if (in->load) {
-			aBl(e, c->jit->memRoutines[MEM_LOAD32]);
-			storeGpr(e, r, 0);
+		int const k = heldAt(c, r);
+		if (!in->load) {
+			if (k >= 0) {
+				aMov(e, 2, heldRegs[k]);
+			} else {
+				aLdr(e, 2, R_CPU, GPR(r));
+			}
+		}
+		if (r == in->rd) {
+			callMem(c, in, kind, -1);
 		} else {
-			loadGpr(e, 2, r);
-			aBl(e, c->jit->memRoutines[MEM_STORE32]);
+			aBl(e, c->jit->memRoutines[kind]);
+			c->also[c->alsoCount].site = aCbnz(e, ZR, NULL);
+			c->also[c->alsoCount++].stub = record;
+		}
+		if (in->load) {
+			aStr(e, 0, R_CPU, GPR(r));
+			if (k >= 0) {
+				c->held[k] = -1;
+			}
 		}
 	}
 }
 
-static void emitMem(struct Ctx* c, const struct Inst* in) {
+static void emitMem(struct Ctx* c, const struct Inst* in, int cost) {
 	struct Emitter* e = &c->e;
-	syncState(c);
-	storeAccessState(c, in);
 	emitEa(c, in);
 	if (in->update) {
 		aMov(e, R_UPD, 1);
 	}
 	if (!in->load) {
-		loadGpr(e, 2, in->rd);
+		loadGpr(c, 2, in->rd);
 		if (in->reverse) {
 			if (in->size == 2) {
 				aRev16(e, 2, 2);
@@ -1057,7 +1314,7 @@ static void emitMem(struct Ctx* c, const struct Inst* in) {
 			}
 		}
 	}
-	aBl(e, c->jit->memRoutines[memKind(in)]);
+	callMem(c, in, memKind(in), cost);
 	if (in->load) {
 		if (in->reverse) {
 			if (in->size == 2) {
@@ -1067,17 +1324,17 @@ static void emitMem(struct Ctx* c, const struct Inst* in) {
 				aRev(e, 0, 0);
 			}
 		}
-		storeGpr(e, in->rd, 0);
+		storeGpr(c, in->rd, 0);
 	}
 	if (in->update) {
-		storeGpr(e, in->ra, R_UPD);
+		storeGpr(c, in->ra, R_UPD);
 	}
 }
 
 // Floating-point loads and stores (ppcfpu.inc's ppc_fpLoadStoreEa), with the exact CPU running the
 // cases this leaves out: MSR[FP] clear, a misaligned address (or a double's not on 8 bytes), and
 // stfs of a value that would denormalize.
-static void emitFMem(struct Ctx* c, const struct Inst* in) {
+static void emitFMem(struct Ctx* c, const struct Inst* in, int cost) {
 	struct Emitter* e = &c->e;
 	ldCpu(e, 0, OFF(msr), 4);
 	tstImm(e, 0, PPC_MSR_FP, 16);
@@ -1106,13 +1363,11 @@ static void emitFMem(struct Ctx* c, const struct Inst* in) {
 			ldCpu(e, 2, FPR(in->rd), in->size);
 		}
 	}
-	syncState(c);
-	storeAccessState(c, in);
 	if (in->update) {
 		aMov(e, R_UPD, 1);
 	}
 	int const kind = in->load ? (in->size == 8 ? MEM_LOAD64 : MEM_LOAD32) : (in->size == 8 ? MEM_STORE64 : MEM_STORE32);
-	aBl(e, c->jit->memRoutines[kind]);
+	callMem(c, in, kind, cost);
 	if (in->load) {
 		if (in->single) {
 			// lfs: a NaN or infinity by taking bits (not quieted), the rest as the host converts.
@@ -1136,7 +1391,7 @@ static void emitFMem(struct Ctx* c, const struct Inst* in) {
 		stCpu(e, 0, FPR(in->rd), 8);
 	}
 	if (in->update) {
-		storeGpr(e, in->ra, R_UPD);
+		storeGpr(c, in->ra, R_UPD);
 	}
 }
 
@@ -1281,7 +1536,10 @@ static void emitFArith(struct Ctx* c, const struct Inst* in) {
 		}
 	}
 	aMovImm(e, 0, in->opcode);
-	callAbs(e, c->jit->board.fpExecute);
+	aBl(e, fpRoutine);
+	if (kind == FAST_FP_NONE || (in->opcode & 1)) {
+		dropOne(c, HELD_CR);  // (a comparison, or a record form)
+	}
 	if (over) {
 		patchHere(e, over);
 	}
@@ -1291,6 +1549,7 @@ static void emitFArith(struct Ctx* c, const struct Inst* in) {
 static void emitLinkJump(struct Ctx* c, uint32_t target) {
 	struct Block* block = c->block;
 	struct Link* link = &block->out[block->outCount++];
+	link->near = !c->fetchMoved && !((target ^ block->pc) & ~0xfffu);
 	link->site = aB(&c->e, NULL);
 	link->targetKey = target;
 	link->from = block;
@@ -1307,15 +1566,17 @@ static void emitBranchTest(struct Ctx* c, const struct Inst* in, bool decrement,
 		notTaken[(*n)++] = (in->bo & 2) ? aCbnz(e, 0, NULL) : aCbz(e, 0, NULL);
 	}
 	if (!(in->bo & 16)) {
-		ldCpu(e, 0, OFF(cr), 4);
-		notTaken[(*n)++] = (in->bo & 8) ? aTbz(e, 0, 31 - in->bi, NULL) : aTbnz(e, 0, 31 - in->bi, NULL);
+		int const k = heldAt(c, HELD_CR), cr = k < 0 ? 0 : heldRegs[k];
+		if (k < 0) {
+			ldCpu(e, 0, OFF(cr), 4);
+		}
+		notTaken[(*n)++] = (in->bo & 8) ? aTbz(e, cr, 31 - in->bi, NULL) : aTbnz(e, cr, 31 - in->bi, NULL);
 	}
 }
 
 static void emitBlockEnd(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	syncState(c);
-	stCpuImm(e, OFF(op), in->opcode, 4);
 	uint32_t const next = in->address + 4;
 	uint8_t* notTaken[2];
 	int n = 0;
@@ -1361,6 +1622,7 @@ static void emitBlockEnd(struct Ctx* c, const struct Inst* in) {
 		return;
 	case I_ISYNC:
 		stCpu(e, ZR, OFF(fetchValid), 1);
+		c->fetchMoved = true;
 		emitLinkJump(c, next);
 		return;
 	default:
@@ -1382,6 +1644,8 @@ static void emitExecute(struct Ctx* c, int i) {
 	aB(e, c->jit->exitExactRoutine);
 	patchHere(e, goOn);
 	aBl(e, reloadRoutine);
+	dropHeld(c);
+	c->fetchMoved = true;
 	// The exact CPU brought the counts up to date.
 	c->idx = 0;
 	c->crDirty = false;
@@ -1400,6 +1664,7 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	c->block = block;
 	c->insts = insts;
 	c->count = count;
+	dropHeld(c);
 	block->out = calloc(2, sizeof(*block->out));
 	struct Emitter* e = &c->e;
 	block->entry = e->p;
@@ -1413,6 +1678,9 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 		c->stubs[c->stubCount - 1].idle = true;
 	}
 	emitCheck(c, 0);
+	// The page the exact CPU's fetch keeps changes only after the checks: a run that ends at them hasn't
+	// fetched from it. A branch from the same page, whose block has seen to it, comes in at the block's end
+	// (entryNear), for a check of its own and past this.
 	if (block->tlb) {
 		// Where the exact CPU's fetch hasn't this page, it translates it, through the TLB
 		// (jitFetchPage); the block runs where that gives the page it was made from.
@@ -1432,11 +1700,12 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 		cmpImm(e, 0, block->pa & ~0xfffu, 16);
 		stepIf(c, C_NE, &insts[0]);
 	} else {
-		// The fetch's page, as the exact CPU's fetch would have translated it (with nothing kept).
+		// As the exact CPU's fetch would have translated it (with nothing kept)
 		stCpuImm(e, OFF(fetchPageEa), block->pc & ~0xfffu, 4);
 		stCpuImm(e, OFF(fetchPagePa), block->pa & ~0xfffu, 4);
 		stCpuImm(e, OFF(fetchValid), 1, 1);
 	}
+	uint8_t* const body = e->p;
 	if (jit->board.trace) {
 		aMovImm(e, 0, block->pc);
 		callAbs(e, jit->board.trace);
@@ -1486,15 +1755,18 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 		case I_MEM:
 		case I_MULTI:
 			if (in->kind == I_FMEM) {
-				emitFMem(c, in);
+				emitFMem(c, in, cost);
 			} else if (in->kind == I_MULTI) {
 				emitMulti(c, in);
 			} else {
-				emitMem(c, in);
+				emitMem(c, in, cost);
 			}
 			done(c, i, cost);
-			// An interrupt the access raised, or code it wrote over, ends the run here.
-			addStub(c, aTbz(e, R_CYC, 31, NULL), in->address + 4, true, in->opcode);
+			// An interrupt the access raised, or code it wrote over, ends the run here: the slow path leaves
+			// for it itself, but for lmw and stmw, which make every access first.
+			if (in->kind == I_MULTI) {
+				addStub(c, aTbz(e, R_CYC, 31, NULL), in->address + 4, true, in->opcode);
+			}
 			continue;
 		case I_EXECUTE:
 			emitExecute(c, i);
@@ -1514,13 +1786,38 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	if (!ended) {
 		const struct Inst* last = &insts[count - 1];
 		syncState(c);
-		stCpuImm(e, OFF(op), last->opcode, 4);
 		emitLinkJump(c, last->address + 4);
+	}
+	if (!block->idleHead) {
+		c->pendCost = c->pendInsn = 0;
+		c->crDirty = false;
+		block->entryNear = e->p;
+		emitCheck(c, 0);
+		aB(e, body);
 	}
 	// The exits from inside the block.
 	for (int s = 0; s < c->stubCount; ++s) {
 		struct Stub* st = &c->stubs[s];
-		patchHere(e, st->site);
+		if (st->access) {
+			// (its record, then its exit)
+			patchHere(e, st->site);
+			for (int k = 0; k < c->alsoCount; ++k) {
+				if (c->also[k].stub == s) {
+					patchHere(e, c->also[k].site);
+				}
+			}
+			st->record.leave = st->record.leave ? (int32_t) sizeof(st->record) : 0;
+			uint32_t words[sizeof(st->record) / 4];
+			memcpy(words, &st->record, sizeof(words));
+			for (unsigned k = 0; k < sizeof(words) / 4; ++k) {
+				emit32(e, words[k]);
+			}
+			if (!st->record.leave) {
+				continue;
+			}
+		} else {
+			patchHere(e, st->site);
+		}
 		if (st->cost) {
 			addCycles(e, st->cost);
 		}

@@ -91,6 +91,7 @@ struct Link {
 	uint32_t targetKey;
 	struct Block* from;
 	struct Block* to;
+	bool near;  // from the same page, still the exact CPU's fetch's: may enter at entryNear
 	struct Link* nextIncoming;
 };
 
@@ -117,6 +118,7 @@ struct Block {
 	bool idleHead;
 	int count;
 	uint8_t* entry;
+	uint8_t* entryNear;  // past the setting of its page for the exact CPU's fetch (NULL: none)
 	struct Link* incoming;
 	struct Link* out;
 	int outCount;

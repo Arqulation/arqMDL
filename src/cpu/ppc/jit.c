@@ -492,7 +492,7 @@ static void linkExit(struct Jit* jit, struct Link* link, struct Block* target) {
 	if (link->to || !link->from->valid || !target->valid) {
 		return;
 	}
-	backendPatchJump(link->site, target->entry);
+	backendPatchJump(link->site, link->near && target->entryNear ? target->entryNear : target->entry);
 	link->to = target;
 	link->nextIncoming = target->incoming;
 	target->incoming = link;
