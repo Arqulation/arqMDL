@@ -2026,9 +2026,15 @@ static inline uint32_t texLevel(const struct Tex* t, int k, uint32_t u, uint32_t
 	v >>= k;
 	umask >>= k;
 	vmask >>= k;
-	uint32_t const u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
+	// (a texel's middle is half a texel in: a whole texture runs from 0 to its size, not to its last texel)
+	uint32_t const u0 = (u >> 8) & umask, v0 = (v >> 8) & vmask;
+	u -= 128;
+	v -= 128;
+	uint32_t u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
 	uint32_t u2 = (u1 + 1) & umask, v2 = (v1 + 1) & vmask;
-	// (a texture that doesn't wrap smoothly: its last texel is not blended with its first)
+	// (a texture that doesn't wrap smoothly: its last texel is not blended with its first, at either end)
+	u1 = u2 == 0 && u0 == 0 && (param & TP_CLAMP_U) ? 0 : u1;
+	v1 = v2 == 0 && v0 == 0 && (param & TP_CLAMP_V) ? 0 : v1;
 	u2 = u2 == 0 && (param & TP_CLAMP_U) ? u1 : u2;
 	v2 = v2 == 0 && (param & TP_CLAMP_V) ? v1 : v2;
 	uint32_t const c00 = fetchLevel(t, k, u1, v1), c01 = fetchLevel(t, k, u2, v1), c10 = fetchLevel(t, k, u1, v2),

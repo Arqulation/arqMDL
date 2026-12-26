@@ -146,12 +146,17 @@ uvec4 texLevel(uint k, uint u, uint v) {
 	v >>= k;
 	uint umask = (((field(vA.x, MIRROR_U, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_WIDTH, 3u)) - 1u) >> k;
 	uint vmask = (((field(vA.x, MIRROR_V, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_HEIGHT, 3u)) - 1u) >> k;
+	uint u0 = (u >> 8) & umask, v0 = (v >> 8) & vmask;
+	u -= 128u;  // (a texel's middle is half a texel in)
+	v -= 128u;
 	uint u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
 	uint u2 = (u1 + 1u) & umask, v2 = (v1 + 1u) & vmask;
 	if (u2 == 0u && field(vA.y, 17u, 1u) != 0u) {
-		u2 = u1;  // (its last texel not blended with its first)
+		u1 = u0 == 0u ? 0u : u1;  // (its last texel not blended with its first, at either end)
+		u2 = u1;
 	}
 	if (v2 == 0u && field(vA.y, 18u, 1u) != 0u) {
+		v1 = v0 == 0u ? 0u : v1;
 		v2 = v1;
 	}
 	if (k == 0u) {
@@ -177,8 +182,8 @@ uvec4 micro(uvec4 c, uint u, uint v) {
 	}
 	uint k = uint(min(f * 128.0 / float(1u << least), 128.0));
 	uint s = 1u << least;  // (1, 2, 4 or 8 bits: 2, 4, 16 or 256 times)
-	u <<= s;
-	v <<= s;
+	u = (u << s) - 128u;
+	v = (v << s) - 128u;
 	uint u1 = u >> 8, v1 = v >> 8;
 	uvec4 b = filtered(microTexel(u1, v1), microTexel(u1 + 1u, v1), microTexel(u1, v1 + 1u), microTexel(u1 + 1u, v1 + 1u),
 		u & 255u, v & 255u);
