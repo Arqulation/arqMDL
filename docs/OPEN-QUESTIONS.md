@@ -765,8 +765,14 @@ ported from its devices. Where it differs, or stops short:
   opposite; a contour texture has a one-bit mask with anti-aliased, translucent edges; a texture isn't
   blended across its wrap unless asked; a polygon's translucency is its own times its texture's times its
   culling nodes'; fog is an offset plus a density times the distance, held to its most; a luminous polygon
-  takes no light at all. Texture coordinates are "relative to the lower left corner of the texture map",
+  takes no light at all (but see Step 1.5's, below). Texture coordinates are "relative to the lower left corner of the texture map",
   as with a texel's middle half a texel in. It has nothing on highlights (the PRO-1000's library has none).
+- **Step 1.5's luminous polygons** are drawn half as bright again as their color, as Supermodel has them,
+  where Real3D's guide says at their own color. A video captured from a Step 1.5 board
+  (youtube.com/watch?v=N6tzEZulFog) bears out Supermodel: with the video's response to brightness taken
+  from the parts both rules draw alike, the mean of the other parts came out nearer to half as bright
+  again in 14 of 18 moments of the attract mode (at 78, 80 and 84 seconds: 115, 103 and 88 in the video,
+  112, 102 and 91 half as bright again, 74, 71 and 64 at their own color).
 - **Fog** is drawn as Supermodel reads it; MAME has none. A viewport gives a color (node word 34), a
   density (35, its size; not a number turns fog off), a start (37's low half, signed, over 255)
   and a fog ambient (37's bits 16 to 23, over 255) the color is taken by; a polygon gives its fog
