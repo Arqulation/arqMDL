@@ -25,6 +25,7 @@
 #include "inline.h"
 #include "mdlthread.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +33,8 @@
 #include <unistd.h>
 
 static void soundSync(void);
+static void soundCatchUp(void);
+static bool linkExact;  // the status read whole (model3SetLinkExact)
 
 bool model3Active;
 struct Model3Counts model3Counts;
@@ -1382,22 +1385,60 @@ static uint64_t soundByteCycles(void) {
 	return (uint64_t) cpuHz * 320 / 1000000;
 }
 
-static void uartTxd(int state) {
+static void boardsRxd(int state) {
 	model2sndRxd(state);
 	dsbRxd(state);
 	dsb2Rxd(state);
 }
 
+// The link's two ways, run apart (soundLine): the PowerPC's thread clocks the 8251's transmitter, and what it
+// sends the boards goes by sent, each change of the line with its edge; the boards' thread clocks the
+// receiver, in receiver, a copy of the 8251. Together again after soundSync.
+enum { SENT = 1 << 12 };
+static struct {
+	uint64_t at;    // twice the edge, plus 1 for a change its transmitter clock made, or 0 for one before it
+	uint8_t level;
+} sent[SENT];
+static atomic_uint sentIn, sentOut;
+static bool apart;
+static struct I8251 receiver;
+static uint64_t sendAt;   // where the transmitter is, as sent's at
+static int sentLevel;     // the last in sent (-1: none since the two were together)
+
+static void uartTxd(int state) {
+	if (!apart) {
+		boardsRxd(state);
+		return;
+	}
+	if (state == sentLevel) {
+		return;
+	}
+	unsigned const in = atomic_load_explicit(&sentIn, memory_order_relaxed);
+	sent[in % SENT].at = sendAt;
+	sent[in % SENT].level = (uint8_t) state;
+	sentLevel = state;
+	atomic_store_explicit(&sentIn, in + 1, memory_order_release);
+}
+
 void model3Rxd(int state) {
-	i8251WriteRxd(&m3.uart, state);
+	i8251WriteRxd(apart ? &receiver : &m3.uart, state);
 }
 
 static void uartReady(int state) {
 	(void) state;
 }
 
+// Whether a write to the 8251 leaves its receiver alone: its data, or a command that neither switches the
+// receiver nor resets anything.
+static bool sendsOnly(unsigned offset, uint8_t data) {
+	return !m3.uart.syncByteCount && (offset == 0 ||
+		(i8251TakesCommand(&m3.uart) && !(data & 0x50) && !((data ^ m3.uart.command) & 4)));
+}
+
 static void soundWrite(unsigned offset, uint8_t data) {
-	soundSync();
+	if (!sendsOnly(offset, data)) {
+		soundSync();
+	}
 	switch (offset) {
 	case 0:
 		setIrq(0x40, false);
@@ -1571,8 +1612,14 @@ static uint64_t ioRead64(uint32_t a, uint64_t mask) {
 			return r;
 		}
 		if (s >= 0xf0080000 && s < 0xf0090000) {
-			// the 8251: its data at the first byte, its status at the rest
-			soundSync();
+			// The 8251: its data at the first byte, its status at the rest. In Balanced and Fast the first
+			// look for room to send has the receiver's part of the status as of the last soundSync, a
+			// frame ago at most, as to have it up to date the sound boards must be waited for. A game that
+			// looks again once it has seen room is waiting for what they send back (one does as it
+			// starts, and gives up on the board without it), and has it whole.
+			if (((mask >> 56) & 0xff) || m3.uart.syncByteCount || m3.uart.seenReady || linkExact) {
+				soundSync();
+			}
 			uint64_t r = 0;
 			for (int i = 0; i < 8; i++) {
 				if ((mask >> (56 - 8 * i)) & 0xff) {
@@ -1882,18 +1929,32 @@ static void runTo(uint64_t target) {
 // it reads of the link is up to a line late (docs/OPEN-QUESTIONS.md).
 enum { EDGE_UNITS = 80, LINE_EDGES = M3_LINE_PIXELS / 16 };
 
-static void runEdges(void) {
+// The boards given what was sent up to a place (sent's at)
+static inline void takeSent(uint64_t to) {
+	unsigned out = atomic_load_explicit(&sentOut, memory_order_relaxed);
+	unsigned const in = atomic_load_explicit(&sentIn, memory_order_acquire);
+	if (out == in) {
+		return;
+	}
+	for (; out != in && sent[out % SENT].at <= to; out++) {
+		boardsRxd(sent[out % SENT].level);
+	}
+	atomic_store_explicit(&sentOut, out, memory_order_release);
+}
+
+static void runEdges(uint64_t from) {
 	for (int i = 0; i < LINE_EDGES; i++) {
-		int const level = (int) (m3.edges & 1);
-		uint64_t const at = ++m3.edges * EDGE_UNITS;
+		int const level = (int) (from & 1);
+		uint64_t const edge = ++from, at = edge * EDGE_UNITS;
 		while (model2sndRunning() && model2sndTime() < at) {
 			model2sndStep();
 		}
 		dsbRunTo(at);
 		dsb2RunTo(at);
+		takeSent(edge * 2);
 		model2sndEdge(level);
-		i8251Txc(&m3.uart, level);
-		i8251Rxc(&m3.uart, level);
+		takeSent(edge * 2 + 1);
+		i8251Rxc(&receiver, level);
 		dsbEdge(level);
 		dsb2Edge(level);
 	}
@@ -1901,46 +1962,75 @@ static void runEdges(void) {
 
 // ---- The sound board on a thread of its own
 //
-// A line's edges (runEdges) may run on MDL_THREAD_SOUND, behind the PowerPC, in batches. They touch
-// nothing the PowerPC does but the 8251 (the boards on the far side of the link, the 8251's clocks and the
-// edges' count), so the PowerPC catches them up before it reads or writes the 8251, as does the frame's
-// end (for the sound) and anything that saves, loads or resets the board. The order of everything is then
-// the one the board has without the thread.
+// A line's edges (runEdges) may run on MDL_THREAD_SOUND, behind the PowerPC. They touch nothing the PowerPC
+// does but the 8251, whose transmitter the PowerPC's thread clocks itself (sendEdges), at once. So the PowerPC
+// waits for them only where it needs the receiver (soundWrite, the status in Exact), as do the frame's end (for
+// the sound) and anything that saves, loads or resets the board. The order of everything is then the one the
+// board has without the thread.
 enum { SOUND_BATCH = 8 };
 static bool soundThreaded;
-static uint32_t soundQueued;  // lines whose edges haven't been handed over or run
-static uint32_t soundJobLines;
+static atomic_uint soundLines, soundDone;  // lines to run since the two were together, and those run
+static uint64_t soundFrom;                 // the edges before the first of them
 uint64_t model3SoundSyncs;
 
 static void soundJob(void) {
-	for (uint32_t i = soundJobLines; i; i--) {
-		runEdges();
+	unsigned done = atomic_load_explicit(&soundDone, memory_order_relaxed);
+	while (done != atomic_load_explicit(&soundLines, memory_order_acquire)) {
+		runEdges(soundFrom + (uint64_t) done * LINE_EDGES);
+		atomic_store_explicit(&soundDone, ++done, memory_order_release);
 	}
+}
+
+static void sendEdges(void) {
+	for (int i = 0; i < LINE_EDGES; i++) {
+		int const level = (int) (m3.edges & 1);
+		sendAt = ++m3.edges * 2 + 1;
+		i8251Txc(&m3.uart, level);
+	}
+	sendAt = (m3.edges + 1) * 2;
 }
 
 static void soundLine(void) {
-	if (!soundThreaded) {
-		runEdges();
-		return;
+	if (!apart) {
+		receiver = m3.uart;
+		atomic_store(&sentIn, 0);
+		atomic_store(&sentOut, 0);
+		atomic_store(&soundLines, 0);
+		atomic_store(&soundDone, 0);
+		soundFrom = m3.edges;
+		sentLevel = -1;
+		apart = true;
 	}
-	soundQueued++;
-	if (soundQueued >= SOUND_BATCH && mdlThreadIdle(MDL_THREAD_SOUND)) {
-		soundJobLines = soundQueued;
-		soundQueued = 0;
+	sendEdges();
+	unsigned const lines = atomic_load_explicit(&soundLines, memory_order_relaxed) + 1;
+	atomic_store_explicit(&soundLines, lines, memory_order_release);
+	if (!soundThreaded) {
+		soundJob();
+	} else if (lines - atomic_load_explicit(&soundDone, memory_order_relaxed) >= SOUND_BATCH && mdlThreadIdle(MDL_THREAD_SOUND)) {
 		mdlThreadRun(MDL_THREAD_SOUND, soundJob);
+	}
+	// (a line sends a few changes at most: room for the next)
+	if (atomic_load_explicit(&sentIn, memory_order_relaxed) - atomic_load_explicit(&sentOut, memory_order_relaxed) > SENT / 2) {
+		soundCatchUp();
 	}
 }
 
-// Every line's edges run: the sound boards and the 8251 are this thread's again.
+// Every line's edges run
+static void soundCatchUp(void) {
+	mdlThreadWait(MDL_THREAD_SOUND);
+	soundJob();
+}
+
+// Every line's edges run, and the 8251 whole: it and the sound boards are this thread's again.
 static void soundSync(void) {
-	if (!soundThreaded) {
+	if (!apart) {
 		return;
 	}
-	model3SoundSyncs++;
-	mdlThreadWait(MDL_THREAD_SOUND);
-	for (; soundQueued; soundQueued--) {
-		runEdges();
-	}
+	model3SoundSyncs += soundThreaded;
+	soundCatchUp();
+	takeSent(UINT64_MAX);
+	i8251TakeReceiver(&m3.uart, &receiver);
+	apart = false;
 }
 
 // MAME's scan_timer_tick: at the vertical blank's line its interrupt, at every other line the two the
@@ -1989,6 +2079,10 @@ static void composeNow(void) {
 		return;
 	}
 	model3VideoMix(m3.real3d.fb, composeBack, composeFront, mdlVideo);
+}
+
+void model3SetLinkExact(bool on) {
+	linkExact = on;
 }
 
 void model3SetDrawing(bool thread) {

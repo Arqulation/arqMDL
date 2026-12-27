@@ -394,6 +394,7 @@ bool mdlScene3(struct Model3Scene* scene) {
 void mdlMode(enum MdlMode mode) {
 	model2SetBatched(mode != MDL_EXACT);
 	model3SetFastFp(mode != MDL_EXACT);
+	model3SetLinkExact(mode == MDL_EXACT);
 }
 
 void mdlSmooth(bool on) {

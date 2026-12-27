@@ -29,6 +29,7 @@ enum {
 struct I8251 {
 	// The frame and the shift registers (MAME's device_serial_interface).
 	uint8_t dfStartBits, dfWordLength, dfParity, dfStopBits, dfMinRxStopBits;
+	bool seenReady;  // the status last read had room to send, and nothing has been written since
 	uint16_t rcvRegister;
 	uint8_t rcvFlags, rcvBitsReceived, rcvBitCount, rcvByte;
 	bool rcvFramingError, rcvParityError;
@@ -69,6 +70,11 @@ void i8251Reset(struct I8251* u);
 // The bus: offset 0 is the data register, 1 the status and control registers.
 uint8_t i8251Read(struct I8251* u, int offset);
 void i8251Write(struct I8251* u, int offset, uint8_t data);
+
+// Whether a write to the control register now is a command.
+bool i8251TakesCommand(const struct I8251* u);
+// Everything of from's receiver taken into u: for a chip whose two halves were clocked apart, in two copies.
+void i8251TakeReceiver(struct I8251* u, const struct I8251* from);
 
 // The input lines.
 void i8251WriteRxd(struct I8251* u, int state);

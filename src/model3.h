@@ -38,6 +38,9 @@ void model3SetScene(struct Model3Scene* scene);
 // identical, with single precision's multiply-adds at times a unit off in their last place and the
 // FPSCR's inexact and exception bits not kept. Off until asked for; kept over loads.
 void model3SetFastFp(bool on);
+// Whether the PowerPC sees the sound boards' replies on the serial link as they come (else, while it looks
+// only for room to send, a frame late at most).
+void model3SetLinkExact(bool on);
 // The 3D drawn on a thread of its own, where the machine has a second core, while the board runs on: a
 // frame then ends M3_DRAW_LINES after its field (the tile layers drawn at the vertical blank, the 3D
 // laid between them there), not just after it, with the same pictures and sound. Off until asked for;

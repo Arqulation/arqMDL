@@ -413,6 +413,7 @@ static void modeWrite(struct I8251* u, uint8_t data) {
 uint8_t i8251Read(struct I8251* u, int offset) {
 	if (offset) {
 		uint8_t const status = (uint8_t) (u->dsr << 7 | u->status);
+		u->seenReady = (status & I8251_STATUS_TX_READY) != 0;
 		updateSyndet(u, false);
 		return status;
 	}
@@ -422,6 +423,7 @@ uint8_t i8251Read(struct I8251* u, int offset) {
 }
 
 void i8251Write(struct I8251* u, int offset, uint8_t data) {
+	u->seenReady = false;
 	if (!offset) {
 		u->txData = data;
 		u->status &= (uint8_t) ~I8251_STATUS_TX_READY;
@@ -452,6 +454,30 @@ void i8251Write(struct I8251* u, int offset, uint8_t data) {
 		commandWrite(u, data);
 		break;
 	}
+}
+
+bool i8251TakesCommand(const struct I8251* u) {
+	return u->next == NEXT_COMMAND;
+}
+
+void i8251TakeReceiver(struct I8251* u, const struct I8251* from) {
+	uint8_t const RECEIVED = I8251_STATUS_RX_READY | I8251_STATUS_PARITY_ERROR | I8251_STATUS_OVERRUN_ERROR |
+		I8251_STATUS_FRAMING_ERROR | 0x40;
+	u->rcvRegister = from->rcvRegister;
+	u->rcvFlags = from->rcvFlags;
+	u->rcvBitsReceived = from->rcvBitsReceived;
+	u->rcvByte = from->rcvByte;
+	u->rcvFramingError = from->rcvFramingError;
+	u->rcvParityError = from->rcvParityError;
+	u->sync1 = from->sync1;
+	u->sync2 = from->sync2;
+	u->status = (uint8_t) ((u->status & ~RECEIVED) | (from->status & RECEIVED));
+	u->rxd = from->rxd;
+	u->rxc = from->rxc;
+	u->rxcCount = from->rxcCount;
+	u->rxData = from->rxData;
+	u->huntOn = from->huntOn;
+	u->rxdBits = from->rxdBits;
 }
 
 void i8251WriteRxd(struct I8251* u, int state) {
