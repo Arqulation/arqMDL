@@ -21,6 +21,8 @@
 #define jitDeviceAccess ppcJitDeviceAccess
 #define jitFetchPage ppcJitFetchPage
 #define jitHelperExecute ppcJitHelperExecute
+#define jitSettleFprf ppcJitSettleFprf
+#define jitFpExecute ppcJitFpExecute
 #define jitNameCode ppcJitNameCode
 #define jitNameBlock ppcJitNameBlock
 #define jitIsIdleHead ppcJitIsIdleHead
@@ -219,6 +221,8 @@ enum FastFp {
 // arithmetic, RN and XE for frsp; and FPRF, which it sets.
 enum { FPSCR_FAST_ARITH = 0xfb, FPSCR_FAST_FRSP = 0x0b, FPSCR_FPRF = 0x1f000 };
 
+#define FPRF_SETTLED UINT64_MAX
+
 static inline int jitFastFpKind(uint32_t opcode, bool* single) {
 	uint32_t const primary = opcode >> 26;
 	*single = primary == 59;
@@ -247,6 +251,10 @@ struct Jit {
 	// Set by jitSlowAccess when the access took an exception.
 	uint8_t accessFault;
 	uint32_t exitPc;
+	// The last floating-point result compiled code made whose class FPSCR[FPRF] is still to have
+	// (jitSettleFprf), a normal number or a zero, or FPRF_SETTLED. Compiled code leaves it so, and
+	// whatever looks at the FPSCR settles it first; the exact CPU, and all outside a run, find it done.
+	uint64_t fprfOf;
 	struct Link* exitLink;
 	void* hostStack;
 	struct LookupEntry* lookup;
@@ -408,5 +416,9 @@ void jitCountdown(struct Jit*, uint32_t form);
 // Runs the instruction at the CPU's pc (op, the word compiled there) on the exact CPU: 0 to go on
 // after it, else nonzero, to leave with the state as it is.
 int jitHelperExecute(struct Jit*, uint32_t op);
+// The last result's class into FPSCR[FPRF], where that is still to be done (fprfOf).
+void jitSettleFprf(struct Jit*);
+// The board's fpExecute, with that done.
+void jitFpExecute(struct Jit*, uint32_t op);
 
 #endif

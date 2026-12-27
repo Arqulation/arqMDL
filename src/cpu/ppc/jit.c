@@ -1031,6 +1031,7 @@ void jitRunLoop(struct Jit* jit) {
 		jit->jitRunning = true;
 		int reason = jit->enter(cpu, entry);
 		jit->jitRunning = false;
+		jitSettleFprf(jit);
 		++jit->exits[reason];
 		uint32_t const next = jit->exitPc;
 		if (reason != EXIT_EXACT) {
@@ -1078,6 +1079,23 @@ void jitRunLoop(struct Jit* jit) {
 }
 
 // ---- Helpers called from compiled code
+
+// FPSCR[FPRF] from the last result left for it (struct Jit's fprfOf): ppcfpu.inc's ppc_fastFprf.
+void jitSettleFprf(struct Jit* jit) {
+	uint64_t const b = jit->fprfOf;
+	if (b == FPRF_SETTLED) {
+		return;
+	}
+	uint32_t const negative = (uint32_t) (b >> 63);
+	uint32_t const c = b << 1 ? 4u << negative : 2u | negative << 4;
+	jit->cpu->fpscr = (jit->cpu->fpscr & ~(uint32_t) FPSCR_FPRF) | c << 12;
+	jit->fprfOf = FPRF_SETTLED;
+}
+
+void jitFpExecute(struct Jit* jit, uint32_t op) {
+	jitSettleFprf(jit);
+	jit->board.fpExecute(op);
+}
 
 uint64_t jitSlowAccess(struct Jit* jit, int kind, uint32_t address, uint64_t value) {
 	struct PPC* cpu = jit->cpu;
@@ -1289,6 +1307,7 @@ int jitHelperExecute(struct Jit* jit, uint32_t op) {
 	uint32_t const pc = cpu->pc, msr = cpu->msr;
 	uint64_t const decZero = cpu->decZero, invalidations = jit->invalidations;
 	++jit->executes;
+	jitSettleFprf(jit);
 	bool const exception = jit->board.step();
 	tlbChanged(jit);
 	if (debug.stats) {
@@ -1429,6 +1448,7 @@ struct Jit* jitInit(const struct PpcBoard* board) {
 	}
 	jit->board = *board;
 	jit->cpu = board->cpu;
+	jit->fprfOf = FPRF_SETTLED;
 	jit->lookup = calloc(LOOKUP_SIZE, sizeof(*jit->lookup));
 	jit->codeMap = calloc(board->ramSize / 4, 1);
 	jit->pageCount = board->ramSize >> PAGE_SHIFT;

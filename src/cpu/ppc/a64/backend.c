@@ -18,8 +18,9 @@
 //   x2, and return a load's in x0
 //   w8-w15, w25-w28  the guest registers, CR and XER that a block has read or written lately, as arqGBA's
 //   (holdGpr); each write goes to the state too, so an exit has nothing to write back
-// The floating-point registers stay in the state, as the x86-64 backend keeps them. (Not yet as arqGBA's:
-// tiny routines.)
+//   d8-d23  the guest floating-point registers a block has read or written lately, the same way (holdFp);
+//   d0-d7  scratch
+// (Not yet as arqGBA's: tiny routines.)
 
 #define OFF(field) ((uint32_t) offsetof(struct PPC, field))
 #define JOFF(field) ((uint32_t) offsetof(struct Jit, field))
@@ -45,19 +46,50 @@ void backendPatchJump(uint8_t* site, const void* target) {
 	flushCode(site, site + 4);
 }
 
-enum { HELD = 12, FRAME = 96 };
+enum { HELD = 12, HELD_FP = 16, FRAME = 160 };
 static const uint8_t heldRegs[HELD] = {25, 26, 27, 28, 8, 9, 10, 11, 12, 13, 14, 15};
+
+// The floating-point instructions only this backend has: each on the 64-bit registers.
+enum {
+	F_MOV = 0x1E604000, F_NEG = 0x1E614000, F_ABS = 0x1E60C000,
+	F_LDR = 0xFD400000, F_STR = 0xFD000000, F_LDP = 0x6D400000, F_STP = 0x6D000000,
+	F_MADD = 0x1F400000,   // d = n * m + a
+	F_NMSUB = 0x1F608000,  // d = n * m - a
+};
+
+static void fp1(struct Emitter* e, uint32_t op, int rd, int rn) {
+	emit32(e, op | (uint32_t) rn << 5 | (uint32_t) rd);
+}
+
+static void fpMadd(struct Emitter* e, uint32_t op, int rd, int rn, int rm, int ra) {
+	emit32(e, op | (uint32_t) rm << 16 | (uint32_t) ra << 10 | (uint32_t) rn << 5 | (uint32_t) rd);
+}
+
+// One at offset, on 8 bytes, from a base; and a pair from the stack
+static void fpAt(struct Emitter* e, uint32_t op, int rt, int base, uint32_t offset) {
+	emit32(e, op | field(offset / 8, 12) << 10 | (uint32_t) base << 5 | (uint32_t) rt);
+}
+
+static void fpPair(struct Emitter* e, uint32_t op, int rt, unsigned offset) {
+	emit32(e, op | field(offset / 8, 6) << 15 | (uint32_t) (rt + 1) << 10 | SP << 5 | (uint32_t) rt);
+}
+
+static void aUbfxX(struct Emitter* e, int rd, int rn, unsigned lsb, unsigned width) {
+	emit32(e, 0xD3400000 | lsb << 16 | (lsb + width - 1) << 10 | (uint32_t) rn << 5 | (uint32_t) rd);
+}
 
 // The held registers a call may change, into a frame of FRAME bytes (its first 32 the caller's) and back
 static void saveHeld(struct Emitter* e) {
 	for (int k = 0; k < 4; ++k) {
 		aStp(e, 8 + 2 * k, 9 + 2 * k, 32 + 16 * k);
+		fpPair(e, F_STP, 16 + 2 * k, (unsigned) (96 + 16 * k));
 	}
 }
 
 static void restoreHeld(struct Emitter* e) {
 	for (int k = 0; k < 4; ++k) {
 		aLdp(e, 8 + 2 * k, 9 + 2 * k, 32 + 16 * k);
+		fpPair(e, F_LDP, 16 + 2 * k, (unsigned) (96 + 16 * k));
 	}
 }
 
@@ -217,19 +249,25 @@ static void emitCrField(struct Emitter* e, bool isSigned) {
 static void emitFpCall(struct Jit* jit, struct Emitter* e) {
 	aPush(e, LR, ZR, FRAME);
 	saveHeld(e);
-	callAbs(e, jit->board.fpExecute);
+	aMov(e, 1, 0);
+	aMovX(e, 0, R_JIT);
+	callAbs(e, jitFpExecute);
+	(void) jit;
 	restoreHeld(e);
 	aPop(e, LR, ZR, FRAME);
 	aRet(e);
 }
 
 static void emitEnter(struct Jit* jit, struct Emitter* e) {
-	aPush(e, 19, 20, 96);
+	aPush(e, 19, 20, 160);
 	aStp(e, 21, 22, 16);
 	aStp(e, 23, 24, 32);
 	aStp(e, 25, 26, 48);
 	aStp(e, 27, 28, 64);
 	aStp(e, 29, LR, 80);
+	for (int k = 0; k < 4; ++k) {
+		fpPair(e, F_STP, 8 + 2 * k, (unsigned) (96 + 16 * k));
+	}
 	aMovX(e, R_CPU, 0);
 	aMovImm64(e, R_JIT, (uint64_t) (uintptr_t) jit);
 	aMovImm64(e, R_RAM, (uint64_t) (uintptr_t) jit->board.ram);
@@ -257,7 +295,10 @@ static void emitExit(struct Jit* jit, struct Emitter* e) {
 	aLdp(e, 25, 26, 48);
 	aLdp(e, 27, 28, 64);
 	aLdp(e, 29, LR, 80);
-	aPop(e, 19, 20, 96);
+	for (int k = 0; k < 4; ++k) {
+		fpPair(e, F_LDP, 8 + 2 * k, (unsigned) (96 + 16 * k));
+	}
+	aPop(e, 19, 20, 160);
 	aRet(e);
 	(void) jit;
 }
@@ -561,6 +602,20 @@ struct Stub {
 	struct AccessRecord record;
 };
 
+// What a floating-point instruction leaves for after the block: a result out of its usual range (a zero is
+// as good, the rest the exact CPU's), an instruction for the exact CPU, or an lfs's NaN or infinity.
+struct Cold {
+	uint8_t* range;  // the branch where the value in x(zero) is no normal number (NULL: none)
+	uint8_t* good;   // where it goes on if that is a zero
+	uint8_t* slow;   // the branch to the exact CPU's (NULL: none)
+	uint8_t* back;   // where it goes on after that
+	uint32_t opcode;
+	int zero;
+	int reg;         // the host register for the result
+	uint32_t from;   // where in the state it is
+	bool load;       // an lfs's instead: slow, back and reg
+};
+
 struct Ctx {
 	struct Jit* jit;
 	struct Emitter e;
@@ -577,10 +632,19 @@ struct Ctx {
 	// The calls of lmw and stmw after their first, whose record is the first's stub's
 	struct { uint8_t* site; int stub; } also[31 * MAX_BLOCK_INSTS];
 	int alsoCount;
+	struct Cold cold[MAX_BLOCK_INSTS];
+	int coldCount;
 	// The guest register each of heldRegs holds (-1: none), and when it was last wanted
 	int8_t held[HELD];
 	uint32_t wanted[HELD];
 	uint32_t wants;
+	// The same for the floating-point ones
+	int8_t heldFp[HELD_FP];
+	uint32_t wantedFp[HELD_FP];
+	// What the block has made sure of so far: MSR[FP] set; FE0 and FE1 clear with it; and no bit of
+	// the FPSCR's that keeps the fast arithmetic, or frsp, from being used
+	bool fpOn, fpQuiet, fastArith, fastFrsp;
+	bool fpSlow;  // one of those bits was set as the block was compiled: each operation is the exact CPU's
 	bool fetchMoved;  // something in the block may have changed the page the exact CPU's fetch keeps
 };
 
@@ -727,6 +791,57 @@ static void dropOne(struct Ctx* c, int n) {
 
 static void dropHeld(struct Ctx* c) {
 	memset(c->held, -1, sizeof(c->held));
+	memset(c->heldFp, -1, sizeof(c->heldFp));
+	c->fpOn = c->fpQuiet = c->fastArith = c->fastFrsp = false;
+}
+
+// holdGpr, gpr and dropOne for the floating-point registers.
+static int heldFpAt(const struct Ctx* c, int n) {
+	for (int k = 0; k < HELD_FP; ++k) {
+		if (c->heldFp[k] == n) {
+			return k;
+		}
+	}
+	return -1;
+}
+
+static int holdFp(struct Ctx* c, int n) {
+	int k = heldFpAt(c, n);
+	if (k < 0) {
+		k = 0;
+		for (int i = 0; i < HELD_FP; ++i) {
+			if (c->heldFp[i] < 0) {
+				k = i;
+				break;
+			}
+			if (c->wantedFp[i] < c->wantedFp[k]) {
+				k = i;
+			}
+		}
+		c->heldFp[k] = (int8_t) n;
+	}
+	c->wantedFp[k] = ++c->wants;
+	return 8 + k;
+}
+
+static int fpr(struct Ctx* c, int n) {
+	bool const there = heldFpAt(c, n) >= 0;
+	int const reg = holdFp(c, n);
+	if (!there) {
+		fpAt(&c->e, F_LDR, reg, R_CPU, FPR(n));
+	}
+	return reg;
+}
+
+static void toFpr(struct Ctx* c, int n, int reg) {
+	fpAt(&c->e, F_STR, reg, R_CPU, FPR(n));
+}
+
+static void dropFp(struct Ctx* c, int n) {
+	int const k = heldFpAt(c, n);
+	if (k >= 0) {
+		c->heldFp[k] = -1;
+	}
 }
 
 static int heldAt(const struct Ctx* c, int n) {
@@ -1331,36 +1446,39 @@ static void emitMem(struct Ctx* c, const struct Inst* in, int cost) {
 	}
 }
 
+// MSR[FP] made sure of, once in a block: only an instruction the exact CPU runs can change it.
+static void needFp(struct Ctx* c, const struct Inst* in) {
+	if (!c->fpOn) {
+		ldCpu(&c->e, 0, OFF(msr), 4);
+		tstImm(&c->e, 0, PPC_MSR_FP, 16);
+		stepIf(c, C_EQ, in);
+		c->fpOn = true;
+	}
+}
+
 // Floating-point loads and stores (ppcfpu.inc's ppc_fpLoadStoreEa), with the exact CPU running the
 // cases this leaves out: MSR[FP] clear, a misaligned address (or a double's not on 8 bytes), and
 // stfs of a value that would denormalize.
 static void emitFMem(struct Ctx* c, const struct Inst* in, int cost) {
 	struct Emitter* e = &c->e;
-	ldCpu(e, 0, OFF(msr), 4);
-	tstImm(e, 0, PPC_MSR_FP, 16);
-	stepIf(c, C_EQ, in);
+	needFp(c, in);
 	emitEa(c, in);
 	tstImm(e, 1, in->size == 8 ? 7 : 3, 16);
 	stepIf(c, C_NE, in);
 	if (!in->load) {
+		aFmovXD(e, 2, fpr(c, in->rd));
 		if (in->single) {
 			// stfs: exponents above 896, and zeros, convert by taking bits; the rest denormalize.
-			ldCpu(e, 2, FPR(in->rd), 8);
-			aLsrImmX(e, 0, 2, 52);
-			andImm(e, 0, 0, 0x7ff, 16);
+			aUbfxX(e, 0, 2, 52, 11);
 			cmpImm(e, 0, 896, 16);
 			uint8_t* normal = aBcond(e, C_HI, NULL);
 			aLslImmX(e, 0, 2, 1);
 			addStub(c, aCbnzX(e, 0, NULL), in->address, false, 0);
 			c->stubs[c->stubCount - 1].step = true;
 			patchHere(e, normal);
-			aLsrImmX(e, 0, 2, 32);
-			andImm(e, 0, 0, 0xc0000000, 16);
-			aLsrImmX(e, 2, 2, 29);
-			andImm(e, 2, 2, 0x3fffffff, 16);
-			aDp(e, A_ORR, 2, 2, 0, S_LSL, 0);
-		} else {
-			ldCpu(e, 2, FPR(in->rd), in->size);
+			aLsrImmX(e, 0, 2, 62);
+			aUbfxX(e, 2, 2, 29, 30);
+			aBfi(e, 2, 0, 30, 2);
 		}
 	}
 	if (in->update) {
@@ -1369,26 +1487,20 @@ static void emitFMem(struct Ctx* c, const struct Inst* in, int cost) {
 	int const kind = in->load ? (in->size == 8 ? MEM_LOAD64 : MEM_LOAD32) : (in->size == 8 ? MEM_STORE64 : MEM_STORE32);
 	callMem(c, in, kind, cost);
 	if (in->load) {
+		int const reg = holdFp(c, in->rd);
 		if (in->single) {
-			// lfs: a NaN or infinity by taking bits (not quieted), the rest as the host converts.
-			andImm(e, 2, 0, 0x7f800000, 16);
-			cmpImm(e, 2, 0x7f800000, 16);
-			uint8_t* finite = aBcond(e, C_NE, NULL);
-			andImm(e, 2, 0, 0x80000000, 16);
-			aLslImmX(e, 2, 2, 32);
-			andImm(e, 0, 0, 0x7fffff, 16);
-			aLslImmX(e, 0, 0, 29);
-			aDp(e, A_ORR | W64, 0, 0, 2, S_LSL, 0);
-			aMovImm64(e, 2, UINT64_C(0x7ff0000000000000));
-			aDp(e, A_ORR | W64, 0, 0, 2, S_LSL, 0);
-			uint8_t* over = aB(e, NULL);
-			patchHere(e, finite);
-			aFmovSW(e, 0, 0);
-			aFcvtDS(e, 0, 0);
-			aFmovXD(e, 0, 0);
-			patchHere(e, over);
+			// lfs: as the host converts, but for a NaN or infinity (emitCold)
+			aUbfx(e, 2, 0, 23, 8);
+			cmpImm(e, 2, 0xff, 16);
+			struct Cold* const cold = &c->cold[c->coldCount++];
+			*cold = (struct Cold) { .slow = aBcond(e, C_EQ, NULL), .reg = reg, .load = true };
+			aFmovSW(e, reg, 0);
+			aFcvtDS(e, reg, reg);
+			cold->back = e->p;
+		} else {
+			aFmovDX(e, reg, 0);
 		}
-		stCpu(e, 0, FPR(in->rd), 8);
+		toFpr(c, in->rd, reg);
 	}
 	if (in->update) {
 		storeGpr(c, in->ra, R_UPD);
@@ -1398,150 +1510,151 @@ static void emitFMem(struct Ctx* c, const struct Inst* in, int cost) {
 // fmr, fneg, fabs, fnabs.
 static void emitFMove(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	ldCpu(e, 0, OFF(msr), 4);
-	tstImm(e, 0, PPC_MSR_FP, 16);
-	stepIf(c, C_EQ, in);
-	ldCpu(e, 0, FPR(in->rb), 8);
-	if (in->op != FMOVE_FMR) {
-		aMovImm64(e, 2, UINT64_C(0x8000000000000000));
-		uint32_t const op = in->op == FMOVE_FNEG ? A_EOR : in->op == FMOVE_FNABS ? A_ORR : A_BIC;
-		aDp(e, op | W64, 0, 0, 2, S_LSL, 0);
+	needFp(c, in);
+	int const from = fpr(c, in->rb), to = holdFp(c, in->rd);
+	fp1(e, in->op == FMOVE_FMR ? F_MOV : in->op == FMOVE_FNEG ? F_NEG : F_ABS, to, from);
+	if (in->op == FMOVE_FNABS) {
+		fp1(e, F_NEG, to, to);
 	}
-	stCpu(e, 0, FPR(in->rd), 8);
+	toFpr(c, in->rd, to);
 }
 
 // Floating-point arithmetic (I_FARITH): the exact CPU's operation, called where MSR[FP] is set and FE0
 // and FE1 are clear; else the exact CPU runs the instruction (the x86-64 backend's emitFArith).
 //
 // With the board's fast floating point (PpcBoard's fpFast), the arithmetic and frsp are compiled with
-// the host's (the x86-64 backend's emitFArithFast): ppcfpu.inc's ppc_fpFastArith and frsp's fast case,
-// to the bit, FPRF among them, where their rules hold (else the call): to nearest with no exception
-// enabled, finite operands (and a divisor not zero), and a normal or zero result.
-static void emitFArithFast(struct Ctx* c, const struct Inst* in, int kind, bool single, uint8_t** slow,
-	int* n) {
+// the host's: ppcfpu.inc's ppc_fpFastArith and frsp's fast case, to the bit, where their rules hold (else
+// the call): to nearest with no exception enabled, finite operands (and a divisor not zero), and a normal
+// or zero result. An infinite or NaN operand shows in the result, but for a divisor's. FPRF is left to be
+// worked out from the result when it is wanted (struct Jit's fprfOf).
+static void emitFArithFast(struct Ctx* c, const struct Inst* in, int kind, bool single) {
 	struct Emitter* e = &c->e;
 	uint32_t const op = in->opcode;
-	unsigned const d = op >> 21 & 31, ra = op >> 16 & 31, rb = op >> 11 & 31, rc = op >> 6 & 31;
-	ldCpu(e, 0, OFF(fpscr), 4);
+	int const d = (int) (op >> 21 & 31), ra = (int) (op >> 16 & 31), rb = (int) (op >> 11 & 31), rc = (int) (op >> 6 & 31);
+	bool* const sure = kind == FAST_FP_FRSP ? &c->fastFrsp : &c->fastArith;
+	if (!*sure) {
+		ldCpu(e, 0, OFF(fpscr), 4);
+		tstImm(e, 0, kind == FAST_FP_FRSP ? FPSCR_FAST_FRSP : FPSCR_FAST_ARITH, 16);
+		stepIf(c, C_NE, in);
+		*sure = true;
+		c->fastFrsp = true;  // (its bits are among the others')
+	}
+	struct Cold* const cold = &c->cold[c->coldCount++];
+	*cold = (struct Cold) { .opcode = op, .from = FPR(d) };
+	int to;
 	if (kind == FAST_FP_FRSP) {
-		// frsp: a zero, or a value well inside single precision's normal range (exponents 904 to 1148,
-		// a little inside ppcfpu.inc's), with XE clear
-		tstImm(e, 0, FPSCR_FAST_FRSP, 16);
-		slow[(*n)++] = aBcond(e, C_NE, NULL);
-		ldCpu(e, 1, FPR(rb), 8);
-		aLsrImmX(e, 4, 1, 52);
-		andImm(e, 4, 4, 0x7ff, 16);
-		aLslImmX(e, 6, 1, 1);
-		uint8_t* const nonzero = aCbnzX(e, 6, NULL);
-		uint8_t* const isZero = aB(e, NULL);
-		patchHere(e, nonzero);
+		// a zero, or a value well inside single precision's normal range (exponents 904 to 1148, a little
+		// inside ppcfpu.inc's)
+		int const b = fpr(c, rb);
+		to = holdFp(c, d);
+		aFmovXD(e, 5, b);
+		aUbfxX(e, 4, 5, 52, 11);
 		aDpImm(e, A_SUB_IMM, 4, 4, 904);
 		cmpImm(e, 4, 1148 - 904, 16);
-		slow[(*n)++] = aBcond(e, C_HI, NULL);
-		patchHere(e, isZero);
-		aFmovDX(e, 0, 1);
-		aFcvtSD(e, 0, 0);
-		aFcvtDS(e, 0, 0);
+		cold->range = aBcond(e, C_HI, NULL);
+		cold->good = e->p;
+		aFcvtSD(e, 0, b);
+		aFcvtDS(e, to, 0);
 	} else {
-		bool const usesB = kind != FAST_FP_MUL, usesC = kind == FAST_FP_MUL || kind >= FAST_FP_MADD;
-		tstImm(e, 0, FPSCR_FAST_ARITH, 16);
-		slow[(*n)++] = aBcond(e, C_NE, NULL);
-		int const regs[3] = {(int) ra, usesB ? (int) rb : -1, usesC ? (int) rc : -1};
-		for (int i = 0; i < 3; i++) {
-			if (regs[i] < 0) {
-				continue;
-			}
-			ldCpu(e, 1 + i, FPR(regs[i]), 8);
-			aLsrImmX(e, 4, 1 + i, 52);
-			andImm(e, 4, 4, 0x7ff, 16);
-			cmpImm(e, 4, 0x7ff, 16);
-			slow[(*n)++] = aBcond(e, C_EQ, NULL);   // an infinity or NaN
-			aFmovDX(e, 1 + i, 1 + i);
-		}
+		int const a = fpr(c, ra);
+		int const b = kind != FAST_FP_MUL ? fpr(c, rb) : 0;
+		int const m = kind == FAST_FP_MUL || kind >= FAST_FP_MADD ? fpr(c, rc) : 0;
+		to = holdFp(c, d);
 		if (kind == FAST_FP_DIV) {
-			aLslImmX(e, 4, 2, 1);
-			uint8_t* const nonzero = aCbnzX(e, 4, NULL);
-			slow[(*n)++] = aB(e, NULL);
-			patchHere(e, nonzero);
+			// (a divisor that is zero, denormal, infinite or a NaN)
+			aFmovXD(e, 4, b);
+			aUbfxX(e, 4, 4, 52, 11);
+			aDpImm(e, A_SUB_IMM, 4, 4, 1);
+			cmpImm(e, 4, 2045, 16);
+			cold->slow = aBcond(e, C_HI, NULL);
 		}
 		switch (kind) {
-		case FAST_FP_ADD: aFpD(e, A_FADD_D, 0, 1, 2); break;
-		case FAST_FP_SUB: aFpD(e, A_FSUB_D, 0, 1, 2); break;
-		case FAST_FP_MUL: aFpD(e, A_FMUL_D, 0, 1, 3); break;
-		case FAST_FP_DIV: aFpD(e, A_FDIV_D, 0, 1, 2); break;
-		case FAST_FP_MADD: case FAST_FP_NMADD:
-			emit32(e, 0x1F400000 | 3 << 16 | 2 << 10 | 1 << 5 | 0);   // FMADD d0, d1, d3, d2: a * c + b
-			break;
-		default:
-			emit32(e, 0x1F608000 | 3 << 16 | 2 << 10 | 1 << 5 | 0);   // FNMSUB d0, d1, d3, d2: a * c - b
-			break;
+		case FAST_FP_ADD: aFpD(e, A_FADD_D, to, a, b); break;
+		case FAST_FP_SUB: aFpD(e, A_FSUB_D, to, a, b); break;
+		case FAST_FP_MUL: aFpD(e, A_FMUL_D, to, a, m); break;
+		case FAST_FP_DIV: aFpD(e, A_FDIV_D, to, a, b); break;
+		case FAST_FP_MADD: case FAST_FP_NMADD: fpMadd(e, F_MADD, to, a, m, b); break;
+		default: fpMadd(e, F_NMSUB, to, a, m, b); break;
 		}
 		if (single) {
-			aFcvtSD(e, 0, 0);
-			aFcvtDS(e, 0, 0);
+			aFcvtSD(e, to, to);
+			aFcvtDS(e, to, to);
 		}
-	}
-	// a zero, or a normal result (exponents 1 to 2046; 897 to 1150 single precision's)
-	aFmovXD(e, 5, 0);
-	aLslImmX(e, 6, 5, 1);
-	uint8_t* const nonzero = aCbnzX(e, 6, NULL);
-	uint8_t* const isZero = aB(e, NULL);
-	patchHere(e, nonzero);
-	if (kind != FAST_FP_FRSP) {
+		// a zero, or a normal result (exponents 1 to 2046; 897 to 1150 single precision's)
 		unsigned const lo = single ? 897 : 1, hi = single ? 1150 : 2046;
-		aLsrImmX(e, 4, 5, 52);
-		andImm(e, 4, 4, 0x7ff, 16);
+		aFmovXD(e, 5, to);
+		aUbfxX(e, 4, 5, 52, 11);
 		aDpImm(e, A_SUB_IMM, 4, 4, lo);
 		cmpImm(e, 4, hi - lo, 16);
-		slow[(*n)++] = aBcond(e, C_HI, NULL);
+		cold->range = aBcond(e, C_HI, NULL);
+		cold->good = e->p;
+		if (kind == FAST_FP_NMADD || kind == FAST_FP_NMSUB) {
+			fp1(e, F_NEG, to, to);
+		}
 	}
-	patchHere(e, isZero);
-	if (kind == FAST_FP_NMADD || kind == FAST_FP_NMSUB) {
-		aMovImm64(e, 6, UINT64_C(0x8000000000000000));
-		aDp(e, A_EOR | W64, 5, 5, 6, S_LSL, 0);
-	}
-	stCpu(e, 5, FPR(d), 8);
-	// FPRF: a zero's 0x02 (0x12 negative), a normal number's 0x04 (0x08)
-	aLsrImmX(e, 7, 5, 63);
-	aLslImmX(e, 6, 5, 1);
-	uint8_t* const normal = aCbnzX(e, 6, NULL);
-	aLslImm(e, 7, 7, 4);
-	aDpImm(e, A_ADD_IMM, 7, 7, 2);
-	uint8_t* const classDone = aB(e, NULL);
-	patchHere(e, normal);
-	aDpImm(e, A_ADD_IMM, 7, 7, 1);
-	aLslImm(e, 7, 7, 2);
-	patchHere(e, classDone);
-	andImm(e, 0, 0, ~(uint32_t) FPSCR_FPRF, 16);
-	aDp(e, A_ORR, 0, 0, 7, S_LSL, 12);
-	stCpu(e, 0, OFF(fpscr), 4);
+	toFpr(c, d, to);
+	fpAt(e, F_STR, to, R_JIT, JOFF(fprfOf));
+	cold->zero = 5;
+	cold->reg = to;
+	cold->back = e->p;
 }
 
 static void emitFArith(struct Ctx* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	ldCpu(e, 0, OFF(msr), 4);
-	logicImm(e, A_EOR_IMM, A_EOR, 0, 0, PPC_MSR_FP, 16);
-	tstImm(e, 0, PPC_MSR_FP | PPC_MSR_FE0 | PPC_MSR_FE1, 16);
-	stepIf(c, C_NE, in);
+	if (!c->fpQuiet) {
+		ldCpu(e, 0, OFF(msr), 4);
+		logicImm(e, A_EOR_IMM, A_EOR, 0, 0, PPC_MSR_FP, 16);
+		tstImm(e, 0, PPC_MSR_FP | PPC_MSR_FE0 | PPC_MSR_FE1, 16);
+		stepIf(c, C_NE, in);
+		c->fpOn = c->fpQuiet = true;
+	}
 	bool single;
 	int const kind = jitFastFpKind(in->opcode, &single);
-	uint8_t* slow[8];
-	int n = 0;
-	uint8_t* over = NULL;
-	if (kind != FAST_FP_NONE && c->jit->board.fpFast && *c->jit->board.fpFast) {
-		emitFArithFast(c, in, kind, single, slow, &n);
-		over = aB(e, NULL);
-		for (int i = 0; i < n; i++) {
-			patchHere(e, slow[i]);
-		}
+	bool const record = in->opcode & 1;
+	if (kind != FAST_FP_NONE && !record && !c->fpSlow && c->jit->board.fpFast && *c->jit->board.fpFast) {
+		emitFArithFast(c, in, kind, single);
+		return;
 	}
 	aMovImm(e, 0, in->opcode);
 	aBl(e, fpRoutine);
-	if (kind == FAST_FP_NONE || (in->opcode & 1)) {
+	dropFp(c, (int) (in->opcode >> 21 & 31));
+	if (kind == FAST_FP_NONE || record) {
 		dropOne(c, HELD_CR);  // (a comparison, or a record form)
+		c->fastArith = c->fastFrsp = false;  // (or the FPSCR written)
 	}
-	if (over) {
-		patchHere(e, over);
+}
+
+static void emitCold(struct Ctx* c) {
+	struct Emitter* e = &c->e;
+	for (int i = 0; i < c->coldCount; ++i) {
+		const struct Cold* const k = &c->cold[i];
+		if (k->load) {
+			// an lfs's NaN or infinity by taking bits (not quieted)
+			patchHere(e, k->slow);
+			andImm(e, 2, 0, 0x80000000, 16);
+			aLslImmX(e, 2, 2, 32);
+			andImm(e, 0, 0, 0x7fffff, 16);
+			aLslImmX(e, 0, 0, 29);
+			aDp(e, A_ORR | W64, 0, 0, 2, S_LSL, 0);
+			aMovImm64(e, 2, UINT64_C(0x7ff0000000000000));
+			aDp(e, A_ORR | W64, 0, 0, 2, S_LSL, 0);
+			aFmovDX(e, k->reg, 0);
+			aB(e, k->back);
+			continue;
+		}
+		patchHere(e, k->range);
+		aLslImmX(e, 6, k->zero, 1);
+		uint8_t* const nonzero = aCbnzX(e, 6, NULL);
+		aB(e, k->good);
+		patchHere(e, nonzero);
+		if (k->slow) {
+			patchHere(e, k->slow);
+		}
+		// (its operands are in the state still, and its result's register is its own)
+		aMovImm(e, 0, k->opcode);
+		aBl(e, fpRoutine);
+		fpAt(e, F_LDR, k->reg, R_CPU, k->from);
+		aB(e, k->back);
 	}
 }
 
@@ -1664,6 +1777,7 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	c->block = block;
 	c->insts = insts;
 	c->count = count;
+	c->fpSlow = jit->cpu->fpscr & FPSCR_FAST_ARITH;
 	dropHeld(c);
 	block->out = calloc(2, sizeof(*block->out));
 	struct Emitter* e = &c->e;
@@ -1707,6 +1821,8 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 	}
 	uint8_t* const body = e->p;
 	if (jit->board.trace) {
+		aMovX(e, 0, R_JIT);
+		callAbs(e, jitSettleFprf);
 		aMovImm(e, 0, block->pc);
 		callAbs(e, jit->board.trace);
 	} else {
@@ -1795,6 +1911,7 @@ bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, in
 		emitCheck(c, 0);
 		aB(e, body);
 	}
+	emitCold(c);
 	// The exits from inside the block.
 	for (int s = 0; s < c->stubCount; ++s) {
 		struct Stub* st = &c->stubs[s];
