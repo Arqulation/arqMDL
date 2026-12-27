@@ -811,38 +811,44 @@ struct Tri {
 	int32_t top, bottom;  // its first row and the one past its last, unclipped, likewise (texturesFor)
 };
 
+// What a viewport gives its models.
+struct View {
+	int pri;
+	Matrix projection, coordinateSystem;
+	float viewportX, viewportY, viewportWidth, viewportHeight, viewportNear, viewportFar;
+	float cota;  // the viewport's word 3, which a texture's level of detail is taken by
+	float light[3], lightIntensity, ambient;
+	// Its fog: its color times its fog ambient, start and density.
+	uint32_t fogColor;
+	float fogStart, fogDensity;
+	int port;  // its place in ports
+};
+
 static struct {
 	const struct M3Real3D* r;
 	// the memory the walk reads: the Real3D's own, or the drawing thread's copy of it (model3Real3dThread)
 	const uint32_t *displayList, *culling, *polygon;
 	Matrix stack[MATRIX_STACK];
 	int stackPtr;
-	Matrix projection, coordinateSystem;
-	float viewportX, viewportY, viewportWidth, viewportHeight, viewportNear, viewportFar;
-	float cota;  // the viewport's word 3, which a texture's level of detail is taken by
+	struct View view;
 	uint32_t matrixBase;
-	float light[3], lightIntensity, ambient;
 	int listDepth;
 	uint32_t nodes;  // culling nodes walked this frame
 	// The texture offset a Step 1.5+ culling node gives its models and its children's (Supermodel's
 	// reading; MAME has none): added to a polygon's texture place, in 32 texels, wrapping in the sheet,
 	// and a flip of its sheet.
 	int texOffX, texOffY, texPage;
-	// The viewport's fog: its color times its fog ambient, start and density.
-	uint32_t fogColor;
-	float fogStart, fogDensity;
 	// The level-of-detail table (the viewport's word 23) and what a Step 1.5+ culling node passes to its
 	// children: its model scale (sizing the radii), culling turned off, and the alpha its level of detail
 	// fades it to (Supermodel's reading; MAME draws every node whole, at its first level).
 	uint32_t lodTable;
 	float modelScale, modelAlpha;
-	float perScale;  // 1 over the size of modelScale (1 for a scale of 0 or not a number)
 	bool noCulling;
-	int port;  // the viewport's, in ports
 	int triCount;
 	// where each pass's start, and after them the ends: a priority's own, then its over-all ones (order bit 1)
 	int triIndex[MODEL3_PASSES + 1];
-	bool ordered;  // some triangle of the priority has an order
+	int priorityTris[4];  // each priority's triangles, and whether some have an order
+	bool ordered[4];
 	// Every viewport drawn this frame, for the fog layer (fillFor)
 	struct Port {
 		int pri, x, y, width, height;
@@ -862,6 +868,8 @@ static struct {
 } w;
 
 static struct Tri tris[TRI_BUFFER];
+// The picture's triangles in their order, as places in tris (triIndex counts in it)
+static uint16_t order[TRI_BUFFER];
 static float zb[FB_W * FB_H];
 // Which triangle is nearest at each pixel, of those that wait to be drawn until all are known (drawRows): 1 plus
 // its place in tris, 0 for a pixel already drawn or empty
@@ -896,7 +904,7 @@ static void loadMatrix(int n, Matrix out) {
 static void setProjection(float left, float right, float top, float bottom, float near, float far) {
 	float const l = near * tanf(left * 0.5f), r = near * tanf(right * 0.5f);
 	float const t = near * tanf(top * 0.5f), b = near * tanf(bottom * 0.5f);
-	Matrix* const p = &w.projection;
+	Matrix* const p = &w.view.projection;
 	(*p)[0][0] = (2.0f * near) / (l - r);
 	(*p)[0][1] = 0.0f;
 	(*p)[0][2] = (r + l) / (r - l);
@@ -1025,8 +1033,8 @@ static bool wholeInside(const struct ClipVertex* v, int n) {
 }
 
 // Whether a side lies along the viewport's border, where the clipping cut the polygon
-static bool onBorder(const struct ClipVertex* a, const struct ClipVertex* b) {
-	float const x0 = w.viewportX, x1 = x0 + w.viewportWidth, y0 = w.viewportY, y1 = y0 + w.viewportHeight;
+static bool onBorder(const struct View* view, const struct ClipVertex* a, const struct ClipVertex* b) {
+	float const x0 = view->viewportX, x1 = x0 + view->viewportWidth, y0 = view->viewportY, y1 = y0 + view->viewportHeight;
 #define ALONG(m, at) (fabsf(a->m - (at)) < 0.01f && fabsf(b->m - (at)) < 0.01f)
 	return ALONG(x, x0) || ALONG(x, x1) || ALONG(y, y0) || ALONG(y, y1);
 #undef ALONG
@@ -1061,15 +1069,44 @@ static inline bool dropped(void) {
 	return atomic_load_explicit(&givenUp, memory_order_relaxed);
 }
 
-static struct Tri* pushTri(void) {
-	return w.triCount < TRI_BUFFER ? &tris[w.triCount++] : NULL;
+// Where a model's triangles go: tris from a thread's own block of it, a new one taken as it fills, and their places
+// there in a list of the thread's.
+enum { TRI_BLOCK = 64 };
+static atomic_int trisTaken;
+struct Sink {
+	uint16_t* list;
+	int count, next, end;
+	bool ordered;  // some have an order
+};
+
+static struct Tri* pushTri(struct Sink* to) {
+	if (to->next == to->end) {
+		int const at = atomic_fetch_add_explicit(&trisTaken, TRI_BLOCK, memory_order_relaxed);
+		if (at + TRI_BLOCK > TRI_BUFFER) {
+			return NULL;
+		}
+		to->next = at;
+		to->end = at + TRI_BLOCK;
+	}
+	to->list[to->count++] = (uint16_t) to->next;
+	return &tris[to->next++];
 }
+
+// A model as the walk meets it, for drawModel: its place, what its nodes give it, and its box (NULL: none)
+struct ModelBounds;
+struct Model {
+	uint32_t addr;
+	const struct ModelBounds* box;
+	Matrix matrix;
+	float scale, alpha;
+	int texOffX, texOffY, texPage;
+};
 
 // Puts count triangles in their order (struct Tri's), as they came within each but the layered ones last
 // first, as the first of several on a pixel stays; how many come before the over-all ones. Without memory
 // they stay as they are.
-static int inOrder(struct Tri* t, int count) {
-	struct Tri* const from = count > 0 ? malloc(sizeof(*from) * (size_t) count) : NULL;
+static int inOrder(uint16_t* t, int count) {
+	uint16_t* const from = count > 0 ? malloc(sizeof(*from) * (size_t) count) : NULL;
 	if (!from) {
 		return count;
 	}
@@ -1079,9 +1116,9 @@ static int inOrder(struct Tri* t, int count) {
 		over = k == 2 ? at : over;
 		bool const back = (k & 1) != 0;
 		for (int i = 0; i < count; i++) {
-			const struct Tri* const f = &from[back ? count - 1 - i : i];
-			if (f->order == k) {
-				t[at++] = *f;
+			uint16_t const f = from[back ? count - 1 - i : i];
+			if (tris[f].order == k) {
+				t[at++] = f;
 			}
 		}
 	}
@@ -1093,12 +1130,12 @@ static int inOrder(struct Tri* t, int count) {
 // vertices go; MAME takes the transform turned over), dotted with the sun. Over the model's own scale, which
 // the transform has in it, and held to -1 to 1 (Supermodel's reading: some games enlarge a model without
 // giving its scale).
-static inline float lightDot(float nx, float ny, float nz, Matrix transform) {
+static inline float lightDot(const struct View* view, float perScale, float nx, float ny, float nz, Matrix transform) {
 	float nv[3];
 	for (int j = 0; j < 3; j++) {
 		nv[j] = (nx * transform[0][j]) + (ny * transform[1][j]) + (nz * transform[2][j]);
 	}
-	float const d = ((nv[0] * w.light[0]) + (nv[1] * w.light[1]) + (nv[2] * w.light[2])) * w.perScale;
+	float const d = ((nv[0] * view->light[0]) + (nv[1] * view->light[1]) + (nv[2] * view->light[2])) * perScale;
 	return d < 1.0f ? (d > -1.0f ? d : -1.0f) : d >= 1.0f ? 1.0f : d;  // (a NaN stays)
 }
 
@@ -1228,7 +1265,7 @@ static bool modelSurelyClipped(const struct ModelBounds* b, const Matrix vp, flo
 	return false;
 }
 
-static inline float wPerZ(void);
+static inline float wPerZ(const struct View* view);
 
 // A textured polygon's level of detail, as Supermodel has the Real3D take it: at a pixel, log2 of the
 // square of its distance over the base, the polygon's distance from the eye along its normal (its face
@@ -1237,7 +1274,7 @@ static inline float wPerZ(void);
 // Step 1.0, 10.14 on the others). As lodK, for a pixel's level from the bits of its 1/w (as a float,
 // over 2^23 less 127, near enough its log2): 254 less log2 of the base, times the square of this
 // renderer's w over the distance. A base of 0 is the smallest level; a back face's, as its front's.
-static float lodFor(uint32_t header5, const float* face, const struct Vertex* vertex, int n, const Matrix m) {
+static float lodFor(const struct View* view, uint32_t header5, const float* face, const struct Vertex* vertex, int n, const Matrix m) {
 	float const np = (float) (header5 >> 8) * (step < 0x15 ? 1.0f / 4096.0f : 1.0f / 16384.0f);
 	float nv[3];
 	for (int j = 0; j < 3; j++) {
@@ -1249,8 +1286,8 @@ static float lodFor(uint32_t header5, const float* face, const struct Vertex* ve
 			d += ((vertex[i].x * m[0][j]) + (vertex[i].y * m[1][j]) + (vertex[i].z * m[2][j]) + m[3][j]) * nv[j];
 		}
 	}
-	float const k = wPerZ();
-	float const base = fabsf((d / (float) n) * w.cota * np) * k * k;
+	float const k = wPerZ(view);
+	float const base = fabsf((d / (float) n) * view->cota * np) * k * k;
 	if (base == 0.0f) {
 		return 1e30f;
 	}
@@ -1271,30 +1308,29 @@ static bool facesAway(const float face[3], const struct Vertex* v, int n, const 
 	return d > 0.0f;
 }
 
-static void drawModel(uint32_t addr) {
+// A model's triangles into to. It reads nothing the walk changes, so models can be made on several threads.
+static void drawModel(const struct Model* model, const struct View* view, struct Sink* to) {
+	uint32_t const addr = model->addr;
 	uint32_t index = addr;
 	bool const vrom = addr >= 0x100000;
-	float const size = fabsf(w.modelScale);
-	w.perScale = size > 0.0f && size < INFINITY ? 1.0f / size : 1.0f;
+	float const size = fabsf(model->scale);
+	float const perScale = size > 0.0f && size < INFINITY ? 1.0f / size : 1.0f;
 	bool last = false, first = true;
 	struct Vertex vertex[4], prev[4];
 	struct ClipVertex clip[16];
 	Matrix transform, vp, coord;
 	memset(coord, 0, sizeof(coord));
-	coord[0][0] = w.coordinateSystem[0][1];
-	coord[1][1] = w.coordinateSystem[1][2];
-	coord[2][2] = -w.coordinateSystem[2][0];
+	coord[0][0] = view->coordinateSystem[0][1];
+	coord[1][1] = view->coordinateSystem[1][2];
+	coord[2][2] = -view->coordinateSystem[2][0];
 	coord[3][3] = 1.0f;
 	// positions: 17.7 fixed point on Step 1.0, 13.11 on the others
 	float const fraction = step < 0x15 ? 1.0f / 128.0f : 1.0f / 2048.0f;
-	memcpy(transform, w.stack[w.stackPtr], sizeof(transform));
+	memcpy(transform, model->matrix, sizeof(transform));
 	multiply(transform, coord, transform);
-	multiply(transform, w.projection, vp);
-	if (vrom) {
-		const struct ModelBounds* const b = boundsOf(addr);
-		if (b && modelSurelyClipped(b, vp, fraction)) {
-			return;
-		}
+	multiply(transform, view->projection, vp);
+	if (model->box && modelSurelyClipped(model->box, vp, fraction)) {
+		return;
 	}
 	memset(prev, 0, sizeof(prev));
 	Four rows[4];
@@ -1365,9 +1401,9 @@ static void drawModel(uint32_t addr) {
 			color = c;
 		}
 		int transparency = (header[6] & 0x800000) ? 32 : (int) ((header[6] >> 18) & 0x1f);
-		if (w.modelAlpha < 1.0f) {
+		if (model->alpha < 1.0f) {
 			// faded by its node's level of detail: under a 32nd, not drawn
-			float const a = (float) transparency * w.modelAlpha;
+			float const a = (float) transparency * model->alpha;
 			if (!(a >= 1.0f)) {
 				continue;
 			}
@@ -1405,7 +1441,7 @@ static void drawModel(uint32_t addr) {
 		}
 		// a polygon lit by its own normal: the same at every vertex
 		float const faceDot = smooth || fixedShade || (header[6] & 0x10000) ? 0.0f :
-			flip * lightDot(face[0], face[1], face[2], transform);
+			flip * lightDot(view, perScale, face[0], face[1], face[2], transform);
 		float lodK = 0.0f, microK = 0.0f;
 		uint32_t micro = 0;
 		bool const textured = (header[6] & 0x400) != 0;
@@ -1420,33 +1456,33 @@ static void drawModel(uint32_t addr) {
 			((header[6] & 0x6) && textured);
 		bool const clear = transparency < 32 || ((header[6] & 0x7) && textured);
 		if (header[6] & 0x400) {
-			int const tx = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
-			int const ty = (int) ((header[5] & 0x1f) + w.texOffY) & 31;
-			bool const page = ((header[4] & 0x40) != 0) != (w.texPage != 0);
+			int const tx = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + model->texOffX) & 63;
+			int const ty = (int) ((header[5] & 0x1f) + model->texOffY) & 31;
+			bool const page = ((header[4] & 0x40) != 0) != (model->texPage != 0);
 			lodK = hasLevels(w.r, page, tx, ty, (int) ((header[3] >> 3) & 7), (int) (header[3] & 7)) ?
-				lodFor(header[5], face, vertex, n, transform) : -1e30f;
+				lodFor(view, header[5], face, vertex, n, transform) : -1e30f;
 			if (header[2] & 0x10) {
 				micro = 8 | ((header[2] >> 5) & 7) | (((header[2] >> 2) & 3) << 4);
-				microK = lodK > -1e30f ? lodK : lodFor(header[5], face, vertex, n, transform);
+				microK = lodK > -1e30f ? lodK : lodFor(view, header[5], face, vertex, n, transform);
 			}
 		}
 		// its highlight, on a lit polygon: a smooth one's is the sun's cosine at the pixel to a power, a flat
 		// one's how nearly the sun's reflection in it comes straight back along the view (z, without a power)
 		int shine = 0;
 		float shineK = 0.0f;
-		if ((header[0] & 0x80) && (header[0] >> 26) && !(header[6] & 0x10000) && w.lightIntensity > 0.0f) {
+		if ((header[0] & 0x80) && (header[0] >> 26) && !(header[6] & 0x10000) && view->lightIntensity > 0.0f) {
 			static float const mult[4] = {1.6f, 1.6f, 2.4f, 3.2f};
 			int const power = (int) ((header[6] >> 5) & 3);
-			shineK = (float) (header[0] >> 26) / 63.0f * w.lightIntensity * 255.0f;
+			shineK = (float) (header[0] >> 26) / 63.0f * view->lightIntensity * 255.0f;
 			if (smooth) {
 				shine = 1 + power;
 				shineK *= mult[power];
 			} else {
 				float nz = 0.0f;
 				for (int j = 0; j < 3; j++) {
-					nz += face[j] * transform[j][2] * w.perScale;
+					nz += face[j] * transform[j][2] * perScale;
 				}
-				float const back = w.light[2] - (2.0f * lightDot(face[0], face[1], face[2], transform) * nz);
+				float const back = view->light[2] - (2.0f * lightDot(view, perScale, face[0], face[1], face[2], transform) * nz);
 				shine = back > 0.0f ? 5 : 0;
 				shineK *= back < 1.0f ? back : 1.0f;
 			}
@@ -1457,19 +1493,19 @@ static void drawModel(uint32_t addr) {
 			clip[i].p[3] = 0.0f;
 			float intensity;
 			if ((header[6] & 0x10000) == 0) {
-				float dot = fixedShade ? vertex[i].shade : smooth ? flip * lightDot(vertex[i].nx,
+				float dot = fixedShade ? vertex[i].shade : smooth ? flip * lightDot(view, perScale, vertex[i].nx,
 					vertex[i].ny, vertex[i].nz, transform) : faceDot;
 				clip[i].p[3] = shine ? dot : 0.0f;
 				// (a side turned from the sun darker than the ambient light, where the game has the Real3D
 				// let it: model3Real3dRender. A translucent polygon never is: Supermodel's reading)
 				dot = dot > 0.0f || (sunBelow && !clear) ? dot : 0.0f;
-				intensity = ((dot * w.lightIntensity) + w.ambient) * 255.0f;
+				intensity = ((dot * view->lightIntensity) + view->ambient) * 255.0f;
 				// (past full only on Step 1.5 and later: Supermodel's reading; MAME holds every one to it)
 				intensity = intensity < 0.0f ? 0.0f : intensity > 255.0f && step < 0x15 ? 255.0f : intensity;
 			} else {
 				// Step 1.5's luminous polygons are brighter than their color: by half, or a fixed-shaded one
 				// by its own light and the ambient's (Supermodel's reading)
-				intensity = step != 0x15 ? 255.0f : (fixedShade ? 1.0f + vertex[i].shade + w.ambient : 1.5f) * 255.0f;
+				intensity = step != 0x15 ? 255.0f : (fixedShade ? 1.0f + vertex[i].shade + view->ambient : 1.5f) * 255.0f;
 				intensity = intensity > 0.0f ? intensity : 0.0f;
 			}
 			clip[i].p[2] = intensity;
@@ -1485,17 +1521,17 @@ static void drawModel(uint32_t addr) {
 			clip[i].z *= oow;
 			clip[i].p[0] *= oow;
 			clip[i].p[1] *= oow;
-			clip[i].x = (((clip[i].x * 0.5f) + 0.5f) * w.viewportWidth) + w.viewportX;
-			clip[i].y = (((clip[i].y * 0.5f) + 0.5f) * w.viewportHeight) + w.viewportY;
-			clip[i].z = (((clip[i].z * 0.5f) + 0.5f) * (w.viewportFar - w.viewportNear)) + w.viewportNear;
+			clip[i].x = (((clip[i].x * 0.5f) + 0.5f) * view->viewportWidth) + view->viewportX;
+			clip[i].y = (((clip[i].y * 0.5f) + 0.5f) * view->viewportHeight) + view->viewportY;
+			clip[i].z = (((clip[i].z * 0.5f) + 0.5f) * (view->viewportFar - view->viewportNear)) + view->viewportNear;
 		}
 
 		bool colormod = false;
 		uint32_t texture = 0;
 		if (header[6] & 0x400) {
-			int const texX = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + w.texOffX) & 63;
-			int const texY = (int) ((header[5] & 0x1f) + w.texOffY) & 31;
-			bool const texPage = ((header[4] & 0x40) != 0) != (w.texPage != 0);
+			int const texX = (int) ((((header[4] & 0x1f) << 1) | ((header[5] >> 7) & 1)) + model->texOffX) & 63;
+			int const texY = (int) ((header[5] & 0x1f) + model->texOffY) & 31;
+			bool const texPage = ((header[4] & 0x40) != 0) != (model->texPage != 0);
 			int const texW = (int) ((header[3] >> 3) & 7), texH = (int) (header[3] & 7);
 			int const format = (int) ((header[6] >> 7) & 7);
 			// The texture is multiplied by the polygon's colour, whatever its format and translucent or not
@@ -1512,7 +1548,7 @@ static void drawModel(uint32_t addr) {
 				(((header[6] >> 24) & 0x7f) == 2 ? 1u << M3_TEX_INVERT : 0);
 		}
 		for (int i = 2; i < n; i++) {
-			struct Tri* const t = pushTri();
+			struct Tri* const t = pushTri(to);
 			if (!t) {
 				return;
 			}
@@ -1525,21 +1561,21 @@ static void drawModel(uint32_t addr) {
 			t->microK = microK;
 			t->order = ((header[6] & 0x8) ? 1 : 0) | ((header[6] & 0x10) ? 2 : 0);
 			t->depth = (header[6] & 0x8) ? 512.0f / 513.0f : 1.0f;
-			w.ordered |= t->order != 0;
+			to->ordered |= t->order != 0;
 			t->clear = alpha;
 			t->half = (uint8_t) (header[6] >> 17 & 1);
 			t->sided = 0;
-			t->edges = (uint8_t) ((i == 2 && !onBorder(&clip[0], &clip[1]) ? 1 : 0) |
-				(!onBorder(&clip[i - 1], &clip[i]) ? 2 : 0) | (i == n - 1 && !onBorder(&clip[i], &clip[0]) ? 4 : 0));
+			t->edges = (uint8_t) ((i == 2 && !onBorder(view, &clip[0], &clip[1]) ? 1 : 0) |
+				(!onBorder(view, &clip[i - 1], &clip[i]) ? 2 : 0) | (i == n - 1 && !onBorder(view, &clip[i], &clip[0]) ? 4 : 0));
 			t->shine = shine;
 			t->shineK = shineK;
 			t->transparency = transparency;
 			t->color = color;
-			t->fogStart = w.fogStart;
-			t->fogDensity = w.fogDensity;
+			t->fogStart = view->fogStart;
+			t->fogDensity = view->fogDensity;
 			t->fogI = (float) ((header[6] >> 11) & 0x1f) / 16.0f;
-			t->fogColor = w.fogColor;
-			t->port = w.port;
+			t->fogColor = view->fogColor;
+			t->port = view->port;
 			t->param = ((header[6] & 0x10000) ? 0 : TP_LIT) | ((header[4] & 0x40) ? TP_PAGE : 0) | ((header[6] & 0x400) ? TP_TEXTURE : 0) |
 				((header[2] & 0x2) ? TP_MIRROR_U : 0) | ((header[2] & 0x1) ? TP_MIRROR_V : 0) |
 				(cut ? TP_ALPHA_TEST : 0) | (colormod ? TP_COLOR_MOD : 0) |
@@ -1550,6 +1586,130 @@ static void drawModel(uint32_t addr) {
 }
 
 // ---- The display list (MAME's traverse_list4, traverse_list, process_link, draw_block, draw_viewport)
+
+// ---- The models shared out
+//
+// The walk puts the models it meets in chunks, in order, each of one viewport's. Without the threads that
+// help the drawing it makes a chunk's triangles as the chunk is full. With them, whichever of them (and the board,
+// while it waits for the drawing) comes for the next takes it, while the walk goes on; each has its own triangles, and
+// they are put together in the chunks' order (joinChunks): what one thread would have made.
+enum { CHUNK_MODELS = 4, CHUNKS = 4096, SHARES = 4 };
+static struct Chunk {
+	struct View view;
+	struct Model model[CHUNK_MODELS];
+	int count;
+	// its triangles: whose, and which of those
+	int share, first, tris;
+	bool ordered;
+} chunks[CHUNKS];
+static uint16_t shareList[SHARES][TRI_BUFFER];
+static struct Sink shares[SHARES], alone;  // (alone: without sharing, all of them)
+static bool sharing;  // (the walk's alone)
+static int filling;   // the chunk the walk fills
+// Under bandLock: the chunks ready to be made, taken and made
+static int chunksReady, chunksTaken, chunksMade;
+
+static pthread_mutex_t bandLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bandCond = PTHREAD_COND_INITIALIZER;
+
+static void makeChunk(struct Chunk* c, struct Sink* to) {
+	for (int i = 0; i < c->count && !dropped(); i++) {
+		drawModel(&c->model[i], &c->view, to);
+	}
+}
+
+// Makes the next chunk ready, with bandLock held (let go meanwhile); whether there was one.
+static bool takeChunk(int share) {
+	if (chunksTaken == chunksReady) {
+		return false;
+	}
+	struct Chunk* const c = &chunks[chunksTaken++];
+	pthread_mutex_unlock(&bandLock);
+	struct Sink* const to = &shares[share];
+	c->share = share;
+	c->first = to->count;
+	to->ordered = false;
+	makeChunk(c, to);
+	c->tris = to->count - c->first;
+	c->ordered = to->ordered;
+	pthread_mutex_lock(&bandLock);
+	if (++chunksMade == chunksReady) {
+		pthread_cond_broadcast(&bandCond);
+	}
+	return true;
+}
+
+// Every chunk so far made, and its triangles put with the picture's
+static void joinChunks(void) {
+	pthread_mutex_lock(&bandLock);
+	while (takeChunk(0)) {
+	}
+	while (chunksMade < chunksReady) {
+		pthread_cond_wait(&bandCond, &bandLock);
+	}
+	int const count = chunksReady;
+	chunksReady = chunksTaken = chunksMade = 0;
+	pthread_mutex_unlock(&bandLock);
+	for (int i = 0; i < count; i++) {
+		const struct Chunk* const c = &chunks[i];
+		int const n = c->tris < TRI_BUFFER - w.triCount ? c->tris : TRI_BUFFER - w.triCount;
+		memcpy(&order[w.triCount], &shares[c->share].list[c->first], sizeof(uint16_t) * (size_t) n);
+		w.triCount += n;
+		w.priorityTris[c->view.pri] += n;
+		w.ordered[c->view.pri] |= c->ordered;
+	}
+	for (int i = 0; i < SHARES; i++) {
+		shares[i].count = 0;
+	}
+	filling = 0;
+	chunks[0].count = 0;
+}
+
+// The chunk being filled is as it will be
+static void closeChunk(void) {
+	struct Chunk* const c = &chunks[filling];
+	if (!c->count) {
+		return;
+	}
+	if (!sharing) {
+		alone.ordered = false;
+		makeChunk(c, &alone);
+		w.priorityTris[c->view.pri] += alone.count - w.triCount;
+		w.ordered[c->view.pri] |= alone.ordered;
+		w.triCount = alone.count;
+		c->count = 0;
+		return;
+	}
+	if (++filling < CHUNKS) {
+		chunks[filling].count = 0;
+	}
+	pthread_mutex_lock(&bandLock);
+	chunksReady++;
+	pthread_cond_signal(&bandCond);
+	pthread_mutex_unlock(&bandLock);
+	if (filling == CHUNKS) {
+		joinChunks();
+	}
+}
+
+static void addModel(uint32_t addr) {
+	struct Chunk* const c = &chunks[filling];
+	if (!c->count) {
+		c->view = w.view;
+	}
+	struct Model* const m = &c->model[c->count++];
+	m->addr = addr;
+	m->box = addr >= 0x100000 ? boundsOf(addr) : NULL;
+	memcpy(m->matrix, w.stack[w.stackPtr], sizeof(m->matrix));
+	m->scale = w.modelScale;
+	m->alpha = w.modelAlpha;
+	m->texOffX = w.texOffX;
+	m->texOffY = w.texOffY;
+	m->texPage = w.texPage;
+	if (c->count == CHUNK_MODELS) {
+		closeChunk();
+	}
+}
 
 static void drawBlock(uint32_t address);
 
@@ -1602,7 +1762,7 @@ static void processLink(uint32_t link) {
 		drawBlock(link & 0xffffff);
 		break;
 	case 0x01: case 0x03:
-		drawModel(link & 0xffffff);
+		addModel(link & 0xffffff);
 		break;
 	case 0x04:
 		traverseList(link & 0xffffff);
@@ -1683,7 +1843,7 @@ static void drawBlock(uint32_t address) {
 				w.modelAlpha = k == 0 ? parent * fade : parent * (1.0f - fade);
 				uint32_t const target = mem(list + (uint32_t) level + (uint32_t) k) & 0xffffff;
 				if (link & 0x01000000) {
-					drawModel(target);
+					addModel(target);
 				} else {
 					drawBlock(target);
 				}
@@ -1713,8 +1873,8 @@ static void drawBlock(uint32_t address) {
 
 // MAME's projection, its matrix taken row by row, gives a w of 2fn/(f-n) times the distance in view
 // (about 2): what the fog and the spotlight, Supermodel's readings, are measured in.
-static inline float wPerZ(void) {
-	return (2.0f * w.viewportFar * w.viewportNear) / (w.viewportFar - w.viewportNear);
+static inline float wPerZ(const struct View* view) {
+	return (2.0f * view->viewportFar * view->viewportNear) / (view->viewportFar - view->viewportNear);
 }
 
 static void drawViewport(int pri, uint32_t address, int depth) {
@@ -1730,12 +1890,12 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 		return;
 	}
 
-	w.viewportX = (float) (node[26] & 0xffff) / 16.0f;       // 12.4
-	w.viewportY = (float) ((node[26] >> 16) & 0xffff) / 16.0f;
-	w.viewportWidth = (float) (node[20] & 0xffff) / 4.0f;    // 14.2
-	w.viewportHeight = (float) ((node[20] >> 16) & 0xffff) / 4.0f;
-	w.viewportNear = 1.0f;
-	w.viewportFar = 100000.0f;
+	w.view.viewportX = (float) (node[26] & 0xffff) / 16.0f;       // 12.4
+	w.view.viewportY = (float) ((node[26] >> 16) & 0xffff) / 16.0f;
+	w.view.viewportWidth = (float) (node[20] & 0xffff) / 4.0f;    // 14.2
+	w.view.viewportHeight = (float) ((node[20] >> 16) & 0xffff) / 4.0f;
+	w.view.viewportNear = 1.0f;
+	w.view.viewportFar = 100000.0f;
 	// The frustum's angles from its clipping planes' normals (MAME's reading), unless a plane disagrees
 	// with the projection itself, words 8 to 11 (1 over the width and height at a distance of 1, and the
 	// centre's place across them), which the Real3D draws by (as Supermodel has it): one game's top
@@ -1754,22 +1914,22 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 		top = fabsf(top - t) < 0.01f ? top : t;
 		bottom = fabsf(bottom - b) < 0.01f ? bottom : b;
 	}
-	setProjection(left, right, top, bottom, w.viewportNear, w.viewportFar);
+	setProjection(left, right, top, bottom, w.view.viewportNear, w.view.viewportFar);
 	w.matrixBase = node[22];
-	w.cota = u2f(node[3]);
+	w.view.cota = u2f(node[3]);
 	w.lodTable = node[23] & 0xffffff;
 	w.modelScale = 1.0f;
 	w.modelAlpha = 1.0f;
 	w.noCulling = false;
 	// The sun's direction, toward it, in this renderer's view space (y down: Supermodel's x, -y and -z
 	// read into it, where MAME takes word 4 unturned)
-	w.light[0] = u2f(node[5]);
-	w.light[1] = u2f(node[6]);
-	w.light[2] = -u2f(node[4]);
+	w.view.light[0] = u2f(node[5]);
+	w.view.light[1] = u2f(node[6]);
+	w.view.light[2] = -u2f(node[4]);
 	// (its strength, held to 0 to 1: Supermodel's reading; a not-a-number is 0)
 	float const sun = u2f(node[7]);
-	w.lightIntensity = sun > 0.0f ? (sun < 1.0f ? sun : 1.0f) : 0.0f;
-	w.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
+	w.view.lightIntensity = sun > 0.0f ? (sun < 1.0f ? sun : 1.0f) : 0.0f;
+	w.view.ambient = (float) (uint8_t) (node[36] >> 8) / 256.0f;
 	// Fog, as Supermodel reads it: the color (node 34), the density (35, its size), the start
 	// (37's low half, signed, over 255) and the fog ambient (37's bits 16-23, over 255) the color is
 	// taken by. A density of 99999 or more, or not a number, is 0: the games' library writes 99999, for
@@ -1780,19 +1940,19 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 		density = 0.0f;
 	}
 	uint32_t const amb = (node[37] >> 16) & 0xff;
-	w.fogColor = 0;
+	w.view.fogColor = 0;
 	for (int k = 0; k < 24; k += 8) {
-		w.fogColor |= (((((node[34] >> k) & 0xff) * amb) + 127) / 255) << k;
+		w.view.fogColor |= (((((node[34] >> k) & 0xff) * amb) + 127) / 255) << k;
 	}
-	w.fogStart = (float) (int16_t) (node[37] & 0xffff) / 255.0f;
+	w.view.fogStart = (float) (int16_t) (node[37] & 0xffff) / 255.0f;
 	// (the density over a view distance, and the triangles' w is MAME's projection's, 2fn/(f-n) times it)
-	w.fogDensity = density / wPerZ();
-	w.port = -1;
+	w.view.fogDensity = density / wPerZ(&w.view);
+	w.view.port = -1;
 	if (w.portCount < (int) (sizeof(w.ports) / sizeof(w.ports[0]))) {
-		struct Port* const p = &w.ports[w.port = w.portCount++];
-		*p = (struct Port) {pri, (int) w.viewportX, (int) w.viewportY, (int) w.viewportWidth, (int) w.viewportHeight,
+		struct Port* const p = &w.ports[w.view.port = w.portCount++];
+		*p = (struct Port) {pri, (int) w.view.viewportX, (int) w.view.viewportY, (int) w.view.viewportWidth, (int) w.view.viewportHeight,
 			node[34] & 0xffffff, (uint8_t) node[32], (uint8_t) node[36], (uint8_t) (node[36] >> 16), (uint8_t) amb,
-			w.fogStart, w.fogDensity, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / wPerZ(), 0, 0, false};
+			w.view.fogStart, w.view.fogDensity, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / wPerZ(&w.view), 0, 0, false};
 		uint32_t const sizeX = node[30] >> 16, sizeY = node[29] >> 16;
 		p->spotX = (float) (int16_t) node[30] / 8.0f;  // (13.3)
 		p->spotY = (float) (int16_t) node[29] / 8.0f;
@@ -1814,9 +1974,11 @@ static void drawViewport(int pri, uint32_t address, int depth) {
 			p->spot = false;
 		}
 	}
-	loadMatrix(0, w.coordinateSystem);
+	loadMatrix(0, w.view.coordinateSystem);
 	w.texOffX = w.texOffY = w.texPage = 0;
+	w.view.pri = pri;
 	processLink(node[2]);
+	closeChunk();
 }
 
 // ---- Drawing (MAME's model3_renderer, by poly.h's render_triangle)
@@ -2654,8 +2816,9 @@ static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, co
 
 // The triangles' textures decoded (and the triangles counted), before any is drawn, so that bands on
 // two threads only read them.
-static void texturesFor(struct Tri* t, int count) {
-	for (int i = 0; i < count; i++, t++) {
+static void texturesFor(const uint16_t* places, int count) {
+	for (int i = 0; i < count; i++) {
+		struct Tri* const t = &tris[places[i]];
 		// (the rows as renderTriangle finds them, so a band can pass over the triangles that miss it)
 		const struct ClipVertex *v1 = &t->v[0], *v2 = &t->v[1], *v3 = &t->v[2], *s;
 		if (v2->y < v1->y) {
@@ -2851,7 +3014,7 @@ static void toScene(const struct M3Real3D* r) {
 	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 		next.start[pri] = next.cornerCount;
 		for (int t = w.triIndex[pri]; t < w.triIndex[pri + 1]; t++) {
-			addCorners(&tris[t]);
+			addCorners(&tris[order[t]]);
 		}
 	}
 	next.start[MODEL3_PASSES] = next.cornerCount;
@@ -2900,16 +3063,50 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows);
 static void drawBands(void);
 // With the drawing thread and four cores or more, the rows are drawn in bands on it, on two more
 // (MDL_THREAD_DRAW2 and 3: the sound's leaves most of its core free) and by the board when it waits for the
-// drawing. rowsOpen: the bands can be taken;
-// drawEnded: the drawing thread's job is over (both under bandLock, with bandCond).
+// drawing. rowsOpen: the bands can be taken; drawEnded: the drawing thread's job is over (both under
+// bandLock, with bandCond).
 static bool twoBands, threeBands;
 enum { BANDS = 24 };   // (FB_H / BANDS rows each: small enough that none waits long for a slow core's last)
 static atomic_int bandNext;
-static pthread_mutex_t bandLock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t bandCond = PTHREAD_COND_INITIALIZER;
 static int bandsDone;
 static bool rowsOpen, drawEnded;
 static struct M3Real3D* drawn;   // the Real3D the bands draw
+
+// A helping thread's part of a picture, one job: chunks of models while there are some, then the bands, until
+// helpEnded (under bandLock)
+static bool helpEnded;
+static void helpDraw(int share) {
+	pthread_mutex_lock(&bandLock);
+	while (!rowsOpen && !helpEnded) {
+		if (!takeChunk(share)) {
+			pthread_cond_wait(&bandCond, &bandLock);
+		}
+	}
+	bool const open = rowsOpen;
+	pthread_mutex_unlock(&bandLock);
+	if (open) {
+		drawBands();
+	}
+}
+
+static void helpFirst(void) {
+	helpDraw(1);
+}
+
+static void helpSecond(void) {
+	helpDraw(3);
+}
+
+static void endHelp(void) {
+	pthread_mutex_lock(&bandLock);
+	helpEnded = true;
+	pthread_cond_broadcast(&bandCond);
+	pthread_mutex_unlock(&bandLock);
+	mdlThreadWait(MDL_THREAD_DRAW2);
+	if (threeBands) {
+		mdlThreadWait(MDL_THREAD_DRAW3);
+	}
+}
 
 // ---- The drawing on a thread of its own (model3Real3dThread)
 
@@ -2939,10 +3136,12 @@ static bool drawingNow(void) {
 void model3Real3dWait(void) {
 	if (drawing) {
 		if (twoBands) {
-			// (the board, idle until the drawing is done, draws bands too once they can be taken)
+			// (the board, idle until the drawing is done, makes chunks of models and draws bands too)
 			pthread_mutex_lock(&bandLock);
 			while (!rowsOpen && !drawEnded) {
-				pthread_cond_wait(&bandCond, &bandLock);
+				if (!takeChunk(2)) {
+					pthread_cond_wait(&bandCond, &bandLock);
+				}
 			}
 			bool const open = rowsOpen;
 			pthread_mutex_unlock(&bandLock);
@@ -3351,17 +3550,43 @@ static void traverse(struct M3Real3D* r) {
 	w.listDepth = 0;
 	w.nodes = 0;
 	w.portCount = 0;
-	for (int pri = 0; pri < 4; pri++) {
-		int const ti = w.triIndex[pri * 2] = w.triCount;
-		w.ordered = false;
-		drawViewport(pri, 0x800000, 0);
-		w.triIndex[(pri * 2) + 1] = w.triCount;
-		if (w.ordered) {
-			w.triIndex[(pri * 2) + 1] = ti + inOrder(&tris[ti], w.triCount - ti);
+	memset(w.priorityTris, 0, sizeof(w.priorityTris));
+	memset(w.ordered, 0, sizeof(w.ordered));
+	filling = 0;
+	chunks[0].count = 0;
+	atomic_store(&trisTaken, 0);
+	for (int i = 0; i < SHARES; i++) {
+		shares[i] = (struct Sink) {.list = shareList[i]};
+	}
+	alone = (struct Sink) {.list = order};
+	sharing = twoBands;
+	if (sharing) {
+		pthread_mutex_lock(&bandLock);
+		helpEnded = false;
+		pthread_mutex_unlock(&bandLock);
+		mdlThreadRun(MDL_THREAD_DRAW2, helpFirst);
+		if (threeBands) {
+			mdlThreadRun(MDL_THREAD_DRAW3, helpSecond);
 		}
+	}
+	for (int pri = 0; pri < 4; pri++) {
+		drawViewport(pri, 0x800000, 0);
+	}
+	if (sharing) {
+		joinChunks();
+	}
+	int first = 0;
+	for (int pri = 0; pri < 4; pri++) {
+		int const count = w.priorityTris[pri];
+		w.triIndex[pri * 2] = first;
+		w.triIndex[(pri * 2) + 1] = first + (w.ordered[pri] ? inOrder(&order[first], count) : count);
+		first += count;
 	}
 	w.triIndex[MODEL3_PASSES] = w.triCount;
 	if (dropped()) {
+		if (sharing) {
+			endHelp();
+		}
 		return;
 	}
 	int rect[4] = {0, 0, 0, 0};
@@ -3370,10 +3595,13 @@ static void traverse(struct M3Real3D* r) {
 		next.smoothing = smoothing;
 		next.fill = layer;
 		next.fillX = rect[0], next.fillY = rect[1], next.fillW = rect[2], next.fillH = rect[3];
+		if (sharing) {
+			endHelp();
+		}
 		toScene(r);
 		return;
 	}
-	texturesFor(tris, w.triCount);
+	texturesFor(order, w.triCount);
 	drawn = r;
 	if (twoBands) {
 		atomic_store(&bandNext, 0);
@@ -3382,15 +3610,8 @@ static void traverse(struct M3Real3D* r) {
 		rowsOpen = true;
 		pthread_cond_broadcast(&bandCond);
 		pthread_mutex_unlock(&bandLock);
-		mdlThreadRun(MDL_THREAD_DRAW2, drawBands);
-		if (threeBands) {
-			mdlThreadRun(MDL_THREAD_DRAW3, drawBands);
-		}
 		drawBands();
-		mdlThreadWait(MDL_THREAD_DRAW2);
-		if (threeBands) {
-			mdlThreadWait(MDL_THREAD_DRAW3);
-		}
+		endHelp();
 		pthread_mutex_lock(&bandLock);
 		while (bandsDone < BANDS) {
 			pthread_cond_wait(&bandCond, &bandLock);
@@ -3418,6 +3639,8 @@ static void traverse(struct M3Real3D* r) {
 // were behind it. The rest are drawn in their turn, as whether they cover a pixel is up to their texture. The
 // picture is the same as with each drawn in its turn.
 static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
+	int const taken = atomic_load_explicit(&trisTaken, memory_order_relaxed);
+	int const used = taken < TRI_BUFFER ? taken : TRI_BUFFER - 1;
 	for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 		int const ti = w.triIndex[pri], count = w.triIndex[pri + 1] - ti;
 		if (count > 0) {
@@ -3429,7 +3652,7 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 			}
 			// (a triangle wholly above or below the band draws nothing in it)
 			for (int t = 0; t < count; t++) {
-				const struct Tri* const tri = &tris[ti + t];
+				const struct Tri* const tri = &tris[order[ti + t]];
 				if (tri->top < rows->bottom && tri->bottom > rows->top) {
 					if (waits(tri)) {
 						depthTri(tri, rows);
@@ -3440,21 +3663,21 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 			}
 			// (the triangles with a pixel left)
 			uint64_t left[(TRI_BUFFER / 64) + 1];
-			memset(left, 0, sizeof(uint64_t) * ((size_t) (count >> 6) + 1));
+			memset(left, 0, sizeof(uint64_t) * ((size_t) (used >> 6) + 1));
 			for (int32_t y = rows->top; y < rows->bottom; y++) {
 				uint32_t last = 0;
 				for (int k = 0; k < FB_W; k++) {
 					uint32_t const id = nearest[y * FB_W + k];
 					if (id != last && id) {
-						uint32_t const t = id - 1 - (uint32_t) ti;
+						uint32_t const t = id - 1;
 						left[t >> 6] |= 1ull << (t & 63);
 					}
 					last = id;
 				}
 			}
-			for (int i = 0; i <= count >> 6; i++) {
+			for (int i = 0; i <= used >> 6; i++) {
 				for (uint64_t bits = left[i]; bits; bits &= bits - 1) {
-					drawTri(r->fb, &tris[ti + (i * 64) + __builtin_ctzll(bits)], rows);
+					drawTri(r->fb, &tris[(i * 64) + __builtin_ctzll(bits)], rows);
 				}
 			}
 		}
@@ -3474,8 +3697,9 @@ static void drawBands(void) {
 			drawRows(drawn, &(struct Rows) {band * (FB_H / BANDS), (band + 1) * (FB_H / BANDS)});
 		}
 		pthread_mutex_lock(&bandLock);
-		++bandsDone;
-		pthread_cond_broadcast(&bandCond);
+		if (++bandsDone == BANDS) {
+			pthread_cond_broadcast(&bandCond);
+		}
 		pthread_mutex_unlock(&bandLock);
 	}
 }
