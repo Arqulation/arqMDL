@@ -7,7 +7,7 @@
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
 //          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-picturelog file] [-state file]
 //          [-from file]
-//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] set.zip
+//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] [-speed] [-fastcores] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -27,6 +27,8 @@
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't); with
 // -gpu, so must the GPU's first picture from the state and its last.
 // -picturelog writes each frame's picture's CRC to a file, a line a frame (with -gpu, the GPU's picture's).
+// -speed prints how many frames a second it ran, and in the slowest 60 frames in a row, less the first 20.
+// -fastcores keeps the threads off a CPU's slow cores, as the core does (mdlThreadFastCores).
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
 // field after its field is drawn; -frameline sets where a frame ends without the thread (lines past the
 // draw: 0 by default), or with it. -soundthread makes the sound chips' samples on a thread of their own,
@@ -49,6 +51,7 @@
 #include "model3real3d.h"
 #include "model1video.h"
 #include "driveboard.h"
+#include "mdlthread.h"
 
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES  // mdlrun has its own crc32
 #include "miniz.h"
@@ -57,6 +60,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static uint32_t crc32(uint32_t crc, const void* data, size_t size);
 
@@ -202,10 +206,16 @@ static void writeWavHeader(FILE* f, uint32_t bytes) {
 	fwrite(h, 1, sizeof(h), f);
 }
 
+static double seconds(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double) t.tv_sec + ((double) t.tv_nsec / 1e9);
+}
+
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-from file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] set.zip\n";
+		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] [-speed] [-fastcores] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -221,7 +231,7 @@ int main(int argc, char** argv) {
 	const char* savePath = NULL;
 	const char* statePath = NULL;
 	const char* fromPath = NULL;
-	bool quiet = false, drawThread = false, soundThread = false, pictures = false;
+	bool quiet = false, drawThread = false, soundThread = false, pictures = false, speed = false, fastCores = false;
 	long frameLines = -1;
 	enum MdlMode mode = MDL_EXACT;
 	for (int i = 1; i < argc; i++) {
@@ -253,6 +263,10 @@ int main(int argc, char** argv) {
 			stateFrame = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
 			quiet = true;
+		} else if (!strcmp(argv[i], "-fastcores")) {
+			fastCores = true;
+		} else if (!strcmp(argv[i], "-speed")) {
+			speed = true;
 		} else if (!strcmp(argv[i], "-drawthread")) {
 			drawThread = true;
 		} else if (!strcmp(argv[i], "-soundthread")) {
@@ -424,6 +438,9 @@ int main(int argc, char** argv) {
 		}
 		free(from);
 	}
+	if (fastCores) {
+		mdlThreadFastCores(true);
+	}
 	if ((drawThread || frameLines >= 0) && model2Active) {
 		model2SetDrawing(frameLines >= 0 ? (int) frameLines : drawThread ? M2_DRAW_LINES : 0, drawThread);
 	} else if (model3Active) {
@@ -437,7 +454,21 @@ int main(int argc, char** argv) {
 	uint8_t* state = NULL;
 	size_t stateSize = 0;
 	struct MdlPad padsAtState[MDL_PADS];
+	enum { SPEED_RUN = 60, SPEED_SKIP = 20 };
+	double starts[SPEED_RUN] = {0}, speedStart = 0, slowest = 0;
+	long slowestAt = 0;  // (-speed: the last frames' starts, in seconds)
 	for (long f = 0; f < frames; f++) {
+		if (speed) {
+			double const now = seconds();
+			if (f == SPEED_SKIP) {
+				speedStart = now;
+			}
+			if (f >= SPEED_SKIP + SPEED_RUN && now - starts[f % SPEED_RUN] > slowest) {
+				slowest = now - starts[f % SPEED_RUN];
+				slowestAt = f - SPEED_RUN;
+			}
+			starts[f % SPEED_RUN] = now;
+		}
 		if (f == stateFrame) {
 			stateSize = mdlStateSize();
 			if (!(state = malloc(stateSize))) {
@@ -573,6 +604,10 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "mdlrun: %s couldn't be written\n", shotPath);
 			return 1;
 		}
+	}
+	if (speed && slowest > 0) {
+		printf("speed: %.1f frames a second, %.1f in the slowest %d, from frame %ld\n",
+			(double) (frames - SPEED_SKIP) / (seconds() - speedStart), SPEED_RUN / slowest, SPEED_RUN, slowestAt);
 	}
 	model1Trace(NULL);
 	model2Trace(NULL);

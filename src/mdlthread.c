@@ -2,9 +2,14 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#define _GNU_SOURCE  // (sched_setaffinity)
 #include "mdlthread.h"
 
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#include <stdio.h>
+#endif
 #include <stdatomic.h>
 #include <stddef.h>
 #include <unistd.h>
@@ -100,3 +105,62 @@ void mdlThreadWait(int i) {
 bool mdlThreadIdle(int i) {
 	return !atomic_load_explicit(&threads[i].busy, memory_order_acquire);
 }
+
+#ifdef __linux__
+// A core's speed: its capacity as the kernel's scheduler has it, or without that its highest clock (0: not known)
+static long coreSpeed(int core) {
+	static const char* const files[] = {"cpu_capacity", "cpufreq/cpuinfo_max_freq"};
+	long speed = 0;
+	for (int i = 0; i < 2 && speed <= 0; i++) {
+		char path[96];
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", core, files[i]);
+		FILE* const f = fopen(path, "r");
+		if (f) {
+			if (fscanf(f, "%ld", &speed) != 1) {
+				speed = 0;
+			}
+			fclose(f);
+		}
+	}
+	return speed;
+}
+
+void mdlThreadFastCores(bool on) {
+	enum { CORES = 64, FEWEST = 4 };
+	static cpu_set_t before;
+	static bool placed;
+	if (on == placed) {
+		return;
+	}
+	if (!on) {
+		sched_setaffinity(0, sizeof(before), &before);
+		placed = false;
+		return;
+	}
+	if (sched_getaffinity(0, sizeof(before), &before)) {
+		return;
+	}
+	long speed[CORES] = {0}, top = 0;
+	for (int i = 0; i < CORES; i++) {
+		if (CPU_ISSET(i, &before)) {
+			speed[i] = coreSpeed(i);
+			top = speed[i] > top ? speed[i] : top;
+		}
+	}
+	// (slow: less than two thirds of the fastest)
+	cpu_set_t fast;
+	CPU_ZERO(&fast);
+	for (int i = 0; i < CORES; i++) {
+		if (speed[i] * 3 >= top * 2 && speed[i] > 0) {
+			CPU_SET(i, &fast);
+		}
+	}
+	if (CPU_COUNT(&fast) >= FEWEST && CPU_COUNT(&fast) < CPU_COUNT(&before)) {
+		placed = !sched_setaffinity(0, sizeof(fast), &fast);
+	}
+}
+#else
+void mdlThreadFastCores(bool on) {
+	(void) on;
+}
+#endif

@@ -27,4 +27,9 @@ void mdlThreadWait(int t);
 // Whether the job handed over is done, without waiting (then as mdlThreadWait).
 bool mdlThreadIdle(int t);
 
+// Keeps the calling thread, and those started from it after, off the slow cores of a CPU with fast and slow
+// ones, where four fast ones or more are left: a frame waits for each of its threads, so one on a slow core
+// holds up them all. Off: where it could run before.
+void mdlThreadFastCores(bool on);
+
 #endif

@@ -5,6 +5,7 @@
 // arqMDL as a libretro core: a set's zip (MAME's split sets, with the parent's zip beside a clone's).
 
 #include "mdl.h"
+#include "mdlthread.h"
 #include "files.h"
 #include "libretro.h"
 #include "options.h"
@@ -492,6 +493,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		return false;
 	}
 	loaded = true;
+	mdlThreadFastCores(true);
 	mdlThreads(true);
 	askRenderer();
 #ifdef ARQ_MDL_GPU
@@ -528,6 +530,7 @@ void retro_unload_game(void) {
 	loaded = false;
 	memset(mdlPads, 0, sizeof(mdlPads));
 	mdlUnload();
+	mdlThreadFastCores(false);
 #ifdef ARQ_MDL_GPU
 	sceneOn = scene3On = false;
 #endif
