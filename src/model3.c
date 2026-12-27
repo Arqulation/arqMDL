@@ -1988,11 +1988,7 @@ static void composeNow(void) {
 		model3Real3dField(scene);
 		return;
 	}
-	const uint32_t* const fb = m3.real3d.fb;
-	for (int i = 0; i < 496 * 384; i++) {
-		uint32_t const f = composeFront[i];
-		mdlVideo[i] = f != 0xff000000 ? f : model3Over(fb[i], composeBack[i]);
-	}
+	model3VideoMix(m3.real3d.fb, composeBack, composeFront, mdlVideo);
 }
 
 void model3SetDrawing(bool thread) {

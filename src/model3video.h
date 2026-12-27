@@ -69,5 +69,8 @@ void model3VideoPaletteAll(const struct M3Tilegen* t);
 // The layers alone, for a GPU renderer: those under the 3D into back (XRGB8888), those over it into front
 // (0xff000000 where none is drawn).
 void model3VideoLayers(const struct M3Tilegen* t, uint32_t* back, uint32_t* front);
+// Those two with the Real3D's frame buffer between them, into out: model3VideoDraw's picture.
+void model3VideoMix(const uint32_t* restrict fb3d, const uint32_t* restrict back, const uint32_t* restrict front,
+	uint32_t* restrict out);
 
 #endif

@@ -70,6 +70,8 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, uint3
 		// a tile's pixels at a time, or up to the end of the mask's 32-pixel span
 		unsigned const py = iy & 0x1ff, cy = py & 7;
 		const uint8_t* const map = t->tileRam + 0x2000 * layer + (py >> 3) * 128;
+		// the last entry found to be clear all through this row (most of a layer is one such)
+		uint32_t blank = ~0u;
 		for (int x = 0; x < W;) {
 			unsigned const px = iix & 0x1ff;
 			int n = 8 - (int) (px & 7);
@@ -81,6 +83,11 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, uint3
 			}
 			if (rowmask & (0x8000u >> (x >> 5))) {
 				uint32_t const e = le16(map + (((px >> 3) * 2) ^ 2));
+				if (e == blank) {
+					x += n;
+					iix += (unsigned) n;
+					continue;
+				}
 				unsigned cx = px & 7;
 				if (depth4) {
 					unsigned const tile = (((e << 1) & 0x7ffe) | ((e >> 15) & 1)) % CHARS4;
@@ -96,6 +103,8 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, uint3
 								for (int k = 0; k < 8; k++) {
 									dst[x + k] = c;
 								}
+							} else {
+								blank = e;
 							}
 						} else {
 							for (int k = 0; k < 8; k++) {
@@ -125,6 +134,8 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, uint3
 							for (int k = 0; k < 8; k++) {
 								dst[x + k] = c;
 							}
+						} else {
+							blank = e;
 						}
 					} else {
 						for (int k = 0; k < n; k++, cx++) {
@@ -138,6 +149,30 @@ static void drawLayer(const struct M3Tilegen* t, uint32_t* out, int layer, uint3
 			}
 			x += n;
 			iix += (unsigned) n;
+		}
+	}
+}
+
+void model3VideoMix(const uint32_t* restrict fb3d, const uint32_t* restrict back, const uint32_t* restrict front,
+		uint32_t* restrict out) {
+	enum { RUN = 16 };
+	_Static_assert(W % RUN == 0, "a row is whole runs");
+	for (int i = 0; i < W * H; i += RUN) {
+		// (most runs have nothing in front and the 3D solid all through)
+		uint32_t any = 0, cover = 0xffffffff;
+		for (int k = 0; k < RUN; k++) {
+			any |= front[i + k] ^ 0xff000000;
+			cover &= fb3d[i + k];
+		}
+		if (!any && cover >> 24 == 255) {
+			for (int k = 0; k < RUN; k++) {
+				out[i + k] = fb3d[i + k] & 0xffffff;
+			}
+			continue;
+		}
+		for (int k = 0; k < RUN; k++) {
+			uint32_t const f = front[i + k];
+			out[i + k] = f != 0xff000000 ? f : model3Over(fb3d[i + k], back[i + k]);
 		}
 	}
 }
