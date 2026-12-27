@@ -573,6 +573,7 @@ struct Tex {
 	uint32_t* level[MAX_LEVEL + 1];  // level 0 is the texture itself
 	uint8_t page, x, y, width, height, format, levels;  // levels: the last level's number
 	uint8_t decoded;  // the last level decoded (the rest only once a triangle reaches them: texturesFor)
+	bool solid;  // a texel of those levels is wholly solid
 	struct Tex* next;
 };
 
@@ -677,7 +678,9 @@ static void decodeLevels(const struct M3Real3D* r, struct Tex* t, int k) {
 		for (int ty = 0; ty < lh; ty++) {
 			const uint16_t* const row = sheet + (ay + ((by + ty) & my)) * 2048;
 			for (int tx = 0; tx < lw; tx++) {
-				*at++ = texel(row[ax + ((bx + tx) & mx)], t->format);
+				uint32_t const c = texel(row[ax + ((bx + tx) & mx)], t->format);
+				t->solid |= c >= 0xff000000;
+				*at++ = c;
 			}
 		}
 		t->decoded = (uint8_t) l;
@@ -710,13 +713,15 @@ static const struct Tex* getTexture(const struct M3Real3D* r, int page, int x, i
 		return NULL;
 	}
 	*t = (struct Tex) {{data}, (uint8_t) page, (uint8_t) x, (uint8_t) y, (uint8_t) width, (uint8_t) height,
-		(uint8_t) format, (uint8_t) levels, 0, cache[page][y][x]};
+		(uint8_t) format, (uint8_t) levels, 0, false, cache[page][y][x]};
 	cache[page][y][x] = t;
 	const uint16_t* const sheet = r->texture[page];
 	for (int ty = 0; ty < ph; ty++) {
 		uint32_t const row = (uint32_t) ((y * 32 + ty) * 2048 + x * 32);
 		for (int tx = 0; tx < pw; tx++) {
-			data[ty * pw + tx] = texel(sheet[(row + (uint32_t) tx) & (SHEET - 1)], format);  // (wrapping as written)
+			uint32_t const c = texel(sheet[(row + (uint32_t) tx) & (SHEET - 1)], format);  // (wrapping as written)
+			t->solid |= c >= 0xff000000;
+			data[ty * pw + tx] = c;
 		}
 	}
 	decodeLevels(r, t, k);
@@ -2395,7 +2400,7 @@ static inline void spanTex(uint32_t* fb, int y, int x0, int x1, const float* s, 
 	}
 }
 
-// A solid textured span's own pixels (those spanDepth left it), or a cut-out one's in front of what's drawn
+// A solid textured span's own pixels (those spanDepth left it), or a cut-out or translucent one's in front of what's drawn
 // (a span's pixels are apart, so none hides another), worked out in three passes over up to BATCH of them: which they are, with their interpolated values; then, four at a time, all that comes of
 // those alone (Work); then their texels and colours. Pixel by pixel each is one long chain, from a
 // division to the frame buffer, of which a processor has room for little more than one at once.
@@ -2528,6 +2533,11 @@ static inline void spanBatch(uint32_t* fb, int y, int x0, int x1, const float* s
 	uint32_t const param = td->param;
 	uint16_t const id = td->id;
 	bool const fogged = td->fog;
+	bool const cut = kind == TEX_CONTOUR || kind == TEX_ALPHA;  // (its depth goes in here, by its texels)
+	bool const texelAlpha = (param & (TP_TEX_ALPHA | TP_ALPHA_TEST)) != 0;
+	// (a translucent polygon's pixels off its half of the checkerboard are drawn only where solid: not worked
+	// out where none can be, the polygon being translucent itself or its texture without a solid texel)
+	bool const every = kind != TEX_ALPHA || (td->transparency >= 32 && (!texelAlpha || t->solid));
 	int const decoded = t->decoded;
 	Pixel const color = pixelOf(td->color), fog = pixelOf(td->fogRB | td->fogG);
 	float z = s[0], ooz = s[1], uoz = s[2], voz = s[3], in = s[4];
@@ -2541,9 +2551,9 @@ static inline void spanBatch(uint32_t* fb, int y, int x0, int x1, const float* s
 			b.voz[n] = voz;
 			b.in[n] = in;
 			b.x[n] = (uint16_t) x;
-			if (kind == TEX_CONTOUR) {
+			if (cut) {
 				b.z[n] = z;
-				n += z <= zrow[x];
+				n += (z <= zrow[x]) & (every | (((x + y + 1) & 1) == td->half));
 				z += d[0];
 			} else {
 				n += who[x] == id;
@@ -2569,9 +2579,17 @@ static inline void spanBatch(uint32_t* fb, int y, int x0, int x1, const float* s
 			if (b.blend[i] > 0) {
 				c = pixelMix(c, texPixel(t, b.level[i] + 1, b.u[i], b.v[i], umask, vmask, param), (uint32_t) b.blend[i]);
 			}
-			if (kind == TEX_CONTOUR) {
-				if (pixelAlpha(c) < 32) {
-					continue;  // (spanTex's, before the colour)
+			uint32_t fa = 0xff;
+			if (cut) {
+				if (kind == TEX_CONTOUR) {
+					if (pixelAlpha(c) < 32) {
+						continue;  // (spanTex's, before the colour)
+					}
+				} else {
+					fa = ((texelAlpha ? pixelAlpha(c) : 0xff) * (uint32_t) td->transparency) >> 5;
+					if (!onHalf(fa, td, b.x[i], y)) {
+						continue;
+					}
 				}
 				zrow[b.x[i]] = b.z[i];
 				who[b.x[i]] = 0;
@@ -2579,16 +2597,16 @@ static inline void spanBatch(uint32_t* fb, int y, int x0, int x1, const float* s
 					ids[b.x[i]] = id;
 				}
 			}
-			if (kind != TEX_PLAIN) {
+			if (kind == TEX_ALPHA ? (param & TP_COLOR_MOD) != 0 : kind != TEX_PLAIN) {
 				c = pixelScaleBy(c, color);
 			}
 			c = pixelScaleImm(c, b.light[i]);
 			if (fogged) {
 				c = pixelMix(c, fog, b.fog[i]);
 			}
-			row[b.x[i]] = 0xff000000 | pixelPack(c);
+			row[b.x[i]] = (pixelPack(c) & 0xffffff) | fa << 24;
 		}
-		if (ids && kind != TEX_CONTOUR) {
+		if (ids && !cut) {
 			for (i = 0; i < n; i++) {
 				ids[b.x[i]] = id;
 			}
@@ -2627,7 +2645,11 @@ static void spanTexContour(uint32_t* fb, int y, int x0, int x1, const float* s, 
 
 static void spanTexAlpha(uint32_t* fb, int y, int x0, int x1, const float* s, const float* d, const struct TriData* td) {
 	mixes(y, x0, x1);
-	spanTex(fb, y, x0, x1, s, d, td, TEX_ALPHA);
+	if (batches(td)) {
+		spanBatch(fb, y, x0, x1, s, d, td, TEX_ALPHA);
+	} else {
+		spanTex(fb, y, x0, x1, s, d, td, TEX_ALPHA);
+	}
 }
 
 // The triangles' textures decoded (and the triangles counted), before any is drawn, so that bands on
