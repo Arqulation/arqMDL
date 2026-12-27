@@ -147,11 +147,11 @@ void mdlThreadFastCores(bool on) {
 			top = speed[i] > top ? speed[i] : top;
 		}
 	}
-	// (slow: less than two thirds of the fastest)
+	// (slow: less than half the fastest)
 	cpu_set_t fast;
 	CPU_ZERO(&fast);
 	for (int i = 0; i < CORES; i++) {
-		if (speed[i] * 3 >= top * 2 && speed[i] > 0) {
+		if (speed[i] * 2 >= top && speed[i] > 0) {
 			CPU_SET(i, &fast);
 		}
 	}
