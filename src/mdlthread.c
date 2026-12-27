@@ -26,8 +26,8 @@ static struct MdlThread {
 	atomic_bool busy;
 	bool stopping, started;
 } threads[MDL_THREADS] = {
-	{.mutex = PTHREAD_MUTEX_INITIALIZER, .handed = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER},
-	{.mutex = PTHREAD_MUTEX_INITIALIZER, .handed = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER},
+	[0 ... MDL_THREADS - 1] =
+		{.mutex = PTHREAD_MUTEX_INITIALIZER, .handed = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER},
 };
 
 static void* threadMain(void* argument) {

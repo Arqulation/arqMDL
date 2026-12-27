@@ -2898,10 +2898,11 @@ void model3Real3dField(struct Model3Scene* s) {
 static void traverse(struct M3Real3D* r);
 static void drawRows(struct M3Real3D* r, const struct Rows* rows);
 static void drawBands(void);
-// With the drawing thread and four cores or more, the rows are drawn in bands on it, on one more
-// (MDL_THREAD_DRAW2) and by the board when it waits for the drawing. rowsOpen: the bands can be taken;
+// With the drawing thread and four cores or more, the rows are drawn in bands on it, on two more
+// (MDL_THREAD_DRAW2 and 3: the sound's leaves most of its core free) and by the board when it waits for the
+// drawing. rowsOpen: the bands can be taken;
 // drawEnded: the drawing thread's job is over (both under bandLock, with bandCond).
-static bool twoBands;
+static bool twoBands, threeBands;
 enum { BANDS = 24 };   // (FB_H / BANDS rows each: small enough that none waits long for a slow core's last)
 static atomic_int bandNext;
 static pthread_mutex_t bandLock = PTHREAD_MUTEX_INITIALIZER;
@@ -2978,6 +2979,10 @@ bool model3Real3dThread(bool on) {
 	twoBands = threaded && sysconf(_SC_NPROCESSORS_ONLN) >= 4 && mdlThreadStart(MDL_THREAD_DRAW2);
 	if (!twoBands) {
 		mdlThreadStop(MDL_THREAD_DRAW2);
+	}
+	threeBands = twoBands && mdlThreadStart(MDL_THREAD_DRAW3);
+	if (!threeBands) {
+		mdlThreadStop(MDL_THREAD_DRAW3);
 	}
 	dirty[0] = dirty[1] = dirty[2] = ~0ull;
 	drawnAsIs = false;
@@ -3378,8 +3383,14 @@ static void traverse(struct M3Real3D* r) {
 		pthread_cond_broadcast(&bandCond);
 		pthread_mutex_unlock(&bandLock);
 		mdlThreadRun(MDL_THREAD_DRAW2, drawBands);
+		if (threeBands) {
+			mdlThreadRun(MDL_THREAD_DRAW3, drawBands);
+		}
 		drawBands();
 		mdlThreadWait(MDL_THREAD_DRAW2);
+		if (threeBands) {
+			mdlThreadWait(MDL_THREAD_DRAW3);
+		}
 		pthread_mutex_lock(&bandLock);
 		while (bandsDone < BANDS) {
 			pthread_cond_wait(&bandCond, &bandLock);
