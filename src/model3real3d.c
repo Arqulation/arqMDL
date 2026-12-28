@@ -3067,8 +3067,8 @@ static void drawBands(void);
 // bandLock, with bandCond).
 static bool twoBands, threeBands;
 enum { BANDS = 24 };   // (FB_H / BANDS rows each: small enough that none waits long for a slow core's last)
-static atomic_int bandNext;
-static int bandsDone;
+static atomic_int bandNext, mixNext;
+static int bandsDone, mixedDone;
 static bool rowsOpen, drawEnded;
 static struct M3Real3D* drawn;   // the Real3D the bands draw
 
@@ -3347,10 +3347,11 @@ static inline uint32_t overSolid(uint32_t f, uint32_t b) {
 }
 
 // In place: up is the row above as it was drawn, and what it returns is this one's
-static const uint32_t* mixRow(uint32_t* fb, int y, const uint32_t* up, const int* rect, uint32_t fill) {
-	static uint32_t saved[2][FB_W];
+// up and down are the rows above and below as they were drawn; the row as it was is given back, in place where
+// nothing is mixed in it, or else copied to saved (two rows, taken in turn).
+static const uint32_t* mixRow(uint32_t* fb, int y, const uint32_t* up, const uint32_t* down, uint32_t (*saved)[FB_W],
+		const int* rect, uint32_t fill) {
 	uint32_t* const to = fb + y * FB_W;
-	const uint32_t* const down = to + FB_W;
 	// (the part with a translucent pixel on it or beside it)
 	int first = mixed[y].first - 1, last = mixed[y].last + 1;
 	for (int ny = y > 0 ? y - 1 : 1; ny < FB_H && ny <= y + 1; ny += 2) {
@@ -3529,6 +3530,28 @@ static void smoothRow(uint32_t* fb, int y, const uint32_t* up, const uint32_t* r
 #undef CLEAR
 }
 
+// What the rows are mixed with: the fog layer and its rectangle; and, in bands, the rows on either side of each
+// band's top as they were drawn, as the bands beside each other mix theirs at the same time
+static struct {
+	int rect[4];
+	uint32_t fill;
+	bool shared;
+	uint32_t beside[BANDS][2][FB_W];
+} mixing;
+
+// Rows top to before bottom mixed, with the row above and the row at bottom as they were drawn
+static void mixRows(uint32_t* fb, int top, int bottom, const uint32_t* up, const uint32_t* below) {
+	uint32_t saved[2][FB_W];
+	for (int y = top; y < bottom; y++) {
+		const uint32_t* const down = y + 1 < bottom ? fb + (y + 1) * FB_W : below;
+		const uint32_t* const row = mixRow(fb, y, up, down, saved, mixing.rect, mixing.fill);
+		if (smoothing) {
+			smoothRow(fb, y, up, row, mixing.rect, mixing.fill);
+		}
+		up = row;
+	}
+}
+
 // The display list walked and drawn: into the frame buffer, or into the scene for the GPU
 static void traverse(struct M3Real3D* r) {
 	if (!scene) {
@@ -3589,8 +3612,10 @@ static void traverse(struct M3Real3D* r) {
 		}
 		return;
 	}
-	int rect[4] = {0, 0, 0, 0};
-	uint32_t const layer = fillFor(rect);
+	int* const rect = mixing.rect;
+	memset(rect, 0, sizeof(mixing.rect));
+	uint32_t const layer = mixing.fill = fillFor(rect);
+	bool const shared = twoBands && !smoothing;  // (the mixing in bands too)
 	if (scene) {
 		next.smoothing = smoothing;
 		next.fill = layer;
@@ -3606,14 +3631,15 @@ static void traverse(struct M3Real3D* r) {
 	if (twoBands) {
 		atomic_store(&bandNext, 0);
 		pthread_mutex_lock(&bandLock);
-		bandsDone = 0;
+		bandsDone = mixedDone = 0;
+		mixing.shared = shared;
 		rowsOpen = true;
 		pthread_cond_broadcast(&bandCond);
 		pthread_mutex_unlock(&bandLock);
 		drawBands();
 		endHelp();
 		pthread_mutex_lock(&bandLock);
-		while (bandsDone < BANDS) {
+		while ((shared ? mixedDone : bandsDone) < BANDS) {
 			pthread_cond_wait(&bandCond, &bandLock);
 		}
 		rowsOpen = false;
@@ -3624,13 +3650,8 @@ static void traverse(struct M3Real3D* r) {
 	if (dropped()) {
 		return;
 	}
-	const uint32_t* up = NULL;
-	for (int y = 0; y < FB_H; y++) {
-		const uint32_t* const row = mixRow(r->fb, y, up, rect, layer);
-		if (smoothing) {
-			smoothRow(r->fb, y, up, row, rect, layer);
-		}
-		up = row;
+	if (!shared) {
+		mixRows(r->fb, 0, FB_H, NULL, NULL);
 	}
 }
 
@@ -3688,16 +3709,44 @@ static void drawRows(struct M3Real3D* r, const struct Rows* rows) {
 // the second one and a board waiting for the drawing (model3Real3dWait) comes for the next. Each row is
 // drawn alone (its own z buffer row), so the frame buffer is the same whoever draws which.
 static void drawBands(void) {
+	enum { ROWS = FB_H / BANDS };
 	for (;;) {
 		int const band = atomic_fetch_add(&bandNext, 1);
 		if (band >= BANDS) {
-			return;
+			break;
 		}
 		if (!dropped()) {
-			drawRows(drawn, &(struct Rows) {band * (FB_H / BANDS), (band + 1) * (FB_H / BANDS)});
+			drawRows(drawn, &(struct Rows) {band * ROWS, (band + 1) * ROWS});
 		}
 		pthread_mutex_lock(&bandLock);
 		if (++bandsDone == BANDS) {
+			if (mixing.shared) {
+				for (int i = 1; i < BANDS; i++) {
+					memcpy(mixing.beside[i], drawn->fb + (i * ROWS - 1) * FB_W, sizeof(mixing.beside[i]));
+				}
+				atomic_store(&mixNext, 0);
+			}
+			pthread_cond_broadcast(&bandCond);
+		}
+		pthread_mutex_unlock(&bandLock);
+	}
+	pthread_mutex_lock(&bandLock);
+	bool const shared = mixing.shared;
+	while (shared && bandsDone < BANDS) {
+		pthread_cond_wait(&bandCond, &bandLock);
+	}
+	pthread_mutex_unlock(&bandLock);
+	while (shared) {
+		int const band = atomic_fetch_add(&mixNext, 1);
+		if (band >= BANDS) {
+			break;
+		}
+		if (!dropped()) {
+			mixRows(drawn->fb, band * ROWS, (band + 1) * ROWS, band ? mixing.beside[band][0] : NULL,
+				band + 1 < BANDS ? mixing.beside[band + 1][1] : NULL);
+		}
+		pthread_mutex_lock(&bandLock);
+		if (++mixedDone == BANDS) {
 			pthread_cond_broadcast(&bandCond);
 		}
 		pthread_mutex_unlock(&bandLock);
