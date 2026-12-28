@@ -219,6 +219,7 @@ if(ARQ_MDL_GPU)
 	arqulators_spirv(arq_mdl_gpu src/gpu/shaders/m2poly.vert src/gpu/shaders/m2poly.frag src/gpu/shaders/m2layer.vert
 		src/gpu/shaders/m2layer.frag src/gpu/shaders/m3poly.vert src/gpu/shaders/m3poly.frag
 		src/gpu/shaders/m3mix.frag)
+	arqulators_spirv(arq_mdl_gpu src/gpu/shaders/m3poly.vert src/gpu/shaders/m3poly.frag PREFIX early_ DEFINES EARLY_DEPTH)
 	set(ARQ_MDL_LINKER_LANGUAGE CXX)
 endif()
 

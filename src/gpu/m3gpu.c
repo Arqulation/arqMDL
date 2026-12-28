@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "early_m3poly.frag.h"
+#include "early_m3poly.vert.h"
 #include "m2layer.frag.h"
 #include "m2layer.vert.h"
 #include "m3mix.frag.h"
@@ -24,6 +26,9 @@ struct M3Gpu {
 	GfxDevice* device;
 	int scale;
 	GfxProgram* poly;
+	// The same with the depth from the corners, for Balanced and Fast. NULL on GL, whose depths start at -1:
+	// next to that there is no telling these small ones apart.
+	GfxProgram* polyEarly;
 	GfxProgram* mix;
 	GfxProgram* layer;
 	GfxTexture* sheets;  // the texture RAM, 16-bit texels, sheet 1 below sheet 0
@@ -52,6 +57,9 @@ void m3gpuDestroy(struct M3Gpu* G) {
 	if (G->poly) {
 		gfxDestroyProgram(D, G->poly);
 	}
+	if (G->polyEarly) {
+		gfxDestroyProgram(D, G->polyEarly);
+	}
 	if (G->mix) {
 		gfxDestroyProgram(D, G->mix);
 	}
@@ -76,6 +84,11 @@ struct M3Gpu* m3gpuCreate(GfxDevice* device, int scale, char* error, size_t erro
 	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
 	G->poly = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m3poly_vert), .fragment = GFX_CODE(m3poly_frag),
 		.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 4 * sizeof(float), .name = "arqMDL Real3D" });
+	bool const early = !gfxCaps(device)->gl;
+	if (early) {
+		G->polyEarly = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(early_m3poly_vert), .fragment = GFX_CODE(early_m3poly_frag),
+			.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 4 * sizeof(float), .name = "arqMDL Real3D early depth" });
+	}
 	G->mix = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m2layer_vert), .fragment = GFX_CODE(m3mix_frag),
 		.bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE }, .constantBytes = 12 * sizeof(float), .name = "arqMDL Real3D mix" });
 	G->layer = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m2layer_vert), .fragment = GFX_CODE(m2layer_frag),
@@ -88,7 +101,7 @@ struct M3Gpu* m3gpuCreate(GfxDevice* device, int scale, char* error, size_t erro
 	G->drawn = makeTexture(G, w, h, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 	G->edges = makeTexture(G, w, h, GFX_FORMAT_R8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 	G->depth = makeTexture(G, w, h, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
-	if (!G->poly || !G->layer || !G->sheets || !G->back || !G->front || !G->polys || !G->drawn || !G->edges || !G->mix || !G->depth) {
+	if (!G->poly || (early && !G->polyEarly) || !G->layer || !G->sheets || !G->back || !G->front || !G->polys || !G->drawn || !G->edges || !G->mix || !G->depth) {
 		snprintf(error, errorSize, "%s", gfxError(device));
 		m3gpuDestroy(G);
 		return NULL;
@@ -149,7 +162,7 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 				continue;
 			}
 			gfxClearRect(D, -1, 0, 0, w, h, (float[4]) { 1, 0, 0, 0 });
-			gfxUse(D, G->poly, &state);
+			gfxUse(D, G->polyEarly && !S->exact ? G->polyEarly : G->poly, &state);
 			gfxConstants(D, k, sizeof(k));
 			gfxBindTexture(D, 0, G->sheets, (struct GfxSampler) { 0 });
 			gfxBindVertices(D, corners);

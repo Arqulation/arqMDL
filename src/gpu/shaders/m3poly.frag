@@ -337,9 +337,11 @@ float edgeCode() {
 
 void main() {
 	edge = vec4(edgeCode(), 0.0, 0.0, 1.0);
+#ifndef EARLY_DEPTH  // (m3poly.vert's)
 	// w times 2^-34: exact, so every w keeps its order, and below the cleared 1.0 as MAME's are below its
 	// cleared 1e10
 	gl_FragDepth = vP.x * exp2(-34.0);
+#endif
 	uint kind = vA.y & 255u;
 	int in8 = toInt(vIn);
 	uvec4 color = uvec4(0u, (vA.z >> 16) & 255u, (vA.z >> 8) & 255u, vA.z & 255u);

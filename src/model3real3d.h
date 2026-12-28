@@ -43,6 +43,8 @@ void model3Real3dRedraw(struct M3Real3D* r, bool below);
 // Polygons' edges smoothed, as the Real3D does, from the next display list on: off until asked for, as it takes
 // a little time.
 void model3Real3dSmooth(bool on);
+// Exact (mdlMode): a scene for the GPU asks for each pixel's own depth.
+void model3Real3dExact(bool on);
 
 // Triangles drawn since power-on.
 extern uint64_t model3Real3dTriangles;
@@ -109,6 +111,7 @@ struct Model3Scene {
 	int fillX, fillY, fillW, fillH;
 	uint32_t fill;
 	bool smoothing;  // the polygons' edges are to be smoothed (model3Real3dSmooth)
+	bool exact;  // (model3Real3dExact)
 	uint16_t texture[2][2048 * 1024];
 	uint64_t textureDirty;
 };

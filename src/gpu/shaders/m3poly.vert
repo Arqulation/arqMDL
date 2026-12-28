@@ -31,7 +31,13 @@ layout(push_constant) uniform Constants {
 } c;
 
 void main() {
+#ifdef EARLY_DEPTH
+	// (m3poly.frag's depth, straight across the triangle, so that the GPU has it before the pixel's program
+	// runs and leaves out what is hidden. Where two triangles are almost as far, a pixel may take the other.)
+	gl_Position = vec4(aPos.xy * c.screen.xy - 1.0, aP.x * exp2(-34.0), 1.0);
+#else
 	gl_Position = vec4(aPos.xy * c.screen.xy - 1.0, 0.5, 1.0);
+#endif
 	vP = aP;
 	vIn = aIn.x;
 	vA = aA;

@@ -2165,6 +2165,15 @@ void model3Real3dSmooth(bool on) {
 	}
 }
 
+static bool exact = true;  // (a scene's)
+
+void model3Real3dExact(bool on) {
+	if (on != exact) {
+		model3Real3dWait();
+		exact = on;
+	}
+}
+
 static void sidesOf(struct Sides* to, const struct Tri* tri) {
 	to->steep = 0;
 	for (int i = 0; i < 3; i++) {
@@ -3043,6 +3052,7 @@ void model3Real3dField(struct Model3Scene* s) {
 		next.corners = corners, next.cornerSpace = space, next.cornerCount = 0;
 		memcpy(s->start, next.start, sizeof(s->start));
 		s->smoothing = next.smoothing;
+		s->exact = next.exact;
 		s->fill = next.fill;
 		s->fillX = next.fillX, s->fillY = next.fillY, s->fillW = next.fillW, s->fillH = next.fillH;
 		for (uint64_t bands = next.textureDirty; bands; bands &= bands - 1) {
@@ -3618,6 +3628,7 @@ static void traverse(struct M3Real3D* r) {
 	bool const shared = twoBands && !smoothing;  // (the mixing in bands too)
 	if (scene) {
 		next.smoothing = smoothing;
+		next.exact = exact;
 		next.fill = layer;
 		next.fillX = rect[0], next.fillY = rect[1], next.fillW = rect[2], next.fillH = rect[3];
 		if (sharing) {
