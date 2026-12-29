@@ -131,8 +131,9 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 		memcpy(to, S->corners, S->cornerCount * sizeof(struct Model3Corner));
 	}
 	int const w = WIDTH * G->scale, h = HEIGHT * G->scale;
+	GfxTexture* const edges = S->smoothing ? G->edges : NULL;  // (only the smoothing reads them)
 	gfxBeginPass(D, &(struct GfxPass) {
-		.colors = { { G->drawn, GFX_CLEAR, false, { 0, 0, 0, 0 } }, { G->edges, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
+		.colors = { { G->drawn, GFX_CLEAR, false, { 0, 0, 0, 0 } }, { edges, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
 		.depth = { G->depth, GFX_CLEAR, true, { 1, 0, 0, 0 } },
 		.area = { 0, 0, w, h },
 	});
@@ -184,7 +185,7 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 	gfxUse(D, G->mix, &(struct GfxState) { .topology = GFX_TRIANGLES });
 	gfxConstants(D, mix, sizeof(mix));
 	gfxBindTexture(D, 0, G->drawn, (struct GfxSampler) { 0 });
-	gfxBindTexture(D, 1, G->edges, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 1, edges ? edges : G->drawn, (struct GfxSampler) { 0 });
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 	return true;
