@@ -29,6 +29,7 @@ struct M3Gpu {
 	// The same with the depth from the corners, for Balanced and Fast. NULL on GL, whose depths start at -1:
 	// next to that there is no telling these small ones apart.
 	GfxProgram* polyEarly;
+	bool splitPasses;  // each priority in a pass of its own (drawTriangles)
 	GfxProgram* mix;
 	GfxProgram* layer;
 	GfxTexture* sheets;  // the texture RAM, 16-bit texels, sheet 1 below sheet 0
@@ -85,6 +86,10 @@ struct M3Gpu* m3gpuCreate(GfxDevice* device, int scale, char* error, size_t erro
 	G->poly = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m3poly_vert), .fragment = GFX_CODE(m3poly_frag),
 		.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 4 * sizeof(float), .name = "arqMDL Real3D" });
 	bool const early = !gfxCaps(device)->gl;
+	// An Adreno 650 now and then stopped for good with the depth cleared between draws of one pass, on Vulkan
+	// (Turnip, Mesa 26.2.4). Passes of their own cost it 4% at most, but an Adreno 613 a fifth of its speed.
+	char const* const name = gfxCaps(device)->renderer;
+	G->splitPasses = strstr(name, "Adreno (TM) 650") || strstr(name, "FD650");
 	if (early) {
 		G->polyEarly = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(early_m3poly_vert), .fragment = GFX_CODE(early_m3poly_frag),
 			.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 4 * sizeof(float), .name = "arqMDL Real3D early depth" });
@@ -132,11 +137,12 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 	}
 	int const w = WIDTH * G->scale, h = HEIGHT * G->scale;
 	GfxTexture* const edges = S->smoothing ? G->edges : NULL;  // (only the smoothing reads them)
-	gfxBeginPass(D, &(struct GfxPass) {
+	struct GfxPass pass = {
 		.colors = { { G->drawn, GFX_CLEAR, false, { 0, 0, 0, 0 } }, { edges, GFX_CLEAR, false, { 0, 0, 0, 0 } } },
 		.depth = { G->depth, GFX_CLEAR, true, { 1, 0, 0, 0 } },
 		.area = { 0, 0, w, h },
-	});
+	};
+	gfxBeginPass(D, &pass);
 	if (S->cornerCount) {
 		gfxViewport(D, 0, 0, (float) w, (float) h);
 		struct GfxState state = {
@@ -157,12 +163,22 @@ static bool drawTriangles(struct M3Gpu* G, struct Model3Scene* S) {
 			},
 		};
 		float const k[4] = { 2.0f / WIDTH, 2.0f / HEIGHT, (float) G->scale, 0 };
+		bool first = true;
 		for (int pri = 0; pri < MODEL3_PASSES; pri++) {
 			uint32_t const from = S->start[pri], to = S->start[pri + 1];
 			if (from == to) {
 				continue;
 			}
-			gfxClearRect(D, -1, 0, 0, w, h, (float[4]) { 1, 0, 0, 0 });
+			// Each priority starts with its depth clear.
+			if (!G->splitPasses) {
+				gfxClearRect(D, -1, 0, 0, w, h, (float[4]) { 1, 0, 0, 0 });
+			} else if (!first) {
+				gfxEndPass(D);
+				pass.colors[0].load = pass.colors[1].load = GFX_LOAD;
+				gfxBeginPass(D, &pass);
+				gfxViewport(D, 0, 0, (float) w, (float) h);
+			}
+			first = false;
 			gfxUse(D, G->polyEarly && !S->exact ? G->polyEarly : G->poly, &state);
 			gfxConstants(D, k, sizeof(k));
 			gfxBindTexture(D, 0, G->sheets, (struct GfxSampler) { 0 });
