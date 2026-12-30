@@ -409,7 +409,7 @@ has it.
 
 ## The 2A-CRX board
 
-- **Its sound.** The SCSP is Mednafen's (by way of arqSAT, in Arqulators), not MAME's: Jake chose it
+- **Its sound.** The SCSP is Mednafen's (by way of arqSAT, in Arqulators), not MAME's: the maintainer chose it
   over a port of MAME's. Its MIDI port times its own bytes, so the serial link's bits differ
   from MAME's device_serial_interface by up to a bit's time, and the samples are not MAME's. The 68000
   waits a clock on each access to the RAM and the SCSP, as MAME's map has it (its before_delay; the
