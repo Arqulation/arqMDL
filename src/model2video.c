@@ -107,7 +107,8 @@ struct Poly {
 };
 
 // The video's state, for save states: no pointers. The polygons a list makes are drawn in the same
-// vertical blank, so they are not kept.
+// vertical blank, so they are not kept, except in dest's place where only a GPU has their picture
+// (keepList).
 static struct {
 	// The geometrizer
 	uint32_t mode;  // bit 0: specular, bit 1: normals computed
@@ -157,25 +158,20 @@ static struct {
 	int16_t crtcX, crtcY, rendX, rendY;
 } d;
 static const struct Model2VideoRam* D;
+
+// Whether ready[] still holds the polygons of the last picture drawn (v.renderDone), and whether they
+// must be drawn again before that picture can be shown again: after a state's load, or another renderer's
+// start. Not state.
+static bool listKept, redraw;
 struct Model2VideoCounts model2VideoCounts;
 
 size_t model2VideoStateSize(void) {
 	return sizeof(v);
 }
 
-void model2VideoStateSave(void* data) {
-	memcpy(data, &v, sizeof(v));
-}
-
-void model2VideoStateLoad(const void* data) {
-	memcpy(&v, data, sizeof(v));
-	for (int i = 0; i < 0x10000; i++) {
-		sorted[i] = NO_POLY;
-	}
-}
-
 void model2VideoPower(void) {
 	memset(&v, 0, sizeof(v));
+	listKept = redraw = false;
 	v.rendX = 90;
 	v.rendY = -8;
 	for (int i = 0; i < 0x10000; i++) {
@@ -966,6 +962,7 @@ void model2VideoGeoParse(const struct Model2VideoRam* ram, uint32_t readStart) {
 	v.polygonZ = 1e10f;
 	v.curWindow = 0;
 	v.renderDone = false;
+	listKept = redraw = false;
 
 	struct Src in = {SRC_BUFFER, (readStart & 0x1ffff) / 4};
 	uint32_t ops = 0;
@@ -1448,8 +1445,9 @@ static void renderPolygon(const struct Ready* r, const struct Rows* rows, const 
 	}
 }
 
-// One polygon (MAME's model2_3d_render), projected already, made ready to draw.
-static void render3d(struct Poly* poly) {
+// One polygon (MAME's model2_3d_render), projected already, made ready to draw. fresh: its u and v are
+// still to be divided by z (once only: in place).
+static void render3d(struct Poly* poly, bool fresh) {
 	struct Ready* const r = &ready[readyCount++];
 	r->poly = poly;
 	r->renderer = (poly->texheader[0] >> 13) & 3;
@@ -1487,7 +1485,7 @@ static void render3d(struct Poly* poly) {
 		obj.utexminlod = (poly->texheader[0] >> 10) & 3;
 		obj.utexx = ((poly->texheader[2] >> 13) & 1) * 128u;
 		obj.utexy = ((poly->texheader[2] >> 14) & 3) * 128u;
-		for (int i = 0; i < poly->n; i++) {
+		for (int i = 0; fresh && i < poly->n; i++) {
 			struct Vtx* p = &poly->v[i];
 			p->PZ = 1.0f / (p->PZ + FLT_MIN);
 			p->PU = p->PU * p->PZ * (1.0f / 8.0f);
@@ -1545,7 +1543,15 @@ static struct Model2Scene* gpuScene;
 
 static int preparePolygons(void) {
 	if (v.renderDone) {
-		return POLYS_AGAIN;  // no new list: the last one's picture again
+		if (!redraw || !listKept) {
+			return POLYS_AGAIN;  // no new list: the last one's picture again
+		}
+		if (!gpuScene) {
+			memset(v.dest, 0, sizeof(v.dest));
+			memset(fill, 0, sizeof(fill));
+		}
+		redraw = false;
+		return POLYS_NEW;
 	}
 	if (v.polyCount == 0) {
 		return POLYS_NONE;
@@ -1560,12 +1566,114 @@ static int preparePolygons(void) {
 			for (int32_t k = sorted[z]; k != NO_POLY; k = polys[k].next) {
 				if (polys[k].window == window) {
 					project(&polys[k]);
-					render3d(&polys[k]);
+					render3d(&polys[k], true);
 				}
 			}
 		}
 	}
+	listKept = true;
 	return POLYS_NEW;
+}
+
+// ---- Save states
+
+// The last picture's polygons as they were drawn, first to last, in a state's v.dest: LIST_MARK (no
+// pixel of dest's has it), how many, then each one's PolyHead and corners.
+enum { LIST_MARK = 0x4c594c50 };
+struct PolyHead {
+	int32_t texlod;
+	uint16_t texheader[4];
+	int16_t viewport[4];
+	uint8_t n, luma;
+	uint16_t zero;
+};
+
+// Whether none of a polygon is in its window, by two pixels or more.
+static bool outside(const struct Ready* r) {
+	int left = 0, right = 0, above = 0, below = 0;
+	int const n = r->poly->n;
+	for (int i = 0; i < n; i++) {
+		const struct Vtx* const p = &r->poly->v[i];
+		left += p->x < (float) (r->vp.minX - 2);
+		right += p->x > (float) (r->vp.maxX + 2);
+		above += p->y < (float) (r->vp.minY - 2);
+		below += p->y > (float) (r->vp.maxY + 2);
+	}
+	return left == n || right == n || above == n || below == n;
+}
+
+static void keepList(uint8_t* dest) {
+	size_t at = 2 * sizeof(uint32_t);
+	uint32_t count = 0;
+	for (int i = 0; i < readyCount; i++) {
+		const struct Poly* const poly = ready[i].poly;
+		if (ready[i].renderer == 1 || poly->n < 3 || outside(&ready[i])) {
+			continue;  // (nothing drawn)
+		}
+		size_t const corners = poly->n * sizeof(struct Vtx);
+		if (at + sizeof(struct PolyHead) + corners > sizeof(v.dest)) {
+			break;  // (the last drawn, behind the others)
+		}
+		struct PolyHead head = {.texlod = poly->texlod, .n = poly->n, .luma = poly->luma};
+		memcpy(head.texheader, poly->texheader, sizeof(head.texheader));
+		memcpy(head.viewport, poly->viewport, sizeof(head.viewport));
+		memcpy(dest + at, &head, sizeof(head));
+		memcpy(dest + at + sizeof(head), poly->v, corners);
+		at += sizeof(head) + corners;
+		count++;
+	}
+	uint32_t const mark[2] = {LIST_MARK, count};
+	memcpy(dest, mark, sizeof(mark));
+}
+
+static void takeList(void) {
+	const uint8_t* const dest = (const uint8_t*) v.dest;
+	size_t at = 2 * sizeof(uint32_t);
+	readyCount = 0;
+	for (uint32_t i = 0; i < v.dest[1] && i < MAX_POLYGONS; i++) {
+		struct PolyHead head;
+		if (at + sizeof(head) > sizeof(v.dest)) {
+			break;
+		}
+		memcpy(&head, dest + at, sizeof(head));
+		at += sizeof(head);
+		size_t const corners = head.n * sizeof(struct Vtx);
+		if (head.n < 3 || head.n > 8 || at + corners > sizeof(v.dest)) {
+			break;
+		}
+		struct Poly* const poly = &polys[i];
+		memset(poly, 0, sizeof(*poly));
+		poly->n = head.n;
+		poly->luma = head.luma;
+		poly->texlod = head.texlod;
+		memcpy(poly->texheader, head.texheader, sizeof(head.texheader));
+		memcpy(poly->viewport, head.viewport, sizeof(head.viewport));
+		memcpy(poly->v, dest + at, corners);
+		at += corners;
+		render3d(poly, false);
+	}
+	memset(v.dest, 0, sizeof(v.dest));
+}
+
+void model2VideoStateSave(void* data) {
+	memcpy(data, &v, sizeof(v));
+	if (v.renderDone && listKept && (gpuScene || redraw)) {
+		keepList((uint8_t*) data + ((const uint8_t*) v.dest - (const uint8_t*) &v));
+	}
+}
+
+void model2VideoStateLoad(const void* data) {
+	memcpy(&v, data, sizeof(v));
+	for (int i = 0; i < 0x10000; i++) {
+		sorted[i] = NO_POLY;
+	}
+	redraw = v.renderDone;
+	listKept = v.renderDone && v.dest[0] == LIST_MARK;
+	if (listKept) {
+		d.rendX = v.rendX;
+		d.rendY = v.rendY;
+		takeList();
+	}
 }
 
 // The frame buffer, drawn straight (the render mode's test bit)
@@ -1642,6 +1750,7 @@ static void evenRows(void) {
 
 void model2VideoScene(struct Model2Scene* scene) {
 	gpuScene = scene;
+	redraw = v.renderDone;  // (the last picture is where it was drawn)
 }
 
 // The polygons made ready, as triangles for the GPU, with the shades of the colors they use.
@@ -1730,6 +1839,14 @@ static void drawScene(bool renderTest, uint64_t frame) {
 	if (s->polys == POLYS_NEW) {
 		sceneCorners(s);
 		v.renderDone = true;
+	} else if (s->polys == POLYS_AGAIN && !listKept) {
+		// Only the CPU's picture is here, from a state it made.
+		s->polys = POLYS_NONE;
+		for (int i = 0; i < WIDTH * HEIGHT; i++) {
+			if (v.dest[i]) {
+				s->back[i] = v.dest[i] & 0xffffff;
+			}
+		}
 	}
 	s->luma = D->luma;
 	s->texture[0] = D->texture[0];
