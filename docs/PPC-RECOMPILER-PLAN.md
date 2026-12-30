@@ -1,13 +1,13 @@
 # The PowerPC recompiler: a plan for review
 
-Roadmap step 6 for Model 3. This is a plan only, for Jake to review before any code is written. Per
+Roadmap step 6 for Model 3. This is a plan only, for the maintainer to review before any code is written. Per
 the house rule, the recompiler is laid out as arqGBA's (`JBA/src/cpu`): the same files, pieces and
 names where they fit. arqMDL's i960 recompiler (`src/cpu/i960`) already follows that layout and is
 the nearest example. Anything arqGBA lacks is listed as a question at the end, not built on my own.
 
 ## Status
 
-Jake answered the four questions below with their suggestions (blocks keyed by address with lookups
+The maintainer answered the four questions below with their suggestions (blocks keyed by address with lookups
 dropped on IBAT or MSR[IR] changes, FP arithmetic called out, `icbi` drops every block, x86-64 and
 AArch64 only), and asked for the recompiler to follow arqGBA's `src/cpu` wherever it can.
 
@@ -216,7 +216,7 @@ What follows from them:
   error handler's stack running down over everything. The table above predates the fix; the rest
   of the conclusions hold without these sets.
 
-## Questions for Jake (mechanisms arqGBA lacks)
+## Questions for the maintainer (mechanisms arqGBA lacks)
 
 1. **Address translation.** arqGBA has no MMU. The 603e translates through BATs and software-loaded
    TLBs. A generation number bumped on every BAT, segment register or TLB write would flush the
