@@ -120,89 +120,87 @@ vec4 filtered(uvec4 t, uint u, uint v) {
 	return floor((top * (256.0 - y) + bot * y) * (1.0 / 32768.0));
 }
 
-// The texture's level k at u and v, with its mirrored halves, as model3real3d.c's fetch and fetchLevel: level 0
-// is the sheet's texels in a line, wrapping as written; the others are in the sheet's mipmap areas, wrapping there.
-vec4 texLevel(uint k, uint u, uint v) {
-	u >>= k;
-	v >>= k;
-	uint pw = (32u << field(vA.x, TEX_WIDTH, 3u)) >> k, ph = (32u << field(vA.x, TEX_HEIGHT, 3u)) >> k;
-	uint umask = (((field(vA.x, MIRROR_U, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_WIDTH, 3u)) - 1u) >> k;
-	uint vmask = (((field(vA.x, MIRROR_V, 1u) != 0u ? 64u : 32u) << field(vA.x, TEX_HEIGHT, 3u)) - 1u) >> k;
-	uint u0 = (u >> 8) & umask, v0 = (v >> 8) & vmask;
-	u -= 128u;  // (a texel's middle is half a texel in)
-	v -= 128u;
-	uint u1 = (u >> 8) & umask, v1 = (v >> 8) & vmask;
-	uint u2 = (u1 + 1u) & umask, v2 = (v1 + 1u) & vmask;
-	if (u2 == 0u && field(vA.y, 17u, 1u) != 0u) {
-		u1 = u0 == 0u ? 0u : u1;  // (its last texel not blended with its first, at either end)
-		u2 = u1;
-	}
-	if (v2 == 0u && field(vA.y, 18u, 1u) != 0u) {
-		v1 = v0 == 0u ? 0u : v1;
-		v2 = v1;
-	}
-	// left and right, then above and below, in the level's area, which starts at corner
-	uvec4 at = uvec4(u1, u2, v1, v2), size = uvec4(pw, pw, ph, ph);
-	at = mix(at, 2u * size - 1u - at, greaterThanEqual(at, size));
-	at += uvec4(uvec2((field(vA.x, TEX_X, 6u) * 32u) >> k), uvec2((field(vA.x, TEX_Y, 5u) * 32u) >> k));
-	uvec2 most = uvec2(2047u, 1023u) >> k;
-	uvec2 corner = uvec2(2048u - (2048u >> k), 1024u - (1024u >> k) + field(vA.x, TEX_PAGE, 1u) * 1024u);
-	uvec4 t;
-	uvec2 next = k == 0u ? at.xy >> 11 : uvec2(0u);  // (past the sheet's side: on its next line)
-	ivec2 x = ivec2(corner.x + (at.xy & most.x));
-	t.x = texelFetch(sheets, ivec2(x.x, int(corner.y + ((at.z + next.x) & most.y))), 0).r;
-	t.y = texelFetch(sheets, ivec2(x.y, int(corner.y + ((at.z + next.y) & most.y))), 0).r;
-	t.z = texelFetch(sheets, ivec2(x.x, int(corner.y + ((at.w + next.x) & most.y))), 0).r;
-	t.w = texelFetch(sheets, ivec2(x.y, int(corner.y + ((at.w + next.y) & most.y))), 0).r;
-	return filtered(t, u, v);
-}
-
-// The texel with its detail texture, as model3real3d.c's texMicro
-uint microTexel(uint u, uint v) {
-	uint id = field(vA.y, 11u, 3u);
-	uint x = (id & 2u) * 64u + (u & 127u), y = (id & 1u) * 128u + (id & 4u) * 64u + (v & 127u);
-	return texelFetch(sheets, ivec2(int(x), int(y + (1u - field(vA.x, TEX_PAGE, 1u)) * 1024u)), 0).r;
-}
-
-vec4 micro(vec4 c, uint u, uint v) {
-	uint least = field(vA.y, 15u, 2u);
-	float f = (float(floatBitsToUint(vP.y)) * (1.0 / 4194304.0)) - vMicroK;
-	if (field(vA.y, 14u, 1u) == 0u || !(f > 0.0)) {
-		return c;
-	}
-	float k = floor(min(f * 128.0 / float(1u << least), 128.0));
-	uint s = 1u << least;  // (1, 2, 4 or 8 bits: 2, 4, 16 or 256 times)
-	u = (u << s) - 128u;
-	v = (v << s) - 128u;
-	uint u1 = u >> 8, v1 = v >> 8;
-	vec4 b = filtered(uvec4(microTexel(u1, v1), microTexel(u1 + 1u, v1), microTexel(u1, v1 + 1u), microTexel(u1 + 1u, v1 + 1u)),
-		u, v);
-	return floor((c * (256.0 - k) + b * k) * (1.0 / 256.0));
-}
-
-// The texel at the pixel, as model3real3d.c's texFetch: the texture itself up close, else from two levels
+// The texel at the pixel, as model3real3d.c's texFetch, fetch, fetchLevel and texMicro: the texture itself up close,
+// perhaps with its detail texture, else from one level or two. Level 0 is the sheet's texels in a line, wrapping as
+// written; the others are in the sheet's mipmap areas, wrapping there. Each is a turn of one loop, so that the program
+// has the reading and the blending once: written out for each case they made it several times as long, and slower.
 vec4 texFetch() {
 	readFormat();
 	float intz = 1.0 / vP.y;
 	uint u = toU32(vP.z * intz), v = toU32(vP.w * intz);
-	float lod = vLodK - (float(floatBitsToUint(vP.y)) * (1.0 / 4194304.0));
-	uint levels = min(field(vA.x, TEX_WIDTH, 3u), field(vA.x, TEX_HEIGHT, 3u)) + 4u;
+	uint wide = field(vA.x, TEX_WIDTH, 3u), high = field(vA.x, TEX_HEIGHT, 3u), page = field(vA.x, TEX_PAGE, 1u) * 1024u;
+	float near = float(floatBitsToUint(vP.y)) * (1.0 / 4194304.0), lod = vLodK - near;
+	uint levels = min(wide, high) + 4u, k = 0u, turns = 1u, least = field(vA.y, 15u, 2u);
+	float part = 0.0;  // (of the second turn's, in 256ths)
+	bool micro = false;
 	if (!(lod > 0.0)) {
-		return micro(texLevel(0u, u, v), u, v);
+		float f = near - vMicroK;
+		if (field(vA.y, 14u, 1u) != 0u && f > 0.0) {
+			micro = true;
+			turns = 2u;
+			part = floor(min(f * 128.0 / float(1u << least), 128.0));
+		}
+	} else if (lod >= float(levels)) {
+		k = levels;
+	} else {
+		k = uint(lod);
+		int g = int((lod - float(k)) * 512.0) - 128;  // (only the fraction's middle half blends, as there)
+		if (g >= 256) {
+			k++;
+		} else if (g > 0) {
+			turns = 2u;
+			part = float(g);
+		}
 	}
-	if (lod >= float(levels)) {
-		return texLevel(levels, u, v);
+	vec4 c = vec4(0.0);
+	for (uint turn = 0u; turn < turns; turn++) {
+		uint uk, vk;
+		ivec2 x;
+		ivec4 y;  // the upper two texels' rows, then the lower two's
+		if (micro && turn == 1u) {
+			uint s = 1u << least;  // (1, 2, 4 or 8 bits: 2, 4, 16 or 256 times)
+			uk = (u << s) - 128u;
+			vk = (v << s) - 128u;
+			uint id = field(vA.y, 11u, 3u);
+			x = ivec2((id & 2u) * 64u + ((uvec2(uk >> 8) + uvec2(0u, 1u)) & 127u));
+			y = ivec4((id & 1u) * 128u + (id & 4u) * 64u + ((uvec4(vk >> 8) + uvec4(0u, 0u, 1u, 1u)) & 127u) + 1024u - page);
+		} else {
+			uint l = k + turn;
+			uk = u >> l;
+			vk = v >> l;
+			uvec2 size = uvec2(32u << wide, 32u << high) >> l;
+			uvec2 mask = ((uvec2(32u << (wide + field(vA.x, MIRROR_U, 1u)), 32u << (high + field(vA.x, MIRROR_V, 1u)))) - 1u) >> l;
+			uvec2 first = (uvec2(uk, vk) >> 8) & mask;
+			uk -= 128u;  // (a texel's middle is half a texel in)
+			vk -= 128u;
+			uvec2 from = (uvec2(uk, vk) >> 8) & mask, to = (from + 1u) & mask;
+			if (to.x == 0u && field(vA.y, 17u, 1u) != 0u) {
+				from.x = first.x == 0u ? 0u : from.x;  // (its last texel not blended with its first, at either end)
+				to.x = from.x;
+			}
+			if (to.y == 0u && field(vA.y, 18u, 1u) != 0u) {
+				from.y = first.y == 0u ? 0u : from.y;
+				to.y = from.y;
+			}
+			// left and right, then above and below, in the level's area, which starts at corner
+			uvec4 at = uvec4(from.x, to.x, from.y, to.y), sizes = size.xxyy;
+			at = mix(at, 2u * sizes - 1u - at, greaterThanEqual(at, sizes));
+			at += uvec4(uvec2((field(vA.x, TEX_X, 6u) * 32u) >> l), uvec2((field(vA.x, TEX_Y, 5u) * 32u) >> l));
+			uvec2 most = uvec2(2047u, 1023u) >> l;
+			uvec2 corner = uvec2(2048u - (2048u >> l), 1024u - (1024u >> l) + page);
+			uvec2 next = l == 0u ? at.xy >> 11 : uvec2(0u);  // (past the sheet's side: on its next line)
+			x = ivec2(corner.x + (at.xy & most.x));
+			y = ivec4(corner.y + ((at.zzww + next.xyxy) & most.y));
+		}
+		uvec4 t;
+		t.x = texelFetch(sheets, ivec2(x.x, y.x), 0).r;
+		t.y = texelFetch(sheets, ivec2(x.y, y.y), 0).r;
+		t.z = texelFetch(sheets, ivec2(x.x, y.z), 0).r;
+		t.w = texelFetch(sheets, ivec2(x.y, y.w), 0).r;
+		vec4 b = filtered(t, uk, vk);
+		c = turn == 0u ? b : floor((c * (256.0 - part) + b * part) * (1.0 / 256.0));
 	}
-	uint k = uint(lod);
-	int g = int((lod - float(k)) * 512.0) - 128;  // (only the fraction's middle half blends, as there)
-	if (g <= 0) {
-		return texLevel(k, u, v);
-	}
-	if (g >= 256) {
-		return texLevel(k + 1u, u, v);
-	}
-	float f = float(g);
-	return floor((texLevel(k, u, v) * (256.0 - f) + texLevel(k + 1u, u, v) * f) * (1.0 / 256.0));
+	return c;
 }
 
 // rgbaint_t's scale_imm_and_clamp (each channel times scale, over 256)
@@ -219,18 +217,6 @@ vec4 bytes(uint c) {
 	return vec4(0.0, vec3((uvec3(c) >> uvec3(16u, 8u, 0u)) & 255u));
 }
 
-// The triangle's fog at the pixel's w, as model3real3d.c's fogged: the start plus density times
-// w (the pixel's own, 1 over its 1/w), held to 0 to 1, times the polygon's fog intensity, of the fog
-// color in 256ths.
-vec4 fogged(vec4 c) {
-	if (!(vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0))) {
-		return c;
-	}
-	float f = clamp(vFog.x + ((1.0 / vP.y) * vFog.y), 0.0, 1.0);
-	float k = min(floor((f * vFog.z * 256.0) + 0.5), 256.0);
-	return floor((c * (256.0 - k) + bytes(vFogColor) * k) * (1.0 / 256.0));
-}
-
 // The highlight at the pixel, 0 to 255 (its shape in the kind's word, from bit 8), as model3real3d.c's
 float shineAt() {
 	uint shape = field(vA.y, 8u, 3u);
@@ -243,62 +229,52 @@ float shineAt() {
 		c *= c;
 		c *= c;
 		c *= c;
-		for (uint i = 1u; i < shape; i++) {
-			c *= c;
-		}
+		c = shape > 1u ? c * c : c;
+		c = shape > 2u ? c * c : c;
+		c = shape > 3u ? c * c : c;
 		k *= c;
 	}
 	return floor(clamp(k, 0.0, 255.0));
 }
 
-vec4 addShine(vec4 c) {
-	return vec4(c.x, min(c.yzw + shineAt(), vec3(255.0)));
-}
-
-vec4 out8(vec4 argb, float alpha) {
-	argb = fogged(argb);
-	return vec4(argb.yzw / 255.0, alpha);
-}
-
-// The pixel lit by in8 and fogged, with its viewport's spotlight as model3real3d.c's spotShaded
-vec4 shade(vec4 c, float in8, float alpha) {
-	if (vSpotBits.x == 0u) {
-		return out8(addShine(scaleImm(c, in8)), alpha);
-	}
-	float z = 1.0 / vP.y, d0 = z * uintBitsToFloat(vSpotBits.z);
-	vec2 e2 = (vAt - vSpot.xy) / vSpot.zw;
-	float e = max(1.0 - dot(e2, e2), 0.0);
-	bool on = d0 >= vSpotRange.x;
-	float lobe = 0.0;
-	if (on && vSpotRange.y > 0.0 && e > 0.0) {
-		float d = min(vSpotRange.x + vSpotRange.y - d0, 0.0);
-		float q = (d / (1.0 + vSpotRange.y)) - 1.0;
-		lobe = e / (q * q);
-	}
-	vec4 o;
+// The pixel lit by in8, with its highlight (shine), fogged, as model3real3d.c's fogged and, with its viewport's
+// spotlight, spotShaded. The fog is the start plus density times w (the pixel's own, 1 over its 1/w), held to 0 to 1,
+// times the polygon's fog intensity, of the fog color in 256ths.
+vec3 shade(vec4 c, float in8, float shine) {
+	float z = 1.0 / vP.y;
 	uint bits = vSpotBits.x;
-	if ((bits & 8u) != 0u && lobe > 0.0) {
-		// (as a, r, g, b: red is bit 2, green 1, blue 0)
-		vec3 light = vec3(in8) + vec3((bits & 4u) != 0u ? lobe * 255.0 : 0.0, (bits & 2u) != 0u ? lobe * 255.0 : 0.0,
-			(bits & 1u) != 0u ? lobe * 255.0 : 0.0);
-		vec3 l = floor(clamp(light, 0.0, 65535.0));
-		o = vec4(c.x, min(floor(c.yzw * l * (1.0 / 256.0)), vec3(255.0)));
-	} else {
-		o = scaleImm(c, in8);
+	vec3 fog = bytes(vFogColor).yzw;
+	vec3 light = vec3(in8);
+	bool lit = false;
+	if (bits != 0u) {
+		float d0 = z * uintBitsToFloat(vSpotBits.z);
+		vec2 e2 = (vAt - vSpot.xy) / vSpot.zw;
+		float e = max(1.0 - dot(e2, e2), 0.0);
+		bool on = d0 >= vSpotRange.x;
+		if (on && (bits & 8u) != 0u && vSpotRange.y > 0.0 && e > 0.0) {
+			float d = min(vSpotRange.x + vSpotRange.y - d0, 0.0);
+			float q = (d / (1.0 + vSpotRange.y)) - 1.0;
+			float lobe = e / (q * q);
+			if (lobe > 0.0) {
+				lit = true;
+				// (as r, g, b: red is bit 2, green 1, blue 0)
+				light += vec3((bits & 4u) != 0u ? lobe * 255.0 : 0.0, (bits & 2u) != 0u ? lobe * 255.0 : 0.0,
+					(bits & 1u) != 0u ? lobe * 255.0 : 0.0);
+				light = floor(clamp(light, 0.0, 65535.0));
+			}
+		}
+		if ((bits & 16u) != 0u && on) {
+			fog = floor(min(fog + e * bytes(vSpotBits.y).yzw + 0.5, vec3(255.0)));
+		}
 	}
-	o = addShine(o);
-	if (!(vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0))) {
-		return vec4(o.yzw / 255.0, alpha);
+	vec3 rgb = lit ? min(floor(c.yzw * light * (1.0 / 256.0)), vec3(255.0)) : scaleImm(c, in8).yzw;
+	rgb = min(rgb + shine, vec3(255.0));
+	if (vFog.z > 0.0 && (vFog.y != 0.0 || vFog.x > 0.0)) {
+		float f = clamp(vFog.x + (z * vFog.y), 0.0, 1.0);
+		float k = min(floor((f * vFog.z * 256.0) + 0.5), 256.0);
+		rgb = floor((rgb * (256.0 - k) + fog * k) * (1.0 / 256.0));
 	}
-	float f = clamp(vFog.x + (z * vFog.y), 0.0, 1.0);
-	float k = min(floor((f * vFog.z * 256.0) + 0.5), 256.0);
-	vec3 sf = bytes(vSpotBits.y).yzw;
-	vec3 fc = bytes(vFogColor).yzw;
-	if ((bits & 16u) != 0u && on) {
-		fc += e * sf;
-	}
-	vec3 fch = floor(min(fc + 0.5, vec3(255.0)));
-	return vec4(floor((o.yzw * (256.0 - k) + fch * k) * (1.0 / 256.0)) / 255.0, alpha);
+	return rgb / 255.0;
 }
 
 // A translucent polygon's alpha, 0 to 255, as model3real3d.c's onHalf
@@ -335,38 +311,29 @@ void main() {
 	// cleared 1e10
 	gl_FragDepth = vP.x * exp2(-34.0);
 #endif
-	uint kind = vA.y & 255u;
-	float in8 = trunc(vIn);
-	vec4 color = bytes(vA.z);
-	if (kind == SOLID) {
-		o = shade(color, in8, 1.0);
-		return;
-	}
+	uint kind = vA.y & 255u, alpha = 255u;
+	vec4 c = bytes(vA.z);
 	if (kind == SOLID_TRANS) {
-		uint t = vA.w;
-		uint trans = ((t << 3) | (t >> 2)) & 255u;
-		o = shade(color, in8, onHalf(trans == 255u ? 255u : max(trans, uint(shineAt()))));
-		return;
+		alpha = ((vA.w << 3) | (vA.w >> 2)) & 255u;
+	} else if (kind != SOLID) {
+		vec4 tx = texFetch();
+		if (kind == CONTOUR) {
+			if (tx.x < 32.0) {
+				discard;
+			}
+		} else if (kind == TEX_ALPHA) {
+			// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
+			alpha = ((field(vA.x, OWN_ALPHA, 1u) != 0u ? uint(tx.x) : 255u) * vA.w) >> 5;
+			if (alpha < 8u) {
+				discard;
+			}
+		}
+		c = kind == TEX || (kind == TEX_ALPHA && (vA.z & 0xffffffu) == 0xffffffu) ? tx : scaleBy(tx, c);
 	}
-	vec4 tx = texFetch();
-	if (kind == TEX) {
-		o = shade(tx, in8, 1.0);
-	} else if (kind == COLORMOD) {
-		o = shade(scaleBy(tx, color), in8, 1.0);
-	} else if (kind == CONTOUR) {
-		if (tx.x < 32.0) {
-			discard;
-		}
-		o = shade(scaleBy(tx, color), in8, 1.0);
-	} else {
-		// the texel's alpha times the polygon's transparency in 32nds, as model3real3d.c's
-		uint fa = ((field(vA.x, OWN_ALPHA, 1u) != 0u ? uint(tx.x) : 255u) * vA.w) >> 5;
-		if (fa < 8u) {
-			discard;
-		}
-		if (fa < 255u) {
-			fa = max(fa, uint(shineAt()));
-		}
-		o = shade((vA.z & 0xffffffu) != 0xffffffu ? scaleBy(tx, color) : tx, in8, onHalf(fa));
+	float shine = shineAt();
+	if (alpha < 255u) {
+		alpha = max(alpha, uint(shine));
 	}
+	float a = onHalf(alpha);
+	o = vec4(shade(c, trunc(vIn), shine), a);
 }
