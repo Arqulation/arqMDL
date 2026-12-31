@@ -26,8 +26,8 @@ struct M3Gpu {
 	GfxDevice* device;
 	int scale;
 	GfxProgram* poly;
-	// The same with the depth from the corners, for Balanced and Fast. NULL on GL, whose depths start at -1:
-	// next to that there is no telling these small ones apart.
+	// The same with the depth from the corners, for Balanced and Fast. NULL where depths start at -1 (OpenGL
+	// without clip control): next to that there is no telling these small ones apart.
 	GfxProgram* polyEarly;
 	bool splitPasses;  // each priority in a pass of its own (drawTriangles)
 	GfxProgram* mix;
@@ -85,7 +85,7 @@ struct M3Gpu* m3gpuCreate(GfxDevice* device, int scale, char* error, size_t erro
 	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
 	G->poly = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(m3poly_vert), .fragment = GFX_CODE(m3poly_frag),
 		.bindings = { GFX_BIND_TEXTURE }, .constantBytes = 4 * sizeof(float), .name = "arqMDL Real3D" });
-	bool const early = !gfxCaps(device)->gl;
+	bool const early = !gfxCaps(device)->gl || gfxCaps(device)->depthZeroToOne;
 	// An Adreno 650 now and then stopped for good with the depth cleared between draws of one pass, on Vulkan
 	// (Turnip, Mesa 26.2.4). Passes of their own cost it 4% at most, but an Adreno 613 a fifth of its speed.
 	char const* const name = gfxCaps(device)->renderer;
