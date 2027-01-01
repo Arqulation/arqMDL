@@ -240,7 +240,12 @@ if(ARQ_MDL_GPU)
 	target_link_libraries(arq_mdl_libretro PRIVATE arq_mdl_gpu)
 endif()
 set_target_properties(arq_mdl_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARQ_MDL_LINKER_LANGUAGE})
-target_link_options(arq_mdl_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
+if(APPLE)
+	# Apple's linker has no version script; it exports by name and refuses undefined names by itself
+	target_link_options(arq_mdl_libretro PRIVATE -Wl,-exported_symbol,_retro_*)
+else()
+	target_link_options(arq_mdl_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
+endif()
 
 # arq_mdl, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake.
 option(ARQ_MDL_APP "Build arq_mdl, the standalone SDL2 app" OFF)
