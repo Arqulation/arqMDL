@@ -2984,6 +2984,9 @@ void model2StateSave(void* data) {
 	uint8_t* p = data;
 	memcpy(p, sizes, stateParts() * sizeof(uint32_t));
 	p += stateParts() * sizeof(uint32_t);
+	// Each instruction sets the one before's address as it starts, and compiled code only where it's asked
+	// for: what is left in it here depends on how the machine got here, and netplay compares states.
+	m2.cpu.PIP = m2.cpu.IP;
 	memcpy(p, &m2, sizeof(m2));
 	p += sizes[0];
 	model1ioStateSave(p);
