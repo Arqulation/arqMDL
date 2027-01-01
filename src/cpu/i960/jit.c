@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "../../../arqulators/emit/codemem.h"
 
 // Settings from the environment for finding faults, read at the first jitInit: ARQMDL_JIT_SMCLOG logs
 // writes to compiled code, ARQMDL_JIT_DUMP=<directory> writes each block's host code there for
@@ -2225,7 +2226,7 @@ struct Jit* jitInit(const struct I960Board* board) {
 	if (debug.codeMb >= 4 && (size_t) debug.codeMb << 20 < jit->codeSize) {
 		jit->codeSize = (size_t) debug.codeMb << 20;
 	}
-	jit->code = mmap(NULL, jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	jit->code = mmap(NULL, jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, CODEMEM_FLAGS, -1, 0);
 	if (jit->code == MAP_FAILED) {
 		free(jit);
 		return NULL;

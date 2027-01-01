@@ -4,6 +4,8 @@
 #ifndef ARQMDL_I960_JIT_LAYOUT_H
 #define ARQMDL_I960_JIT_LAYOUT_H
 
+#include "../../../arqulators/emit/codemem.h"
+
 // For backends that keep blocks' bodies apart from their cold code: how the code memory is laid out,
 // and the retry of a block that doesn't fit. Included after jit-compile.h; the backend defines
 // compileInStretch.
@@ -186,7 +188,10 @@ static bool backendCompileHere(struct Jit*, struct Block*, struct Inst*, int);
 
 // Counts the bytes each part took.
 bool backendCompile(struct Jit* jit, struct Block* block, struct Inst* insts, int count) {
-	if (!backendCompileHere(jit, block, insts, count)) {
+	codeMemWrite();
+	bool const ok = backendCompileHere(jit, block, insts, count);
+	codeMemRun();
+	if (!ok) {
 		return false;
 	}
 	jit->hotBytes += (uint64_t) (jit->codeNext - jit->hotMark);
