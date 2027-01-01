@@ -7,7 +7,7 @@
 //   mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] [-shot png] [-mame285] [-q]
 //          [-wav file] [-statetest frame] [-input file] [-save file] [-drawthread] [-soundthread] [-frameline lines] [-pictures] [-picturelog file] [-state file]
 //          [-from file]
-//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] [-speed] [-fastcores] set.zip
+//          [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] [-speed] [-fastcores] [-ahead n] [-aheadwrong] set.zip
 //
 // It loads the set as the core does (from its zip, with its parent's beside it), prints its board and
 // each region with its size and CRC-32 (not with -q), runs the frames asked for (none by default) and
@@ -27,6 +27,10 @@
 // frame on and the whole state at the end must be what they were (it exits with 1 if they aren't); with
 // -gpu, so must the GPU's first picture from the state and its last.
 // -picturelog writes each frame's picture's CRC to a file, a line a frame (with -gpu, the GPU's picture's).
+// -ahead runs so many more frames after each one, then goes back to it with a save state, as a frontend's run-ahead does;
+// with -aheadwrong those frames have other buttons held, as netplay's do where it guessed the other player's wrong. The
+// pictures, the sound and the state at the end must be those of a run without it. Each line of -picturelog then has the
+// last of those frames' picture too, which the frontend shows: without -aheadwrong, the one so many lines on.
 // -speed prints how many frames a second it ran, and in the slowest 60 frames in a row, less the first 20.
 // -fastcores keeps the threads off a CPU's slow cores, as the core does (mdlThreadFastCores).
 // -drawthread draws each field on a thread of its own, as the core does, and with it a frame ends half a
@@ -215,7 +219,7 @@ static double seconds(void) {
 int main(int argc, char** argv) {
 	static const char usage[] = "usage: mdlrun [-f frames] [-t trace] [-tio trace] [-ttgp trace] [-tsnd trace] [-ts frame] "
 		"[-shot png] [-mame285] [-q] [-wav file] [-statetest frame] [-input file] [-save file] [-state file] [-from file] [-drawthread] [-soundthread] "
-		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] [-speed] [-fastcores] set.zip\n";
+		"[-frameline lines] [-pictures] [-picturelog file] [-tdrive trace] [-mamedrive] [-mode exact|balanced|fast] [-gpu gl|vulkan] [-scale n] [-smooth] [-speed] [-fastcores] [-ahead n] [-aheadwrong] set.zip\n";
 	long frames = 0, traceStart = 0, stateFrame = -1;
 	const char* path = NULL;
 	const char* tracePath = NULL;
@@ -224,6 +228,9 @@ int main(int argc, char** argv) {
 	const char* sndTracePath = NULL;
 	const char* wavPath = NULL;
 	FILE* pictureLog = NULL;
+	long ahead = 0;
+	bool aheadWrong = false;
+	uint8_t* aheadState = NULL;
 	const char* shotPath = NULL;
 	const char* gpuName = NULL;
 	int scaleAsked = 1;
@@ -263,6 +270,10 @@ int main(int argc, char** argv) {
 			stateFrame = strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "-q")) {
 			quiet = true;
+		} else if (!strcmp(argv[i], "-ahead") && i + 1 < argc) {
+			ahead = strtol(argv[++i], NULL, 10);
+		} else if (!strcmp(argv[i], "-aheadwrong")) {
+			aheadWrong = true;
 		} else if (!strcmp(argv[i], "-fastcores")) {
 			fastCores = true;
 		} else if (!strcmp(argv[i], "-speed")) {
@@ -509,9 +520,9 @@ int main(int argc, char** argv) {
 		}
 		if (pictureLog) {
 #ifdef ARQ_MDL_GPU
-			fprintf(pictureLog, "%08x\n", gpu ? gpuCrc() : crc32(0, mdlVideo, sizeof(mdlVideo)));
+			fprintf(pictureLog, "%08x%s", gpu ? gpuCrc() : crc32(0, mdlVideo, sizeof(mdlVideo)), ahead > 0 ? " " : "\n");
 #else
-			fprintf(pictureLog, "%08x\n", crc32(0, mdlVideo, sizeof(mdlVideo)));
+			fprintf(pictureLog, "%08x%s", crc32(0, mdlVideo, sizeof(mdlVideo)), ahead > 0 ? " " : "\n");
 #endif
 		}
 		// ARQMDL_SHOTS=<every>[,<first>]: a picture every so many frames, shot-<frame>.png
@@ -534,6 +545,39 @@ int main(int argc, char** argv) {
 		if (wav) {
 			// Little-endian samples, as the machines this runs on store them.
 			wavBytes += (uint32_t) fwrite(mdlAudio, 2 * sizeof(int16_t), mdlAudioCount, wav) * 2 * sizeof(int16_t);
+		}
+		if (ahead > 0) {
+			size_t const size = mdlStateSize();
+			struct MdlPad pads[MDL_PADS];
+			memcpy(pads, mdlPads, sizeof(pads));
+			if (!aheadState && !(aheadState = malloc(size))) {
+				fprintf(stderr, "mdlrun: out of memory\n");
+				return 1;
+			}
+			mdlStateSave(aheadState);
+			if (aheadWrong) {
+				mdlPads[0].buttons ^= 0x1ff;  // (B, Y, Select, Start, the d-pad and A)
+			}
+			for (long a = 0; a < ahead; a++) {
+				mdlRunFrame();
+#ifdef ARQ_MDL_GPU
+				if (gpu) {
+					gpuFrame();
+				}
+#endif
+			}
+			if (pictureLog) {
+#ifdef ARQ_MDL_GPU
+				fprintf(pictureLog, "%08x\n", gpu ? gpuCrc() : crc32(0, mdlVideo, sizeof(mdlVideo)));
+#else
+				fprintf(pictureLog, "%08x\n", crc32(0, mdlVideo, sizeof(mdlVideo)));
+#endif
+			}
+			if (!mdlStateLoad(aheadState, size)) {
+				fprintf(stderr, "mdlrun: the state from before the frames ahead wasn't taken\n");
+				return 1;
+			}
+			memcpy(mdlPads, pads, sizeof(pads));
 		}
 	}
 	if (frames > 0) {
