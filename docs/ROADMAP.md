@@ -212,8 +212,9 @@ picture is 496x480, interlaced.
 Steps:
 
 1. The TMS320C25, with a test of its own for every instruction, flag and addressing mode, from TI's
-   manual.
+   manual. Done (`src/cpu/tms320c25`).
 2. The two 68000s, the C148s and the memory: the program boots as far as its checks of the other parts.
+   Done (`src/namco21.c`, `src/c148.c`), with the signal processors' board as far as the slaves' input.
 3. The C68 and the controls, then the sound.
 4. The 3D board and its quads, then the sprites and how the two mix.
 5. Save states, the seven sets in play, and the pictures beside MAME's and the real machine's.

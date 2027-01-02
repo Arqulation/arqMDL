@@ -9,6 +9,7 @@
 #include "model2.h"
 #include "model3.h"
 #include "model3real3d.h"
+#include "namco21.h"
 #include "model1io.h"
 #include "model1snd.h"
 #include "model2snd.h"
@@ -56,17 +57,23 @@ static bool model3(void) {
 	return mdlGame.set && mdlGame.set->board >= MDL_MODEL3_10 && mdlGame.set->board <= MDL_MODEL3_21;
 }
 
+static bool namco21(void) {
+	return mdlGame.set && mdlGame.set->board == MDL_NAMCO21;
+}
+
 // ---- What is kept with the power off
 
 static uint8_t saveData[M1_NVRAM_BYTES > M3_NVRAM_BYTES ? M1_NVRAM_BYTES : M3_NVRAM_BYTES];
+_Static_assert(sizeof(saveData) >= N21_NVRAM_BYTES, "System 21's EEPROM doesn't fit");
 static bool saveIn;  // saveData goes into the board before the next frame
 
 size_t mdlSaveSize(void) {
-	return model1() ? M1_NVRAM_BYTES : model2() ? M2_NVRAM_BYTES : model3() ? M3_NVRAM_BYTES : 0;
+	return model1() ? M1_NVRAM_BYTES : model2() ? M2_NVRAM_BYTES : model3() ? M3_NVRAM_BYTES :
+		namco21() ? N21_NVRAM_BYTES : 0;
 }
 
 uint8_t* mdlSaveData(void) {
-	return model1() || model2() || model3() ? saveData : NULL;
+	return model1() || model2() || model3() || namco21() ? saveData : NULL;
 }
 
 // ---- Controls
@@ -361,6 +368,9 @@ bool mdlLoad(const char* path, char* problem, size_t size) {
 	if (model1()) {
 		model1NvramSave(saveData);  // the set's defaults, until the frontend puts its own there
 	}
+	if (namco21() && !*problem) {
+		snprintf(problem, size, "Namco System 21 isn't finished: there is no picture, sound or control yet.");
+	}
 	return true;
 }
 
@@ -431,6 +441,11 @@ void mdlPower(void) {
 		model3Power();
 		model3NvramSave(saveData);
 		saveIn = true;
+	} else if (namco21()) {
+		model2Active = model3Active = false;
+		namco21Power();
+		memcpy(saveData, n21.nvram, N21_NVRAM_BYTES);
+		saveIn = true;
 	}
 }
 
@@ -463,6 +478,13 @@ void mdlRunFrame(void) {
 		model3RunFrame();
 		model3NvramSave(saveData);
 		sound = model2sndRunning() && !model3Stopped();
+	} else if (namco21()) {
+		if (saveIn) {
+			memcpy(n21.nvram, saveData, N21_NVRAM_BYTES);
+			saveIn = false;
+		}
+		namco21RunFrame();
+		memcpy(saveData, n21.nvram, N21_NVRAM_BYTES);
 	}
 	state.frames++;
 	if (sound) {
@@ -496,7 +518,7 @@ void mdlRunFrame(void) {
 
 size_t mdlStateSize(void) {
 	return sizeof(struct StateHeader) + sizeof(state) + (model1() ? model1StateSize() : model2() ? model2StateSize() :
-		model3() ? model3StateSize() : 0);
+		model3() ? model3StateSize() : namco21() ? sizeof(n21) : 0);
 }
 
 void mdlStateSave(void* data) {
@@ -515,6 +537,8 @@ void mdlStateSave(void* data) {
 		model2StateSave(p + sizeof(header) + sizeof(state));
 	} else if (model3()) {
 		model3StateSave(p + sizeof(header) + sizeof(state));
+	} else if (namco21()) {
+		memcpy(p + sizeof(header) + sizeof(state), &n21, sizeof(n21));
 	}
 }
 
@@ -536,6 +560,9 @@ bool mdlStateLoad(const void* data, size_t size) {
 		return false;
 	}
 	if (model3() && !model3StateLoad(p + sizeof(state), size - sizeof(header) - sizeof(state))) {
+		return false;
+	}
+	if (namco21() && !namco21StateLoad(p + sizeof(state))) {
 		return false;
 	}
 	memcpy(&state, p, sizeof(state));

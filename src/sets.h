@@ -22,6 +22,7 @@ enum MdlBoard {
 	MDL_MODEL3_15,  // Model 3 Step 1.5
 	MDL_MODEL3_20,  // Model 3 Step 2.0
 	MDL_MODEL3_21,  // Model 3 Step 2.1
+	MDL_NAMCO21,  // Namco's System 21, the later board with five signal processors
 };
 
 // What a set's board has beside the board itself.

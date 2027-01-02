@@ -2,7 +2,11 @@ MAME
 
 arqMDL's V60 (src/cpu/v60) is a port of MAME's (src/devices/cpu/v60 in MAME 0.289),
 copyright Farfetch'd and R. Belmont, under the BSD 3-Clause license below. tools/mksets.py reads
-MAME's drivers for the ROM lists in src/sets.inc.
+MAME's drivers for the ROM lists in src/sets.inc. System 21's memory map, its C148 and the ports
+and lists of its signal processors' board (src/namco21.c, src/c148.c, src/namco21dsp.c) are written here
+after MAME's model of them (src/mame/namco: namcos21_c67.cpp, copyright Phil Stroffolino; namco_c148.cpp,
+copyright Angelo Salese; namcos21_dsp_c67.cpp, copyright Phil Stroffolino and David Haywood), under the
+same license.
 
 Copyright (c) Farfetch'd, R. Belmont and the other MAME contributors named in each file
 

@@ -949,3 +949,27 @@ change.
 - **17083** emulates the R360 tower's own board (837-7337) for one set (7604f009), in place of
   MAME's table of replies. That board has two Z80s, a V9958 for the attendant's monitor, and the
   servo drives. It needs a kanji ROM that the set's zip doesn't have.
+
+## Namco System 21 (the later board)
+
+How far it runs: the two 68000s, the C148s, the shared memory and the five signal processors. All seven
+sets get through their start-up checks and load the processors' programs. Two do so with the board as it
+is; the other five were run with a test standing in for the C68, which isn't there yet and whose "ready"
+they wait for.
+
+- **The point ROM's sum.** Two sets (one game's) ask the master processor to add up the point ROM and
+  compare the result with a value in their data ROM. The sum here is 0xee52d5df and theirs is 0xed53d5df:
+  the low half agrees, and the top bytes' sum is 0xff too high. The adding is done by the chip's own
+  program, and the files' bytes added up apart from the emulator give the same 0xee52d5df. So either one
+  byte of the dump or the value itself is off. The program only writes "CPU:ERROR" in its status texts
+  and goes on.
+- **One set's "CPU:ABORT".** MAME changes a word of this set's program so that it doesn't set the word at
+  200128h. Here the program is left as it is: its status text says ABORT, and both 68000s and the
+  processors go on working. What the word is for is to be found with the 3D.
+- **The key chip** (the master's data at 2000h to 200fh) reads as 0. Five sets show "ID:NG" and two
+  "ID:OK"; none stops there. MAME answers it by which game runs and where its program is.
+- **Writes to 280000h:** once, as each program starts. What they do isn't known.
+- **The C139's status** reads as 4, MAME's "nothing linked".
+- **One game's slave** clears memory from a register that other routines have changed since it was set, and
+  so writes over 64 KB of its ROM. That is the program's own slip, and does nothing.
+- **Turns.** The 68000s take turns of 32 clocks (MAME's are up to a 60,000th of a second).

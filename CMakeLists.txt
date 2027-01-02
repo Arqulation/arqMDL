@@ -21,7 +21,8 @@ add_subdirectory(arqulators)
 # 68000s, Model 1's YM3438 and 2A-CRX's SCSP are Arqulators' (cpu/z80, cpu/m68k, snd/opn, snd/scsp).
 add_library(arq_mdl STATIC src/mdl.c src/sets.c src/model1.c src/model2.c src/model1io.c src/model1video.c src/model2video.c
 	src/model1snd.c src/model2snd.c src/eeprom93c46.c src/crypt5881.c src/dsb.c src/dsb2.c src/driveboard.c src/m3drive.c src/m3comm.c src/skiboard.c src/mpeg.c src/i8251.c src/multipcm.c src/mdlthread.c
-	src/model3.c src/model3video.c src/model3real3d.c src/lsi53c810.c src/rtc72421.c)
+	src/model3.c src/model3video.c src/model3real3d.c src/lsi53c810.c src/rtc72421.c
+	src/namco21.c src/namco21main.c src/namco21sub.c src/namco21dsp.c src/c148.c src/cpu/tms320c25/tms320c25.c)
 # The i960's recompiler (src/cpu/i960/jit.h), laid out as arqGBA's, with backends for x86-64 and
 # AArch64; other hosts get src/cpu/i960/nojit.c, which leaves the board to the exact CPU. It runs Model 2
 # in the Balanced and Fast modes (mdlMode); ARQMDL_JIT=0 in the environment turns it off, and
@@ -53,7 +54,7 @@ if(ARQMDL_PPC_JIT)
 endif()
 # The video's integers wrap as on the x86 MAME runs on (src/model1video.c).
 set_source_files_properties(src/model1video.c src/model2video.c PROPERTIES COMPILE_OPTIONS -fwrapv)
-target_include_directories(arq_mdl PUBLIC src
+target_include_directories(arq_mdl PUBLIC src src/cpu/tms320c25
 	PRIVATE arqulators/common arqulators/deps/libchdr/deps/miniz-3.1.1)
 # The drawing's own thread (src/mdlthread.c) is a POSIX thread, as Arqulators' are.
 find_package(Threads REQUIRED)
@@ -192,6 +193,11 @@ add_executable(tms320c25test tests/tms320c25test.c)
 target_include_directories(tms320c25test PRIVATE src/cpu/tms320c25)
 target_compile_options(tms320c25test PRIVATE -O2 -Wall -Wextra)
 add_test(NAME tms320c25test COMMAND tms320c25test)
+# System 21's C148s, memory, signal processors' board and save states (src/namco21.h), with no game's files.
+add_executable(namco21test tests/namco21test.c)
+target_link_libraries(namco21test PRIVATE arq_mdl arqulators-m68k)
+target_compile_options(namco21test PRIVATE -Wall -Wextra)
+add_test(NAME namco21test COMMAND namco21test)
 
 # The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its
 # own, on programs written from Intel's manual.

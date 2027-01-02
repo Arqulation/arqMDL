@@ -39,6 +39,8 @@ DRIVERS = [
 	("src/mame/sega/model2.cpp", "MDL_MODEL2C", r"model2c(_\w+)?_state"),
 	# Model 3's steps, told apart by the machine configuration's reset (Driver.board_of)
 	("src/mame/sega/model3.cpp", "MDL_MODEL3", r"model3_state"),
+	# Namco's System 21, the later board with five signal processors
+	("src/mame/namco/namcos21_c67.cpp", "MDL_NAMCO21", r"namcos21_c67_state"),
 ]
 
 # Model 3's steps, by the MACHINE_RESET override its configuration names.
@@ -55,6 +57,18 @@ DEVICES = [
 	("SEGA_MODEL1IO", "src/mame/sega/model1io.cpp", "model1io", "ioboard"),
 	("SEGA_MODEL1IO2", "src/mame/sega/model1io2.cpp", "model1io2", "ioboard"),
 ]
+
+# The same for the chips with a ROM inside that every set of a board has: the source, the name of its
+# ROM_START block, its zip's name and the tag its regions get here.
+BOARD_DEVICES = {
+	"MDL_NAMCO21": [
+		("src/mame/namco/namco68.cpp", "namcoc68", "namcoc68", "c68"),
+		("src/mame/namco/namco_dsp.cpp", "c67", "namcoc67", "c67"),
+	],
+}
+
+# The regions left out: the contents of logic chips, which nothing reads.
+UNREAD = ("plds",)
 
 # The analog inputs that rest where they're left (the others rest at their default), and those that
 # rest at the bottom of their range (pedals).
@@ -87,6 +101,7 @@ CONTROLS = [
 	(r"IPT_JOYSTICKRIGHT_RIGHT", "MDL_CTL_RIGHT2"),
 	(r"IPT_AD_STICK_X", "MDL_CTL_STICK_X"),
 	(r"IPT_AD_STICK_Y", "MDL_CTL_STICK_Y"),
+	(r"IPT_AD_STICK_Z", "MDL_CTL_PADDLE_V"),  # a throttle lever
 	(r"IPT_PADDLE", "MDL_CTL_PADDLE"),
 	(r"IPT_PADDLE_V", "MDL_CTL_PADDLE_V"),
 	(r"IPT_PEDAL", "MDL_CTL_PEDAL"),
@@ -464,6 +479,13 @@ class Driver:
 				found.append((m.start(), False, "bcd".index(m.group(1)), how, arg))
 			else:
 				found.append((m.start(), True, int(m.group(2)), how, arg))
+		# System 21's C68: its ports B, C and H as the three digital ones (the DIP switches, its fourth, are
+		# the board's), and its eight analog inputs.
+		for m in re.finditer(r"m_c68->(?:in_p([bch])_callback|an(\d)_in_cb)\(\)\.(set_ioport)\(\s*(.*?)\s*\)\s*;", body):
+			if m.group(1):
+				found.append((m.start(), False, "bch".index(m.group(1)), m.group(3), m.group(4)))
+			else:
+				found.append((m.start(), True, int(m.group(2)), m.group(3), m.group(4)))
 		seen = set()
 		out = []
 		for _, analog, i, how, arg in sorted(found):
@@ -498,6 +520,12 @@ class Driver:
 			for mask, default, kind, low, high, reverse, player, name in ports[tag]:
 				if kind in IGNORED:
 					continue
+				if self.board == "MDL_NAMCO21" and kind.startswith("IPT_SERVICE"):
+					# 1 is the service coin's and 2 the test switch; one set's 3 and 4 are its makers' own, for testing
+					kind = {"IPT_SERVICE1": kind, "IPT_SERVICE2": "IPT_SERVICE"}.get(kind)
+					if kind is None:
+						continue
+					name = None
 				shift = (mask & -mask).bit_length() - 1
 				if kind == "IPT_GEARBOX":
 					# Gear up and down for MAME's five gear buttons, on the port's bits the gear goes in.
@@ -582,10 +610,15 @@ class Driver:
 
 		def walk(text):
 			nonlocal last, region, bios
+			unread = False
 			for name, args in calls(text):
 				if args is None:
 					if name in self.macros:
 						walk(self.macros[name])
+					continue
+				if name.startswith("ROM_REGION"):
+					unread = string(args[1], self.defines) in UNREAD
+				if unread:
 					continue
 				if name in ("ROM_REGION", "ROM_REGION16_LE", "ROM_REGION16_BE", "ROM_REGION32_LE", "ROM_REGION32_BE", "ROM_REGION64_LE", "ROM_REGION64_BE"):
 					size = number(args[0], self.defines)
@@ -656,11 +689,11 @@ class Driver:
 		return out
 
 
-def device_steps(root, path, zipname, tag, bios, regions, devices):
+def device_steps(root, path, zipname, tag, bios, regions, devices, block=None):
 	# The steps that load a board's own ROMs: where to look (its zip), then its regions, with only the
 	# files of the BIOS the set starts (or the board's default).
 	text = strip_comments(open(os.path.join(root, path), encoding="latin-1").read())
-	m = re.search(r"ROM_START\(\s*" + re.escape(zipname) + r"\s*\)(.*?)ROM_END", text, re.S)
+	m = re.search(r"ROM_START\(\s*" + re.escape(block or zipname) + r"\s*\)(.*?)ROM_END", text, re.S)
 	if not m:
 		fail(path + " has no ROM_START block for " + zipname)
 	if zipname not in devices:
@@ -673,7 +706,7 @@ def device_steps(root, path, zipname, tag, bios, regions, devices):
 	for name, args in calls(m.group(1)):
 		if args is None:
 			continue
-		if name == "ROM_REGION":
+		if name in ("ROM_REGION", "ROM_REGION16_BE"):
 			region = tag + ":" + string(args[1], {})
 			if region not in regions:
 				regions.append(region)
@@ -696,6 +729,8 @@ def device_steps(root, path, zipname, tag, bios, regions, devices):
 		else:
 			fail("%s: %s isn't known to mksets.py" % (zipname, name))
 	bios = bios or default
+	if block:
+		return out
 	if bios not in names:
 		fail("%s has no BIOS %s" % (zipname, bios))
 	drop = {at for which, at in loads if which is not None and which != names[bios]}
@@ -740,6 +775,8 @@ def main():
 			device = d.device(g)
 			if device:
 				steps += device_steps(root, device[0], device[1], device[2], device[3], regions, devices)
+			for path_, block, zipname, tag in BOARD_DEVICES.get(d.board, []):
+				steps += device_steps(root, path_, zipname, tag, None, regions, devices, block)
 			digital, analog = d.inputs_of(g)
 			own = d.controls_of(g)
 			sets.append({

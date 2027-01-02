@@ -70,6 +70,7 @@ const char* mdlBoardName(int board) {
 	case MDL_MODEL3_15: return "Model 3 Step 1.5";
 	case MDL_MODEL3_20: return "Model 3 Step 2.0";
 	case MDL_MODEL3_21: return "Model 3 Step 2.1";
+	case MDL_NAMCO21: return "Namco System 21";
 	default: return "an unknown board";
 	}
 }
