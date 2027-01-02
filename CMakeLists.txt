@@ -186,6 +186,13 @@ target_link_libraries(ppcfptest PRIVATE m)
 target_compile_options(ppcfptest PRIVATE -O2 -Wall -Wextra -Wno-unused-function -ffp-contract=off)
 add_test(NAME ppcfptest COMMAND ppcfptest)
 
+# The TMS320C25, the signal processor of Namco's System 21, written from Texas Instruments' guide (src/cpu/tms320c25).
+# tms320c25test checks each instruction, flag and way of addressing, and the guide's table of cycles.
+add_executable(tms320c25test tests/tms320c25test.c)
+target_include_directories(tms320c25test PRIVATE src/cpu/tms320c25)
+target_compile_options(tms320c25test PRIVATE -O2 -Wall -Wextra)
+add_test(NAME tms320c25test COMMAND tms320c25test)
+
 # The Intel 80960KB, Model 2's main processor: a port of MAME's (src/cpu/i960). i960test runs it on its
 # own, on programs written from Intel's manual.
 add_executable(i960test tests/i960test.c)
