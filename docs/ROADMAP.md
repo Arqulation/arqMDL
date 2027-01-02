@@ -189,6 +189,54 @@ the Real3D, is GPL-3.0-or-later: it is read for behaviour only, never copied or 
    interpreter's, so it runs in every mode. With arqGBA's idle loops it runs Model 3 1.2-8.5x as
    fast as the interpreter.
 
+## Namco System 21, 22 and 23 (85 sets in MAME 0.289)
+
+After the Sega boards: System 21, then System 22 and Super System 22, then System 22.5, 23 and Super
+System 23, each played and checked before the next. Accuracy first, with no hacks by game. Speed comes
+once a board is right, and leaves the accurate mode's results as they are. MAME's hardware model is
+adapted where it is known to be right, in our own code and credited. Models 1, 2 and 3 keep their
+pictures, sound, speed and save states.
+
+### System 21, the later board (7 sets)
+
+Two 68000s at 12.288 MHz, a 6809 with a YM2151 and a C140, a C68 for the controls, two C148 interrupt
+controllers, a C139 link, C355 sprites, and a board of five C67s (TMS320C25s with a program inside) that
+works out the 3D: one master and four slaves. The polygons are flat quads with a depth per quad. The
+picture is 496x480, interlaced.
+
+- **There already:** the 68000, the 6809 and the YM2151, in Arqulators.
+- **In arqCADE, to share through Arqulators with its agreement:** the C140 and the C355.
+- **New:** the TMS320C25, the C68's processor (a 6502 relative with multiply and bit instructions), the
+  C148, the C139, and the 3D board.
+
+Steps:
+
+1. The TMS320C25, with a test of its own for every instruction, flag and addressing mode, from TI's
+   manual.
+2. The two 68000s, the C148s and the memory: the program boots as far as its checks of the other parts.
+3. The C68 and the controls, then the sound.
+4. The 3D board and its quads, then the sprites and how the two mix.
+5. Save states, the seven sets in play, and the pictures beside MAME's and the real machine's.
+
+MAME takes shortcuts here that the board doesn't, and each needs its own answer:
+
+- one slave runs at four times the speed in place of four sharing the work;
+- the protection's answers are given by game and program address;
+- where the sprites meet the polygons in depth is a guess, and it shows as faults in MAME.
+
+### System 21, the first board (3 sets), and the three-screen one (1 set)
+
+The same 68000s and sound with one TMS320C25, a 68000 of its own for a bitmap layer, and a C65 in the
+C68's place. MAME has the three-screen set as not working.
+
+### After System 21
+
+- **System 22 and Super System 22 (42 sets):** a 68020, TMS320C25s again (C71s), an M37702, a C352, and
+  textured polygons with fog and gamma.
+- **System 22.5, 23 and Super System 23 (31 sets):** a MIPS processor, an H8, a C352, and a new 3D
+  board. The plan for each comes when it starts.
+- **A six-player relative of System 21 (1 set):** only if it can be made playable.
+
 ## On ARM handhelds
 
 Estimates from the clock rates, not measured yet:
