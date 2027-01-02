@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "../jit-internal.h"
 #include "../../../../arqulators/emit/a64/emit.h"
+#include "../../../../arqulators/emit/codemem.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,11 +39,13 @@ enum {
 };
 
 static void flushCode(void* start, void* end) {
-	__builtin___clear_cache((char*) start, (char*) end);
+	codeMemFlush((char*) start, (char*) end);
 }
 
 void backendPatchJump(uint8_t* site, const void* target) {
+	codeMemWrite();
 	patchBranch(site, target);
+	codeMemRun();
 	flushCode(site, site + 4);
 }
 
@@ -532,6 +535,7 @@ bool backendInit(struct Jit* jit) {
 	struct Emitter* e = &em;
 	// Each routine named in a perf map (ARQMDL_PPC_JIT_PERFMAP) as it is made.
 	uint8_t* named = e->p;
+	codeMemWrite();
 #define NAMED(name) (jitNameCode(named, e->p, name), named = e->p)
 	syncRoutine = e->p;
 	emitSync(e);
@@ -571,6 +575,7 @@ bool backendInit(struct Jit* jit) {
 		NAMED(memNames[kind]);
 	}
 #undef NAMED
+	codeMemRun();
 	if (e->p > e->end) {
 		return false;
 	}

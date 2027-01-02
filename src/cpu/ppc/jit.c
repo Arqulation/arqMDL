@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "../../../arqulators/emit/codemem.h"
 
 // The recompiler's machine-independent side, as arqGBA's jit.c: blocks and how they are found and
 // linked, code written over, the run loop that switches between compiled code and the exact CPU,
@@ -462,7 +463,10 @@ static struct Block* compileBlock(struct Jit* jit, uint32_t pc, uint32_t msr, ui
 	block->count = count;
 	block->valid = true;
 	block->idleHead = jitIsIdleHead(jit, block->key);
-	if (!backendCompile(jit, block, insts, count)) {
+	codeMemWrite();
+	bool const compiled = backendCompile(jit, block, insts, count);
+	codeMemRun();
+	if (!compiled) {
 		free(block->out);
 		free(block);
 		jit->flushRequested = true;
@@ -1454,7 +1458,7 @@ struct Jit* jitInit(const struct PpcBoard* board) {
 	jit->pageCount = board->ramSize >> PAGE_SHIFT;
 	jit->pages = calloc(jit->pageCount, sizeof(*jit->pages));
 	jit->codeSize = CODE_SIZE;
-	jit->code = mmap(NULL, jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	jit->code = mmap(NULL, jit->codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, CODEMEM_FLAGS, -1, 0);
 	if (!jit->lookup || !jit->codeMap || !jit->pages || jit->code == MAP_FAILED || board->ramSize > (256u << CODE_PAGE_SHIFT)) {
 		if (jit->code != MAP_FAILED && jit->code) {
 			munmap(jit->code, jit->codeSize);
