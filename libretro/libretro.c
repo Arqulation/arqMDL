@@ -541,6 +541,11 @@ unsigned retro_get_region(void) {
 }
 
 void retro_run(void) {
+#ifdef ARQ_MDL_GPU
+	if (gpu && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+		gfxGlForget(device);  // (the frontend draws in the same context between frames)
+	}
+#endif
 	optionsRefresh(environ_cb);
 	readMode();
 	input_poll_cb();
